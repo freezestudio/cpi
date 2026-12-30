@@ -746,42 +746,157 @@ static int cli_valid_session_id(const char *id) {
     return 1;
 }
 
-/* Check the session header without loading the transcript. A custom session
- * directory can contain sessions from several working directories. */
-static int cli_session_header_matches(const char *path, const char *wanted_id,
-                                     int exact_id, const char *cwd) {
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
-        return 0;
-    }
-    char line[8192];
-    if (fgets(line, sizeof(line), fp) == NULL) {
-        fclose(fp);
-        return 0;
-    }
-    int complete = strchr(line, '\n') != NULL || feof(fp);
-    fclose(fp);
-    if (!complete) {
-        return 0;
-    }
+#define CLI_HEADER_READ_SIZE 4096U
+#define CLI_HEADER_SCAN_LIMIT (1024U * 1024U)
 
+static char *cli_read_file(const char *path);
+
+static pi_json *cli_parse_session_line(const char *line, size_t length) {
+    int blank = 1;
+    for (size_t i = 0U; i < length; ++i) {
+        if (!isspace((unsigned char)line[i])) {
+            blank = 0;
+            break;
+        }
+    }
+    if (blank) {
+        return NULL;
+    }
     char *error = NULL;
-    pi_json *header = pi_json_parse(line, strlen(line), &error);
+    pi_json *entry = pi_json_parse(line, length, &error);
     free(error);
-    if (header == NULL || header->type != PI_JSON_OBJECT) {
-        pi_json_free(header);
+    return entry;
+}
+
+static int cli_header_is_valid(const pi_json *entry) {
+    if (entry == NULL || entry->type != PI_JSON_OBJECT) {
         return 0;
     }
-
-    int matches = 0;
     const char *type = NULL;
     size_t type_len = 0U;
-    if (!pi_json_get_string(header, "type", &type, &type_len) ||
-        type_len != 7U || memcmp(type, "session", 7U) != 0) {
-        pi_json_free(header);
+    const char *id = NULL;
+    size_t id_len = 0U;
+    return pi_json_get_string(entry, "type", &type, &type_len) &&
+           type_len == 7U && memcmp(type, "session", 7U) == 0 &&
+           pi_json_get_string(entry, "id", &id, &id_len);
+}
+
+/* JSON.parse() produces JavaScript values, and Pi's header/load scanners skip
+ * falsy values (null, false, zero, and the empty string) as well as malformed
+ * lines. Arrays and objects remain authoritative parsed entries even though
+ * they are not session headers. */
+static int cli_json_is_falsy(const pi_json *entry) {
+    if (entry == NULL) {
+        return 1;
+    }
+    switch (entry->type) {
+        case PI_JSON_NULL:
+            return 1;
+        case PI_JSON_BOOL:
+            return !entry->u.boolean;
+        case PI_JSON_INT:
+            return entry->u.integer == 0;
+        case PI_JSON_UINT:
+            return entry->u.uinteger == 0;
+        case PI_JSON_FLOAT:
+            return entry->u.real == 0.0;
+        case PI_JSON_STRING:
+            return entry->u.string.len == 0U;
+        default:
+            return 0;
+    }
+}
+
+/* Return nonzero when a physical line contains a truthy parsed JSON value.
+ * The value is either retained as the header or released as a non-header. */
+static int cli_header_candidate(const char *line, size_t length,
+                                pi_json **header) {
+    pi_json *entry = cli_parse_session_line(line, length);
+    if (entry == NULL || cli_json_is_falsy(entry)) {
+        pi_json_free(entry);
         return 0;
     }
+    if (cli_header_is_valid(entry)) {
+        *header = entry;
+    } else {
+        pi_json_free(entry);
+    }
+    return 1;
+}
 
+/* Read the first parsed entry without loading the transcript. Pi skips blank,
+ * malformed, and falsy physical lines, stops at a parsed non-header entry, and
+ * bounds discovery to 1 MiB. A final header without a newline is allowed when
+ * it ends exactly at that limit. */
+static pi_json *cli_read_session_header(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return NULL;
+    }
+    char *line = (char *)malloc(CLI_HEADER_SCAN_LIMIT + 1U);
+    if (line == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+    char buffer[CLI_HEADER_READ_SIZE];
+    size_t scanned = 0U;
+    size_t line_length = 0U;
+    int finished = 0;
+    pi_json *header = NULL;
+
+    while (scanned < CLI_HEADER_SCAN_LIMIT && !finished) {
+        size_t wanted = CLI_HEADER_SCAN_LIMIT - scanned;
+        if (wanted > sizeof(buffer)) {
+            wanted = sizeof(buffer);
+        }
+        size_t got = fread(buffer, 1U, wanted, fp);
+        if (got == 0U) {
+            break;
+        }
+        scanned += got;
+        size_t pos = 0U;
+        while (pos < got && !finished) {
+            const char *newline = (const char *)memchr(buffer + pos, '\n', got - pos);
+            size_t end = newline != NULL ? (size_t)(newline - buffer) : got;
+            size_t part = end - pos;
+            memcpy(line + line_length, buffer + pos, part);
+            line_length += part;
+            if (newline != NULL) {
+                /* A truthy parsed non-header is authoritative, not a line to
+                 * skip; blank, malformed, and falsy lines continue scanning. */
+                finished = cli_header_candidate(line, line_length, &header);
+                line_length = 0U;
+                pos = end + 1U;
+            } else {
+                pos = got;
+            }
+        }
+        if (got < wanted) {
+            if (!finished && !ferror(fp) && line_length > 0U) {
+                (void)cli_header_candidate(line, line_length, &header);
+            }
+            finished = 1;
+        }
+    }
+
+    if (!finished && scanned == CLI_HEADER_SCAN_LIMIT) {
+        char probe;
+        (void)fread(&probe, 1U, 1U, fp);
+        /* Any additional byte means the bounded scan was exceeded. */
+    }
+    if (!finished && feof(fp) && line_length > 0U) {
+        (void)cli_header_candidate(line, line_length, &header);
+    }
+    free(line);
+    fclose(fp);
+    return header;
+}
+
+static int cli_header_matches(const pi_json *header, const char *wanted_id,
+                              int exact_id, const char *cwd) {
+    if (!cli_header_is_valid(header)) {
+        return 0;
+    }
     if (wanted_id != NULL) {
         const char *id = NULL;
         size_t id_len = 0U;
@@ -790,24 +905,266 @@ static int cli_session_header_matches(const char *path, const char *wanted_id,
             wanted_len == 0U || id_len < wanted_len ||
             (exact_id && id_len != wanted_len) ||
             memcmp(id, wanted_id, wanted_len) != 0) {
-            pi_json_free(header);
             return 0;
         }
     }
     if (cwd != NULL) {
         const char *session_cwd = NULL;
         size_t session_cwd_len = 0U;
-        size_t cwd_len = strlen(cwd);
         if (!pi_json_get_string(header, "cwd", &session_cwd, &session_cwd_len) ||
-            session_cwd_len == 0U || session_cwd_len != cwd_len ||
-            memcmp(session_cwd, cwd, cwd_len) != 0) {
-            pi_json_free(header);
+            session_cwd_len == 0U) {
+            return 0;
+        }
+        char *copy = (char *)malloc(session_cwd_len + 1U);
+        if (copy == NULL) {
+            return 0;
+        }
+        memcpy(copy, session_cwd, session_cwd_len);
+        copy[session_cwd_len] = '\0';
+        char *resolved = cli_path_absolute_at(copy, cwd);
+        int matches = resolved != NULL && strcmp(resolved, cwd) == 0;
+        free(resolved);
+        free(copy);
+        if (!matches) {
             return 0;
         }
     }
+    return 1;
+}
 
-    matches = 1;
+/* Check the session header without loading the transcript. A custom session
+ * directory can contain sessions from several working directories. */
+static int cli_session_header_matches(const char *path, const char *wanted_id,
+                                     int exact_id, const char *cwd) {
+    pi_json *header = cli_read_session_header(path);
+    int matches = cli_header_matches(header, wanted_id, exact_id, cwd);
     pi_json_free(header);
+    return matches;
+}
+
+static int cli_parse_digits(const char *text, size_t length, size_t *pos,
+                            int count, int *value) {
+    if (*pos > length || (size_t)count > length - *pos) {
+        return 0;
+    }
+    int parsed = 0;
+    for (int i = 0; i < count; ++i) {
+        unsigned char c = (unsigned char)text[*pos + (size_t)i];
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        parsed = parsed * 10 + (c - '0');
+    }
+    *pos += (size_t)count;
+    *value = parsed;
+    return 1;
+}
+
+static long long cli_days_from_civil(int year, int month, int day) {
+    year -= month <= 2;
+    int era = (year >= 0 ? year : year - 399) / 400;
+    unsigned year_of_era = (unsigned)(year - era * 400);
+    unsigned month_prime = (unsigned)(month + (month > 2 ? -3 : 9));
+    unsigned day_of_year = (153U * month_prime + 2U) / 5U + (unsigned)day - 1U;
+    unsigned day_of_era = year_of_era * 365U + year_of_era / 4U -
+                          year_of_era / 100U + day_of_year;
+    return (long long)era * 146097LL + (long long)day_of_era - 719468LL;
+}
+
+/* Parse the ISO timestamps written by Pi (and the usual ISO timezone forms).
+ * JavaScript Date keeps millisecond precision; extra fractional digits are
+ * ignored after the first three. */
+static int cli_parse_iso_time(const char *text, size_t length, double *output) {
+    size_t pos = 0U;
+    int year, month, day, hour, minute, second;
+    if (!cli_parse_digits(text, length, &pos, 4, &year) || pos >= length ||
+        text[pos++] != '-' ||
+        !cli_parse_digits(text, length, &pos, 2, &month) || pos >= length ||
+        text[pos++] != '-' ||
+        !cli_parse_digits(text, length, &pos, 2, &day) || pos >= length ||
+        (text[pos] != 'T' && text[pos] != 't' && text[pos] != ' ') ) {
+        return 0;
+    }
+    ++pos;
+    if (!cli_parse_digits(text, length, &pos, 2, &hour) || pos >= length ||
+        text[pos++] != ':' ||
+        !cli_parse_digits(text, length, &pos, 2, &minute) || pos >= length ||
+        text[pos++] != ':' ||
+        !cli_parse_digits(text, length, &pos, 2, &second)) {
+        return 0;
+    }
+    if (month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 59) {
+        return 0;
+    }
+    static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int max_day = month_days[month - 1];
+    if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) {
+        max_day = 29;
+    }
+    if (day > max_day) {
+        return 0;
+    }
+
+    int fraction_ms = 0;
+    int fraction_digits = 0;
+    if (pos < length && text[pos] == '.') {
+        ++pos;
+        while (pos < length && text[pos] >= '0' && text[pos] <= '9') {
+            if (fraction_digits < 3) {
+                fraction_ms = fraction_ms * 10 + (text[pos] - '0');
+            }
+            ++fraction_digits;
+            ++pos;
+        }
+        if (fraction_digits == 0) {
+            return 0;
+        }
+        while (fraction_digits < 3) {
+            fraction_ms *= 10;
+            ++fraction_digits;
+        }
+    }
+
+    int offset_seconds = 0;
+    if (pos < length && (text[pos] == 'Z' || text[pos] == 'z')) {
+        ++pos;
+    } else if (pos < length && (text[pos] == '+' || text[pos] == '-')) {
+        int sign = text[pos] == '-' ? -1 : 1;
+        ++pos;
+        int offset_hour, offset_minute;
+        if (!cli_parse_digits(text, length, &pos, 2, &offset_hour)) {
+            return 0;
+        }
+        if (pos < length && text[pos] == ':') {
+            ++pos;
+        }
+        if (!cli_parse_digits(text, length, &pos, 2, &offset_minute) ||
+            offset_hour > 23 || offset_minute > 59) {
+            return 0;
+        }
+        offset_seconds = sign * (offset_hour * 3600 + offset_minute * 60);
+    }
+    if (pos != length) {
+        return 0;
+    }
+    long long seconds = cli_days_from_civil(year, month, day) * 86400LL +
+                        hour * 3600LL + minute * 60LL + second - offset_seconds;
+    *output = (double)seconds * 1000.0 + (double)fraction_ms;
+    return 1;
+}
+
+static int cli_json_number(const pi_json *object, const char *key, double *output) {
+    pi_json *value = pi_json_object_get(object, key);
+    if (value == NULL) {
+        return 0;
+    }
+    if (value->type == PI_JSON_INT) {
+        *output = (double)value->u.integer;
+        return 1;
+    }
+    if (value->type == PI_JSON_UINT) {
+        *output = (double)value->u.uinteger;
+        return 1;
+    }
+    if (value->type == PI_JSON_FLOAT) {
+        *output = value->u.real;
+        return 1;
+    }
+    return 0;
+}
+
+static int cli_message_activity(const pi_json *entry, double *output) {
+    pi_json *message = pi_json_object_get(entry, "message");
+    if (message == NULL || message->type != PI_JSON_OBJECT ||
+        !pi_json_has(message, "content")) {
+        return 0;
+    }
+    const char *role = NULL;
+    size_t role_len = 0U;
+    if (!pi_json_get_string(message, "role", &role, &role_len) ||
+        !((role_len == 4U && memcmp(role, "user", 4U) == 0) ||
+          (role_len == 9U && memcmp(role, "assistant", 9U) == 0))) {
+        return 0;
+    }
+    if (cli_json_number(message, "timestamp", output)) {
+        return 1;
+    }
+    const char *timestamp = NULL;
+    size_t timestamp_len = 0U;
+    return pi_json_get_string(entry, "timestamp", &timestamp, &timestamp_len) &&
+           cli_parse_iso_time(timestamp, timestamp_len, output);
+}
+
+static double cli_stat_mtime_ms(const struct stat *file_stat) {
+#if defined(__linux__)
+    return (double)file_stat->st_mtim.tv_sec * 1000.0 +
+           (double)file_stat->st_mtim.tv_nsec / 1000000.0;
+#elif defined(__APPLE__)
+    return (double)file_stat->st_mtimespec.tv_sec * 1000.0 +
+           (double)file_stat->st_mtimespec.tv_nsec / 1000000.0;
+#else
+    return (double)file_stat->st_mtime * 1000.0;
+#endif
+}
+
+/* Full metadata listing is used only for prefix/global lookup. The modified
+ * time is the latest user/assistant message activity, then the header time,
+ * then the file mtime, matching Pi's session-list ordering. */
+static int cli_session_info(const char *path, const struct stat *file_stat,
+                            const char *wanted_id, int exact_id, const char *cwd,
+                            double *modified) {
+    char *content = cli_read_file(path);
+    if (content == NULL) {
+        return 0;
+    }
+    pi_json *header = NULL;
+    double header_time = 0.0;
+    int have_header_time = 0;
+    double last_activity = 0.0;
+    char *cursor = content;
+    while (*cursor != '\0') {
+        char *line_end = strchr(cursor, '\n');
+        size_t line_length = line_end != NULL ? (size_t)(line_end - cursor) : strlen(cursor);
+        pi_json *entry = cli_parse_session_line(cursor, line_length);
+        if (entry == NULL || cli_json_is_falsy(entry)) {
+            pi_json_free(entry);
+        } else if (header == NULL) {
+            if (cli_header_is_valid(entry)) {
+                header = entry;
+                entry = NULL; /* The header is retained until the end. */
+                const char *timestamp = NULL;
+                size_t timestamp_len = 0U;
+                have_header_time = pi_json_get_string(header, "timestamp",
+                                                      &timestamp, &timestamp_len) &&
+                                   cli_parse_iso_time(timestamp, timestamp_len, &header_time);
+            } else {
+                pi_json_free(entry);
+                break;
+            }
+        } else {
+            const char *type = NULL;
+            size_t type_len = 0U;
+            double activity = 0.0;
+            if (pi_json_get_string(entry, "type", &type, &type_len) &&
+                type_len == 7U && memcmp(type, "message", 7U) == 0 &&
+                cli_message_activity(entry, &activity) && activity > last_activity) {
+                last_activity = activity;
+            }
+            pi_json_free(entry);
+        }
+        if (line_end == NULL) {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    int matches = cli_header_matches(header, wanted_id, exact_id, cwd);
+    if (matches) {
+        *modified = last_activity > 0.0 ? last_activity :
+                    (have_header_time ? header_time : cli_stat_mtime_ms(file_stat));
+    }
+    pi_json_free(header);
+    free(content);
     return matches;
 }
 
@@ -834,15 +1191,24 @@ static int cli_compare_mtime(const struct stat *left, const struct stat *right) 
     return 0;
 }
 
-/* Find a matching JSONL session across one or more directories. Exact IDs are
- * prioritized over prefixes; other matches use descending file mtime. */
+typedef enum {
+    CLI_FIND_FIRST,
+    CLI_FIND_MTIME,
+    CLI_FIND_ACTIVITY,
+    CLI_FIND_ACTIVITY_GLOBAL
+} cli_find_order_t;
+
+/* Find a matching JSONL session. Exact local IDs use header-only discovery;
+ * continuation uses file mtime, while prefix/global listing uses session
+ * activity (with file mtime as the final fallback). */
 static char *cli_find_session_in_dirs(char *const *directories,
                                       size_t directory_count, const char *wanted_id,
-                                      const char *cwd, int exact_id) {
+                                      const char *cwd, int exact_id,
+                                      cli_find_order_t order) {
     char *best_path = NULL;
     struct stat best_stat = {0};
+    double best_modified = 0.0;
     int have_best = 0;
-    int best_exact = 0;
     for (size_t d = 0U; d < directory_count; ++d) {
         DIR *dir = opendir(directories[d]);
         if (dir == NULL) {
@@ -852,47 +1218,61 @@ static char *cli_find_session_in_dirs(char *const *directories,
         while ((entry = readdir(dir)) != NULL) {
             const char *name = entry->d_name;
             size_t len = strlen(name);
-            if (len < 7U || strcmp(name + len - 6U, ".jsonl") != 0) {
+            if (len < 6U || strcmp(name + len - 6U, ".jsonl") != 0) {
                 continue;
             }
             char *candidate = cli_path_join(directories[d], name);
             struct stat candidate_stat;
-            int exact_match = 0;
+            double candidate_modified = 0.0;
             int matches = 0;
             if (candidate != NULL && stat(candidate, &candidate_stat) == 0) {
-                if (wanted_id != NULL && !exact_id) {
-                    exact_match = cli_session_header_matches(candidate, wanted_id, 1, cwd);
-                    matches = exact_match ||
-                        cli_session_header_matches(candidate, wanted_id, 0, cwd);
+                if (order == CLI_FIND_ACTIVITY || order == CLI_FIND_ACTIVITY_GLOBAL) {
+                    matches = cli_session_info(candidate, &candidate_stat, wanted_id,
+                                               exact_id, cwd, &candidate_modified);
                 } else {
-                    matches = cli_session_header_matches(candidate, wanted_id, exact_id, cwd);
-                    exact_match = matches && wanted_id != NULL;
+                    matches = cli_session_header_matches(candidate, wanted_id,
+                                                       exact_id, cwd);
                 }
             }
             if (!matches) {
                 free(candidate);
                 continue;
             }
-            int prioritized_exact = wanted_id != NULL && exact_match;
             int replace = !have_best;
             const char *best_name = NULL;
             if (have_best) {
                 best_name = strrchr(best_path, '/');
                 best_name = best_name != NULL ? best_name + 1 : best_path;
-            }
-            if (!replace && prioritized_exact != best_exact) {
-                replace = prioritized_exact;
-            } else if (!replace) {
-                int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
-                replace = comparison > 0 ||
-                          (comparison == 0 && strcmp(name, best_name) > 0);
+                if (order != CLI_FIND_FIRST) {
+                    if (order == CLI_FIND_MTIME) {
+                        int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
+                        /* Array.prototype.sort is stable in Pi. Equal mtimes
+                         * therefore retain readdir order, not filename order. */
+                        replace = comparison > 0;
+                    } else if (candidate_modified > best_modified) {
+                        replace = 1;
+                    } else if (candidate_modified == best_modified) {
+                        /* listSessionsFromDir() pre-sorts filenames in
+                         * descending order, and the final modified-time sort is
+                         * stable. Thus equal activity times retain that filename
+                         * order. listAll() instead pre-sorts by file mtime and
+                         * then basename, which is the global tie-break below. */
+                        if (order == CLI_FIND_ACTIVITY) {
+                            replace = strcmp(name, best_name) > 0;
+                        } else {
+                            int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
+                            replace = comparison > 0 ||
+                                      (comparison == 0 && strcmp(name, best_name) > 0);
+                        }
+                    }
+                }
             }
             if (replace) {
                 free(best_path);
                 best_path = candidate;
                 candidate = NULL;
                 best_stat = candidate_stat;
-                best_exact = prioritized_exact;
+                best_modified = candidate_modified;
                 have_best = 1;
             }
             free(candidate);
@@ -910,14 +1290,15 @@ static char *cli_find_session_in_dirs(char *const *directories,
 }
 
 static char *cli_find_session(const char *directory, const char *wanted_id,
-                              const char *cwd, int exact_id) {
+                              const char *cwd, int exact_id,
+                              cli_find_order_t order) {
     char *directories[1] = {(char *)directory};
-    return cli_find_session_in_dirs(directories, 1U, wanted_id, cwd, exact_id);
+    return cli_find_session_in_dirs(directories, 1U, wanted_id, cwd, exact_id, order);
 }
 
 /* Pi's global default-storage lookup scans immediate project directories and
- * symlinks below <agent-dir>/sessions. A custom session directory is searched
- * directly, without a project-cwd filter. */
+ * symlinks below <agent-dir>/sessions. Any supplied session directory, including
+ * one equal to the default path, is searched directly without a global scan. */
 static char **cli_global_session_dirs(const char *agent_dir,
                                       int custom_session_dir,
                                       const char *local_directory,
@@ -1003,9 +1384,9 @@ static int cli_session_arg_is_path(const char *value) {
 }
 
 static char *cli_resolve_session(const char *directory, const char *agent_dir,
-                                 int custom_session_dir, const char *target_cwd,
-                                 const char *value, const char *invocation_cwd,
-                                 int *global_match) {
+                                 int custom_session_dir, int session_dir_supplied,
+                                 const char *target_cwd, const char *value,
+                                 const char *invocation_cwd, int *global_match) {
     if (global_match != NULL) {
         *global_match = 0;
     }
@@ -1019,16 +1400,30 @@ static char *cli_resolve_session(const char *directory, const char *agent_dir,
         return cli_path_absolute_at(value, invocation_cwd);
     }
     const char *filter_cwd = custom_session_dir ? target_cwd : NULL;
-    char *result = cli_find_session(directory, value, filter_cwd, 0);
+    /* Pi tries local exact ID, local prefix, global exact ID, then global
+     * prefix. In particular, a local prefix match beats a global exact match. */
+    char *result = cli_find_session(directory, value, filter_cwd, 1,
+                                    CLI_FIND_FIRST);
+    if (result != NULL) {
+        return result;
+    }
+    result = cli_find_session(directory, value, filter_cwd, 0,
+                              CLI_FIND_ACTIVITY);
     if (result != NULL) {
         return result;
     }
     size_t directory_count = 0U;
-    char **directories = cli_global_session_dirs(agent_dir, custom_session_dir,
+    char **directories = cli_global_session_dirs(agent_dir, session_dir_supplied,
                                                  directory, &directory_count);
     if (directories != NULL) {
         result = cli_find_session_in_dirs(directories, directory_count,
-                                          value, NULL, 0);
+                                          value, NULL, 1,
+                                          CLI_FIND_ACTIVITY_GLOBAL);
+        if (result == NULL) {
+            result = cli_find_session_in_dirs(directories, directory_count,
+                                              value, NULL, 0,
+                                              CLI_FIND_ACTIVITY_GLOBAL);
+        }
         if (global_match != NULL) {
             *global_match = result != NULL;
         }
@@ -1123,7 +1518,7 @@ static cli_session_file_state_t cli_session_file_state(const char *path) {
             char *parse_error = NULL;
             pi_json *entry = pi_json_parse(start, strlen(start), &parse_error);
             free(parse_error);
-            if (entry != NULL) {
+            if (entry != NULL && !cli_json_is_falsy(entry)) {
                 const char *type = NULL;
                 size_t type_len = 0U;
                 const char *id = NULL;
@@ -1135,6 +1530,7 @@ static cli_session_file_state_t cli_session_file_state(const char *path) {
                 pi_json_free(entry);
                 break;
             }
+            pi_json_free(entry);
         }
         if (line_end == NULL) {
             break;
@@ -1751,26 +2147,66 @@ int cli_main(int argc, char *argv[]) {
 
     char *owned_session_dir = NULL;
     int custom_session_dir = 0;
+    int session_dir_supplied = 0;
     if (!no_session) {
         if (session_dir_arg != NULL) {
             custom_session_dir = 1;
+            session_dir_supplied = 1;
             owned_session_dir = cli_path_absolute_at(session_dir_arg, invocation_cwd);
         } else {
             const char *env_session_dir = getenv("PI_CODING_AGENT_SESSION_DIR");
             char config_session_dir[4096];
             if (env_session_dir != NULL && env_session_dir[0] != '\0') {
                 custom_session_dir = 1;
+                session_dir_supplied = 1;
                 owned_session_dir = cli_path_absolute_at(env_session_dir, invocation_cwd);
             } else if (pith_config_get(config, "session_dir", config_session_dir,
                                        sizeof(config_session_dir)) == PITH_OK &&
                        config_session_dir[0] != '\0') {
                 custom_session_dir = 1;
+                session_dir_supplied = 1;
                 owned_session_dir = cli_path_absolute_at(config_session_dir, invocation_cwd);
             } else {
                 owned_session_dir = cli_default_session_dir(owned_agent_dir, target_cwd);
             }
         }
-        if (owned_session_dir == NULL || cli_make_dirs(owned_session_dir) != 0) {
+        if (owned_session_dir == NULL) {
+            fprintf(stderr, "Could not determine session directory\n");
+            free(owned_agent_dir);
+            free(owned_session_dir);
+            free(prompt);
+            pith_config_free(config);
+            return 1;
+        }
+        /* Pi treats an explicitly selected directory equal to the cwd's default
+         * as default storage, rather than as a custom multi-project directory. */
+        if (custom_session_dir) {
+            char *default_dir = cli_default_session_dir(owned_agent_dir, target_cwd);
+            if (default_dir != NULL && strcmp(default_dir, owned_session_dir) == 0) {
+                custom_session_dir = 0;
+            }
+            free(default_dir);
+        }
+        /* Default storage is created by Pi's discovery helpers (findById,
+         * list, and continueRecent), but an ordinary new session and custom
+         * storage remain lazy until the first session-file write. */
+        int needs_default_dir = 0;
+        if (!session_dir_supplied) {
+            if (fork_source != NULL) {
+                /* A path-like fork source does not perform session discovery.
+                 * Pi creates the target default directory only after a valid
+                 * source has been loaded and forkFrom() writes the new file.
+                 * A bare ID, or an explicit target --session-id, does perform
+                 * findById/list discovery and can create it even on failure. */
+                needs_default_dir = session_id != NULL ||
+                                    !cli_session_arg_is_path(fork_source);
+            } else if (session_arg != NULL) {
+                needs_default_dir = !cli_session_arg_is_path(session_arg);
+            } else if (resume_session || continue_session || session_id != NULL) {
+                needs_default_dir = 1;
+            }
+        }
+        if (needs_default_dir && cli_make_dirs(owned_session_dir) != 0) {
             fprintf(stderr, "Could not create session directory\n");
             free(owned_agent_dir);
             free(owned_session_dir);
@@ -1793,7 +2229,7 @@ int cli_main(int argc, char *argv[]) {
             if (session_id != NULL) {
                 char *existing_path = cli_find_session(
                     owned_session_dir, session_id,
-                    custom_session_dir ? target_cwd : NULL, 1);
+                    custom_session_dir ? target_cwd : NULL, 1, CLI_FIND_FIRST);
                 if (existing_path != NULL) {
                     fprintf(stderr, "Session already exists with id '%s'\n", session_id);
                     free(existing_path);
@@ -1806,7 +2242,7 @@ int cli_main(int argc, char *argv[]) {
             }
             source_path = cli_resolve_session(
                 owned_session_dir, owned_agent_dir, custom_session_dir,
-                target_cwd, fork_source, invocation_cwd, NULL);
+                session_dir_supplied, target_cwd, fork_source, invocation_cwd, NULL);
             if (source_path == NULL) {
                 fprintf(stderr, "No session found matching '%s'\n", fork_source);
                 free(owned_agent_dir);
@@ -1843,7 +2279,8 @@ int cli_main(int argc, char *argv[]) {
             int global_match = 0;
             source_path = cli_resolve_session(
                 owned_session_dir, owned_agent_dir, custom_session_dir,
-                target_cwd, session_arg, invocation_cwd, &global_match);
+                session_dir_supplied, target_cwd, session_arg, invocation_cwd,
+                &global_match);
             if (global_match) {
                 fprintf(stderr,
                         "Session found in a different project; interactive fork confirmation is unavailable. Use --fork to copy it\n");
@@ -1906,7 +2343,8 @@ int cli_main(int argc, char *argv[]) {
         } else if (resume_session) {
             /* The interactive picker is unavailable, so retain the existing
              * newest-session fallback. Opening a resumed session uses its header cwd. */
-            source_path = cli_find_session(owned_session_dir, NULL, NULL, 0);
+            source_path = cli_find_session(owned_session_dir, NULL, NULL, 0,
+                                           CLI_FIND_MTIME);
             if (source_path != NULL) {
                 session = pith_session_load(source_path);
                 restore_session_cwd = 1;
@@ -1919,7 +2357,8 @@ int cli_main(int argc, char *argv[]) {
              * continueRecent by the target cwd; the default directory is already
              * cwd-specific and does not need another filter. */
             const char *filter_cwd = custom_session_dir ? target_cwd : NULL;
-            source_path = cli_find_session(owned_session_dir, NULL, filter_cwd, 0);
+            source_path = cli_find_session(owned_session_dir, NULL, filter_cwd, 0,
+                                           CLI_FIND_MTIME);
             if (source_path != NULL) {
                 session = pith_session_load(source_path);
             } else {
@@ -1929,14 +2368,28 @@ int cli_main(int argc, char *argv[]) {
         } else if (session_id != NULL) {
             source_path = cli_find_session(
                 owned_session_dir, session_id,
-                custom_session_dir ? target_cwd : NULL, 1);
+                custom_session_dir ? target_cwd : NULL, 1, CLI_FIND_FIRST);
             if (source_path != NULL) {
                 session = pith_session_load(source_path);
                 if (session != NULL) {
                     restore_session_cwd = 1;
+                } else {
+                    /* Discovery found an exact ID, but opening it failed. Pi
+                     * reports the open error; it does not warn and create a
+                     * second session with the same ID. */
+                    fprintf(stderr, "Could not load session: %s\n", source_path);
+                    free(source_path);
+                    free(owned_agent_dir);
+                    free(owned_session_dir);
+                    free(prompt);
+                    pith_config_free(config);
+                    return 1;
                 }
             }
             if (session == NULL) {
+                fprintf(stderr,
+                        "Warning: No project session found with id '%s'; creating a new session with that id.\n",
+                        session_id);
                 session = pith_session_new(session_id, name);
                 created = 1;
             }
@@ -1993,6 +2446,24 @@ int cli_main(int argc, char *argv[]) {
                 return 1;
             }
         }
+        if (fork_source != NULL) {
+            /* forkFrom() writes the new header and complete history immediately,
+             * before the agent runs. This also makes custom storage creation
+             * happen at the first session-file write rather than at provider time. */
+            int save_ret = pith_session_save(session, new_path);
+            if (save_ret != PITH_OK) {
+                fprintf(stderr, "Could not save fork session: %s\n",
+                        pith_error_message(save_ret));
+                pith_session_free(session);
+                free(source_path);
+                free(new_path);
+                free(owned_agent_dir);
+                free(owned_session_dir);
+                free(prompt);
+                pith_config_free(config);
+                return 1;
+            }
+        }
     } else {
         session = pith_session_new(session_id, name);
         if (session == NULL) {
@@ -2012,8 +2483,25 @@ int cli_main(int argc, char *argv[]) {
         const char *session_cwd = pith_session_get_cwd(session);
         if (session_cwd != NULL && session_cwd[0] != '\0') {
             char *resolved_cwd = cli_path_absolute_at(session_cwd, target_cwd);
-            if (resolved_cwd == NULL || chdir(resolved_cwd) != 0) {
+            if (resolved_cwd == NULL) {
                 fprintf(stderr, "Cannot change working directory to %s\n", session_cwd);
+                goto cleanup;
+            }
+            struct stat cwd_stat;
+            if (stat(resolved_cwd, &cwd_stat) != 0) {
+                const char *session_file = source_path != NULL ? source_path :
+                                           pith_session_get_path(session);
+                fprintf(stderr, "Stored session working directory does not exist: %s\n",
+                        resolved_cwd);
+                if (session_file != NULL && session_file[0] != '\0') {
+                    fprintf(stderr, "Session file: %s\n", session_file);
+                }
+                fprintf(stderr, "Current working directory: %s\n", target_cwd);
+                free(resolved_cwd);
+                goto cleanup;
+            }
+            if (chdir(resolved_cwd) != 0) {
+                fprintf(stderr, "Cannot change working directory to %s\n", resolved_cwd);
                 free(resolved_cwd);
                 goto cleanup;
             }

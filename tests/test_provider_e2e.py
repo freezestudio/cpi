@@ -653,8 +653,11 @@ def main():
             )
             if not (home / "new.jsonl").exists():
                 failures.append("~/ explicit session path was not expanded")
-            if not (home / "sessions").is_dir():
-                failures.append("~/ session directory was not expanded")
+            # An explicit session path is written directly, but Pi does not
+            # eagerly create an unrelated custom --session-dir. The directory
+            # is created lazily when a session file is actually written there.
+            if (home / "sessions").exists():
+                failures.append("custom ~/ session directory was created eagerly")
             run(
                 ["--provider", "openai", "--model", "test-model",
                  "--agent-dir", "~/agent", "--cwd", "~",
