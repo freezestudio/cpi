@@ -1753,10 +1753,16 @@ typedef struct stream_capture {
     void *state;
     int (*on_event)(void *state, const char *event_name, const char *data);
     int failed;
+    const pi_ai_request_t *request;
 } stream_capture_t;
 
 static int stream_capture_cb(const char *data, size_t len, void *user_data) {
     stream_capture_t *capture = user_data;
+    if (capture->request != NULL && capture->request->is_cancelled != NULL &&
+        capture->request->is_cancelled(capture->request->user_data)) {
+        capture->failed = 1;
+        return 1;
+    }
     pi_buf_append_n(&capture->body, data, len);
     if (!capture->header_checked) {
         if (capture->body.len >= 1) {
@@ -2011,6 +2017,7 @@ int pi_ai_complete(const pi_ai_model_t *model, const pi_ai_request_t *request,
     pi_buf_init(&capture.parser.data);
     pi_buf_init(&capture.parser.event);
     capture.parser.provider = api;
+    capture.request = request;
     bool is_anthropic = strcmp(api, "anthropic-messages") == 0;
     bool is_google = strcmp(api, "google-generative-ai") == 0;
     if (is_anthropic) {

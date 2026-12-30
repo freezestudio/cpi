@@ -145,6 +145,9 @@ static char *read_optional_text_or_file(const char *value) {
 void pi_ca_runtime_emit(pi_ca_runtime_t *runtime, const char *type, pi_json *event) {
     if (event == NULL) event = pi_json_new_object();
     pi_json_object_set_cstr(event, "type", type);
+    if (runtime != NULL && runtime->ui_event_cb != NULL && !runtime->suppress_events) {
+        runtime->ui_event_cb(type, event, runtime->ui_event_user);
+    }
     if (runtime != NULL && (runtime->json_events || runtime->rpc_events) && !runtime->suppress_events) {
         char *line = pi_json_dump(event, -1, NULL);
         if (line != NULL) {
@@ -977,22 +980,59 @@ static pi_ai_model_t *runtime_pick_default_model(pi_ca_runtime_t *runtime) {
         if (model != NULL) return model;
     }
     static const struct { const char *provider; const char *model; } defaults[] = {
-        {"anthropic", "claude-sonnet-4-5"},
-        {"openai", "gpt-5"},
-        {"google", "gemini-2.5-pro"},
-        {"deepseek", "deepseek-chat"},
-        {"openrouter", "anthropic/claude-sonnet-4.5"},
-        {"xai", "grok-4"},
+        {"amazon-bedrock", "us.anthropic.claude-opus-5-5"},
+        {"ant-ling", "Ling-3.1-flash"},
+        {"anthropic", "claude-opus-5-5"},
+        {"openai", "gpt-6.2-sol"},
+        {"azure", "gpt-6.2-sol"},
+        {"openai-codex", "gpt-6.2-sol"},
+        {"radius", "deepseek-v4.1-flash"},
+        {"nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+        {"deepseek", "deepseek-v4-pro"},
+        {"google", "gemini-4-argon"},
+        {"google-vertex", "gemini-4-argon"},
+        {"google-ai-ultra", "gemini-helium"},
+        {"github-copilot", "gpt-6.1-sol"},
+        {"openrouter", "moonshotai/kimi-k2.7-code"},
+        {"vercel-ai-gateway", "zai/glm-5.3"},
+        {"xai", "grok-4.7"},
         {"groq", "openai/gpt-oss-120b"},
-        {"mistral", "mistral-large-latest"},
+        {"cerebras", "gpt-oss-120b"},
+        {"zai", "glm-5.3"},
+        {"zai-coding-cn", "glm-5.3"},
+        {"mistral", "mistral-medium-latest"},
+        {"minimax", "MiniMax-M3"},
+        {"minimax-cn", "MiniMax-M3"},
+        {"moonshotai", "kimi-k2.7-code"},
+        {"moonshotai-cn", "kimi-k2.7-code"},
+        {"huggingface", "moonshotai/Kimi-K2.7-Code"},
+        {"fireworks", "accounts/fireworks/models/kimi-k3"},
+        {"together", "moonshotai/Kimi-K3"},
+        {"baseten", "zai-org/GLM-5.3"},
+        {"opencode", "kimi-k3.1-pro"},
+        {"opencode-go", "kimi-k3.1-pro"},
+        {"kimi-coding", "kimi-for-coding"},
+        {"meta", "muse-spark-1.3"},
+        {"cloudflare-workers-ai", "@cf/zai-org/glm-5.3"},
+        {"cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"},
+        {"qwen-token-plan", "qwen3.8-max"},
+        {"qwen-token-plan-cn", "qwen3.8-max"},
+        {"qwen-token-plan-individual", "qwen3.8-max"},
+        {"qwen-token-plan-individual-cn", "qwen3.8-max"},
+        {"xiaomi", "mimo-v2.6-pro"},
+        {"xiaomi-token-plan-cn", "mimo-v2.6-pro"},
+        {"xiaomi-token-plan-ams", "mimo-v2.6-pro"},
+        {"xiaomi-token-plan-sgp", "mimo-v2.6-pro"},
         {NULL, NULL}
     };
     for (size_t i = 0; defaults[i].provider != NULL; ++i) {
         char *key = pi_ca_catalog_api_key(&runtime->catalog, defaults[i].provider, runtime->api_key);
         if (key != NULL && key[0] != '\0') {
-            free(key);
             pi_ai_model_t *model = pi_ai_model_find_exact(&runtime->catalog.models, defaults[i].provider, defaults[i].model);
-            if (model != NULL) return pi_ai_model_copy(model);
+            if (model != NULL) {
+                free(key);
+                return pi_ai_model_copy(model);
+            }
         }
         free(key);
     }
@@ -1313,7 +1353,7 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
                 break;
             }
         }
-        if (runtime->model == NULL && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
+        if (runtime->model == NULL && !options->interactive && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
             if (error != NULL) *error = pi_asprintf("No available models match --models: %s", options->models_scope);
             free(recorded_provider); free(recorded_model); free(recorded_thinking);
             return -1;
@@ -1325,7 +1365,7 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     } else {
         runtime->model = runtime_pick_default_model(runtime);
     }
-    if (runtime->model == NULL && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
+    if (runtime->model == NULL && !options->interactive && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
         if (error != NULL && *error == NULL) *error = pi_strdup("No model configured. Provide --model and --provider or configure credentials.");
         free(recorded_provider); free(recorded_model); free(recorded_thinking);
         return -1;
@@ -1580,6 +1620,11 @@ static long long estimate_context_tokens(pi_ca_runtime_t *runtime) {
     }
     pi_json_free(messages);
     return tokens;
+}
+
+long long pi_ca_runtime_context_tokens(pi_ca_runtime_t *runtime) {
+    if (runtime == NULL || runtime->session == NULL) return 0;
+    return estimate_context_tokens(runtime);
 }
 
 int pi_ca_runtime_compact(pi_ca_runtime_t *runtime, const char *reason,
@@ -2027,6 +2072,9 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 } else {
                     pi_ai_model_free(runtime->model);
                     runtime->model = pi_ai_model_copy(model);
+                    free(runtime->api_key);
+                    runtime->api_key = key;
+                    key = NULL;
                     if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
                     else pi_agent_set_model(runtime->agent, runtime->model);
                     if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
@@ -2072,6 +2120,9 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 const pi_ai_model_t *next = available[(current + 1) % available_count];
                 pi_ai_model_free(runtime->model);
                 runtime->model = pi_ai_model_copy(next);
+                free(runtime->api_key);
+                runtime->api_key = pi_ca_catalog_api_key(&runtime->catalog, runtime->model->provider,
+                                                          runtime->options->api_key);
                 if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
                 else pi_agent_set_model(runtime->agent, runtime->model);
                 if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
@@ -2523,183 +2574,5 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
     }
     free(line);
     rpc_wait_for_worker(runtime);
-    return 0;
-}
-
-int pi_ca_runtime_interactive(pi_ca_runtime_t *runtime) {
-    pi_terminal_t terminal;
-    pi_terminal_open(&terminal, true);
-    pi_screen_t screen;
-    pi_screen_init(&screen, &terminal);
-    pi_scroll_view_t view;
-    pi_scroll_view_init(&view);
-    view.height = screen.height > 10 ? screen.height - 7 : 3;
-    pi_editor_t editor;
-    pi_editor_init(&editor);
-    pi_theme_t theme;
-    pi_theme_default(&theme, true);
-    char *welcome = pi_asprintf("Pi %s | %s | %s", PI_VERSION, runtime->model != NULL ? runtime->model->id : "", runtime->cwd);
-    pi_scroll_view_add_line(&view, welcome);
-    free(welcome);
-    bool running = true;
-    char *status = NULL;
-    while (running) {
-        pi_screen_clear(&screen);
-        view.height = screen.height > 7 ? screen.height - 6 : 3;
-        for (size_t i = view.offset; i < view.count && i < view.offset + (size_t)view.height; ++i) {
-            pi_screen_set_line(&screen, (int)(i - view.offset), view.lines[i]);
-        }
-        int editor_row = screen.height - 4;
-        if (editor_row < 0) editor_row = 0;
-        char *rendered_editor = pi_editor_render(&editor, &theme);
-        int row = editor_row;
-        const char *start = rendered_editor;
-        for (const char *p = rendered_editor;; ++p) {
-            if (*p == '\n' || *p == '\0') {
-                char *line = pi_strndup(start, (size_t)(p - start));
-                pi_screen_set_line(&screen, row++, line);
-                free(line);
-                if (*p == '\0') break;
-                start = p + 1;
-            }
-        }
-        free(rendered_editor);
-        free(status);
-        status = pi_asprintf("%s | %s | thinking:%s", runtime->cwd,
-                             runtime->model != NULL ? runtime->model->id : "no model",
-                             runtime->thinking_level != NULL ? runtime->thinking_level : "off");
-        pi_screen_set_line(&screen, screen.height - 1, status);
-        pi_screen_set_cursor(&screen, (int)editor.col + 2, editor_row + (int)editor.row, true);
-        pi_screen_flush(&screen);
-        pi_key_event_t keys[16];
-        int key_count = pi_terminal_read_keys(&terminal, 100, keys, 16);
-        if (key_count < 0) break;
-        for (int i = 0; i < key_count && running; ++i) {
-            pi_key_event_t *key = &keys[i];
-            if (key->type == PI_KEY_CTRL_C) { running = false; break; }
-            if (key->type == PI_KEY_CTRL_D && editor.row == 0 && editor.col == 0) { running = false; break; }
-            bool was_submitted = pi_editor_handle_key(&editor, key);
-            if (editor.submitted && was_submitted) {
-                char *text = pi_editor_get_text(&editor);
-                char *trimmed = pi_str_trim_dup(text);
-                free(text);
-                editor.submitted = false;
-                if (trimmed[0] == '\0') { free(trimmed); continue; }
-                pi_editor_push_history(&editor);
-                pi_editor_set_text(&editor, "");
-                if (trimmed[0] == '/') {
-                    if (strcmp(trimmed, "/quit") == 0 || strcmp(trimmed, "/exit") == 0) {
-                        running = false;
-                    } else if (strcmp(trimmed, "/help") == 0) {
-                        pi_scroll_view_add_line(&view, "Commands: /help /new /name <name> /model <pattern> /thinking <level> /session /compact /quit");
-                    } else if (strcmp(trimmed, "/session") == 0) {
-                        char *line = pi_asprintf("Session %s | %d messages", pi_ca_session_id(runtime->session),
-                                                 (int)pi_ca_session_entry_count(runtime->session));
-                        pi_scroll_view_add_line(&view, line);
-                        free(line);
-                    } else if (pi_str_startswith(trimmed, "/name ")) {
-                        const char *name = trimmed + 6;
-                        pi_ca_session_append_session_info(runtime->session, name);
-                        char *line = pi_asprintf("Session name set to %s", name);
-                        pi_scroll_view_add_line(&view, line);
-                        free(line);
-                    } else if (strcmp(trimmed, "/new") == 0) {
-                        pi_ca_session_options_t sopts;
-                        memset(&sopts, 0, sizeof(sopts));
-                        sopts.no_session = !runtime->persist_session;
-                        sopts.session_dir = runtime->session_dir;
-                        sopts.agent_dir = runtime->agent_dir;
-                        sopts.cwd = runtime->cwd;
-                        pi_ca_session_free(runtime->session);
-                        runtime->session = pi_ca_session_new(&sopts);
-                        runtime_load_codemode_store(runtime);
-                        pi_scroll_view_add_line(&view, "Started a new session.");
-                    } else if (pi_str_startswith(trimmed, "/model ")) {
-                        const char *pattern = trimmed + 7;
-                        char *error = NULL;
-                        char *thinking = NULL;
-                        pi_ai_model_t *model = runtime_resolve_model_pattern(runtime, pattern, &thinking, &error);
-                        if (model == NULL) {
-                            char *line = pi_asprintf("Model error: %s", error != NULL ? error : "not found");
-                            pi_scroll_view_add_line(&view, line);
-                            free(line);
-                        } else {
-                            pi_ai_model_free(runtime->model);
-                            runtime->model = model;
-                            if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
-                            else pi_agent_set_model(runtime->agent, runtime->model);
-                            if (!runtime->model->reasoning) {
-                                free(runtime->thinking_level);
-                                runtime->thinking_level = pi_strdup("off");
-                            }
-                            pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
-                            char *line = pi_asprintf("Model set to %s/%s", runtime->model->provider, runtime->model->id);
-                            pi_scroll_view_add_line(&view, line);
-                            free(line);
-                            pi_ca_runtime_reload_agent(runtime);
-                        }
-                        free(thinking);
-                        free(error);
-                    } else if (pi_str_startswith(trimmed, "/thinking ")) {
-                        const char *level = trimmed + 10;
-                        if (valid_thinking_level(level)) {
-                            free(runtime->thinking_level);
-                            runtime->thinking_level = pi_strdup(level);
-                            if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, level);
-                            char *line = pi_asprintf("Thinking level set to %s", level);
-                            pi_scroll_view_add_line(&view, line);
-                            free(line);
-                        } else {
-                            pi_scroll_view_add_line(&view, "Invalid thinking level.");
-                        }
-                    } else if (strcmp(trimmed, "/compact") == 0) {
-                        pi_json *result = NULL;
-                        char *error = NULL;
-                        pi_ca_runtime_compact(runtime, "manual", NULL, &result, &error);
-                        if (error != NULL) pi_scroll_view_add_line(&view, error);
-                        else pi_scroll_view_add_line(&view, "Conversation compacted.");
-                        pi_json_free(result);
-                        free(error);
-                    } else {
-                        char *line = pi_asprintf("Unknown command: %s", trimmed);
-                        pi_scroll_view_add_line(&view, line);
-                        free(line);
-                    }
-                } else {
-                    bool expanded = false;
-                    char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, trimmed, &expanded);
-                    const char *effective = expanded_text != NULL ? expanded_text : trimmed;
-                    char *user_line = pi_asprintf("> %s", effective);
-                    pi_scroll_view_add_line(&view, user_line);
-                    free(user_line);
-                    pi_json *content = pi_json_new_cstr(effective);
-                    runtime->suppress_events = true;
-                    pi_json *last = NULL;
-                    char *error = NULL;
-                    pi_ca_runtime_prompt(runtime, content, &last, &error);
-                    runtime->suppress_events = false;
-                    pi_json_free(content);
-                    pi_json_free(last);
-                    if (error != NULL) {
-                        char *line = pi_asprintf("Error: %s", error);
-                        pi_scroll_view_add_line(&view, line);
-                        free(line);
-                    } else {
-                        char *assistant_text = pi_ca_runtime_last_text(runtime);
-                        pi_scroll_view_add_line(&view, assistant_text);
-                        free(assistant_text);
-                    }
-                    free(error);
-                    free(expanded_text);
-                }
-                free(trimmed);
-            }
-        }
-    }
-    free(status);
-    pi_editor_free(&editor);
-    pi_scroll_view_free(&view);
-    pi_screen_free(&screen);
-    pi_terminal_close(&terminal);
     return 0;
 }

@@ -18,7 +18,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 | `@earendil-works/pi-env` | Framed protocol, `pi-env` daemon, sync line, local and remote environments, file operations, listFiles, exec streaming, SSH connection helper |
 | `@earendil-works/chord` | JSON document store with pointer operations, transactions/conflicts/watchers, typed object host with factories/methods/refs, facets/reload |
 | `@earendil-works/pi-evals` | Suite runner with cases/variants/repetitions, scoring, lift, JSON report |
-| `@earendil-works/pi-coding-agent` | CLI, settings/trust, sessions JSONL v3, context/resources/skills/templates, tools, providers, print/JSON/RPC/interactive modes, async RPC prompt/steer/abort handling, MCP tools and resource tools, tool_search loading, package/auth/MCP subcommands |
+| `@earendil-works/pi-coding-agent` | CLI, settings/trust, sessions JSONL v3, context/resources/skills/templates, tools, providers, print/JSON/RPC/interactive modes, Pi-style fullscreen TUI with selectors, autocomplete and slash commands, async RPC prompt/steer/abort handling, MCP tools and resource tools, tool_search loading, package/auth/MCP subcommands |
 
 ## CLI alignment highlights
 
@@ -83,8 +83,15 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   agent turn and records loaded tools on the session branch for later prompts.
 - Skills discover `<agent-dir>/skills`, trusted `.pi/skills`, `~/.agents/skills`,
   and trusted project `.agents/skills` in addition to configured paths.
-- Interactive mode provides a minimal fullscreen terminal view with editor,
-  transcript, status, slash commands, and prompt execution.
+- Interactive mode follows Pi's fullscreen TUI: Pi logo/wordmark, compact and
+  Ctrl+O-expanded startup help, warnings, Pi-style markdown/tool/bash message
+  rendering, bordered editor with embedded working spinner, `/` command
+  autocomplete, and footer stats. Selectors cover models, thinking levels,
+  sessions, forks, tree branches and the 35-item settings menu. Prompts run
+  on a worker thread with streaming updates, Esc aborts the provider stream,
+  Enter steers, Alt+Enter queues follow-ups, and common Pi shortcuts, bash
+  `!`/`!!` input, external editor, suspend and initial `@file`/message prompts
+  are supported.
 
 ## Known differences
 
@@ -103,6 +110,14 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - In-process TypeScript extension loading is not supported; built-in extension
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.
-- The interactive session picker and cross-project fork prompts are simplified.
-- TUI markdown/syntax highlighting and chord HTTP/plugin surfaces are compact
-  implementations focused on core behavior.
+- The interactive session picker lists the current project only; cross-project
+  resume/fork selection and inline image rendering are not implemented in the
+  TUI. Extension widgets/dialogs, `@file` autocomplete, mouse interaction,
+  theme switching, `--tui-mode regular` (fullscreen alternate screen is always
+  used) and full syntax highlighting remain limited. Some metadata-only settings
+  (transport, TUI/fullscreen layout options, theme) are persisted but do not
+  alter C behavior yet.
+- TUI key handling enables bracketed paste and decodes common modified CSI/CSI-u
+  keys, but does not enable the Kitty keyboard protocol; `super` bindings are
+  therefore unavailable and `Ctrl+Shift+P` depends on the terminal's legacy
+  modified-key reporting (Alt+P is accepted as the backward cycle shortcut).

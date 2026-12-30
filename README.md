@@ -24,7 +24,7 @@ Every other package in the Pi monorepo is represented under `packages/`.
 | `packages/env` | `@earendil-works/pi-env` | Framed remote execution protocol, daemon (`pi-env serve`), local and remote execution environments (stat, files, listFiles, exec) |
 | `packages/chord` | `@earendil-works/chord` | JSON document store with transactions and watchers, pointer operations, typed object host, facets, reloads, methods and references |
 | `packages/evals` | `@earendil-works/pi-evals` | Case/variant eval runner with repetition, scoring, lift and JSON reports |
-| `packages/coding-agent` | `@earendil-works/pi-coding-agent` | `pi` CLI: settings, resources, JSONL v3 sessions, tools, print/JSON/RPC/interactive modes, providers, MCP tools, subcommands |
+| `packages/coding-agent` | `@earendil-works/pi-coding-agent` | `pi` CLI: settings, resources, JSONL v3 sessions, tools, print/JSON/RPC modes, Pi-style fullscreen interactive TUI, providers, MCP tools, subcommands |
 
 ## Architecture
 

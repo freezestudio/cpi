@@ -285,6 +285,7 @@ typedef struct pi_ca_cli_options {
     char *tui_mode;
     char *theme;
     char *use_theme;
+    bool interactive;
     bool no_themes;
     bool no_context_files;
     bool no_mcp;
@@ -317,6 +318,8 @@ typedef struct pi_ca_mcp_connection {
     char *exposure;
     pi_json *tool_exposure;
 } pi_ca_mcp_connection_t;
+
+typedef void (*pi_ca_runtime_event_hook_t)(const char *type, const pi_json *event, void *user_data);
 
 typedef struct pi_ca_runtime {
     const pi_ca_cli_options_t *options;
@@ -351,6 +354,8 @@ typedef struct pi_ca_runtime {
     pi_json *last_assistant;
     pi_telemetry_t *telemetry;
     bool suppress_events;
+    pi_ca_runtime_event_hook_t ui_event_cb;
+    void *ui_event_user;
     pthread_mutex_t output_mutex;
     pthread_mutex_t state_mutex;
     pthread_cond_t state_cond;
@@ -374,6 +379,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime);
 int pi_ca_runtime_interactive(pi_ca_runtime_t *runtime);
 char *pi_ca_runtime_last_text(const pi_ca_runtime_t *runtime);
 int pi_ca_runtime_reload_agent(pi_ca_runtime_t *runtime);
+long long pi_ca_runtime_context_tokens(pi_ca_runtime_t *runtime);
 int pi_ca_run_subcommands(const pi_ca_cli_options_t *options, int argc, char **argv, int *handled);
 
 #endif

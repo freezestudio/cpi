@@ -39,6 +39,11 @@ static void emit_event(pi_agent_t *agent, const char *type, pi_json *event) {
     pi_json_free(event);
 }
 
+static int ai_request_cancelled(void *user_data) {
+    pi_agent_t *agent = user_data;
+    return agent != NULL && agent->aborted ? 1 : 0;
+}
+
 static pi_json *make_usage_json(const pi_ai_usage_t *usage) {
     return pi_ai_usage_to_json(usage);
 }
@@ -357,6 +362,7 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
             request.timeout_ms = agent->options.timeout_ms;
             request.on_event = ai_event_bridge;
             request.user_data = agent;
+            request.is_cancelled = ai_request_cancelled;
             int rc = pi_ai_complete(agent->model, &request, &response);
             if (rc == 0 && response.error_message == NULL) {
                 ok = true;
@@ -385,6 +391,8 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
         if (agent->aborted) {
             free(response.stop_reason);
             response.stop_reason = pi_strdup("aborted");
+            free(response.error_message);
+            response.error_message = NULL;
         }
         pi_json *assistant = pi_json_new_object();
         pi_json_object_set_cstr(assistant, "role", "assistant");

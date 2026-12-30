@@ -67,7 +67,7 @@ URL of a selected model.
 | Option | Behavior |
 | --- | --- |
 | `-c`, `--continue` | Resume the newest session for the current directory |
-| `-r`, `--resume` | Resume the newest session (no interactive picker in this build) |
+| `-r`, `--resume` | Resume the newest session and open the interactive session picker on a terminal |
 | `--session <path\|id>` | Open a session by path or full/partial ID; path-like values resolve against the invocation cwd |
 | `--session-id <id>` | Open the current directory's session with this ID or create it; IDs use letters, digits, `.`, `_`, and `-` |
 | `--fork <path\|id>` | Copy all stored non-header entries into a new session in the target cwd |
@@ -141,6 +141,26 @@ Built-in extensions are `builtin:mcp`, `builtin:codemode`, and
 | `-F`, `--config-file <path>` | Alias for `--config` |
 
 ## Output modes
+
+## Interactive TUI
+
+On a terminal, `pi` opens a fullscreen Pi-style TUI with the logo/version header,
+onboarding help (`Ctrl+O` expands it), transcript, editor, and footer. Typing
+`/` opens command autocomplete; `!command` runs bash in the transcript, and
+`!!command` excludes the result from model context. `Ctrl+L` opens the model
+selector, `Ctrl+P`/`Alt+P` cycle models, `Shift+Tab` cycles thinking levels,
+`Ctrl+T` toggles thinking blocks, and `Ctrl+G` / `Ctrl+Z` invoke the external
+editor / suspend. While a request streams, the working spinner is embedded in
+the editor border; `Esc` aborts, `Enter` queues steering, `Alt+Enter` queues a
+follow-up, and `Alt+Up` restores queued messages to the editor.
+
+Slash commands include `/settings` (35 Pi-aligned settings), `/model`,
+`/thinking`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`, `/name`, `/session`,
+`/compact`, `/export`, `/import`, `/copy`, `/reload`, `/mcp`, `/hotkeys`,
+`/help`, and `/changelog`. Session pickers are searchable with the keyboard;
+`Esc` cancels a dialog and `Ctrl+C` clears the editor before a second press
+exits. Settings changed in the menu are persisted to `settings.json` where
+applicable.
 
 **JSON mode** emits one compact JSON object per line. The first record is the
 session header. Subsequent records include `agent_start`, `turn_start`,

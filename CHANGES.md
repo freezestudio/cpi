@@ -121,3 +121,39 @@
 - Fixed macOS builds by exposing `mkdtemp` and sub-second `stat` fields,
   including test feature definitions, and made C tests independent of the
   nonexistent `/tmp/opencode` directory.
+
+### Interactive TUI alignment
+
+- Rebuilt interactive mode to follow Pi 1.12's terminal UI: the two-line Pi
+  logo/wordmark with version and key hints, compact and Ctrl+O-expanded startup
+  help, onboarding copy, no-model warning block, bordered editor with embedded
+  working spinner, `/` command autocomplete, fixed-height footer (cwd, git
+  branch, session name, token/cache/cost/context stats, model and thinking
+  level), and conversation scrolling.
+- Added Pi-style transcript rendering for user messages (message background),
+  markdown with headings, lists and fenced code blocks, thinking blocks, tool
+  calls/results, bash execution blocks, compaction/branch summaries, and live
+  streaming deltas. Markdown wrapping, ANSI-aware width fitting, and 256-color
+  fallbacks are handled in C without terminal helper dependencies.
+- Added interactive selectors for models (current/default first, provider
+  badges, search, Ctrl+S default), thinking levels, session resume, user-message
+  fork, session tree branch switching, and Pi's full 35-item settings menu with
+  search, descriptions, persisted values, and working queue-mode, double-Esc,
+  startup, editor/output padding and autocomplete settings.
+- Implemented Pi shortcuts and commands: Ctrl+O help expansion, Ctrl+L model
+  selector, Shift+Tab thinking cycle, Ctrl+P/Ctrl+Shift+P/Alt+P model cycle,
+  Ctrl+T thinking toggle, Alt+Enter/Ctrl+Q follow-up queueing, Enter-while-
+  streaming steering, Alt+Up queue restore, double-Esc tree/fork action, Ctrl+C
+  clear/exit pattern, Ctrl+D exit/delete, Ctrl+G external editor, Ctrl+Z
+  suspend, PageUp/PageDown transcript scrolling, and slash commands including
+  `/model`, `/thinking`, `/settings`, `/tree`, `/fork`, `/clone`, `/new`,
+  `/resume`, `/name`, `/session`, `/compact`, `/export`, `/import`, `/copy`,
+  `/reload`, `/mcp`, `/hotkeys`, `/help` and `/changelog`. Initial prompts and
+  `@file` text attachments are submitted when interactive mode starts.
+- Interactive prompts now run on a worker thread with streaming events queued
+  to the render loop. Provider streams receive a cancellation callback so Esc
+  aborts an in-flight HTTP response promptly, and tool/model/session commands
+  operate against the same runtime used by print, JSON and RPC modes.
+- Added an optional PTY end-to-end TUI test (`tests/test_tui_e2e.py`) and
+  expanded TUI unit coverage for modified keys, Kitty CSI-u input, UTF-8 editor
+  movement, Ctrl+J newline, Ctrl+O behavior and word deletion.

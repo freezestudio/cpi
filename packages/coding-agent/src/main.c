@@ -1156,6 +1156,7 @@ int pi_cli_main(int argc, char **argv) {
     bool json_mode = options.mode != NULL && strcmp(options.mode, "json") == 0;
     bool text_mode = options.mode != NULL && strcmp(options.mode, "text") == 0;
     bool print_mode = !rpc_mode && !json_mode && (options.print || !stdin_tty || !stdout_tty || (text_mode && (!stdin_tty || !stdout_tty)));
+    options.interactive = !rpc_mode && !json_mode && !print_mode;
     if (options.mode == NULL && options.print) options.mode = pi_strdup("text");
     pi_ca_runtime_t runtime;
     if (pi_ca_runtime_init(&runtime, &options, &error) != 0) {

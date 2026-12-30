@@ -100,7 +100,6 @@ const char *pi_ai_provider_env_var(const char *provider) {
     static const struct { const char *provider; const char *env; } table[] = {
         {"anthropic", "ANTHROPIC_API_KEY"},
         {"openai", "OPENAI_API_KEY"},
-        {"openai-codex", "OPENAI_API_KEY"},
         {"google", "GEMINI_API_KEY"},
         {"google-ai-ultra", "GEMINI_API_KEY"},
         {"google-vertex", "GOOGLE_CLOUD_API_KEY"},

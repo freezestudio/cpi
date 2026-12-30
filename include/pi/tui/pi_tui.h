@@ -17,12 +17,18 @@ typedef enum {
     PI_KEY_CTRL_C = 3,
     PI_KEY_CTRL_D = 4,
     PI_KEY_CTRL_E = 5,
+    PI_KEY_CTRL_F = 6,
+    PI_KEY_CTRL_G = 7,
+    PI_KEY_CTRL_J = 10,
     PI_KEY_CTRL_K = 11,
     PI_KEY_CTRL_L = 12,
     PI_KEY_CTRL_N = 14,
     PI_KEY_CTRL_O = 15,
     PI_KEY_CTRL_P = 16,
+    PI_KEY_CTRL_Q = 17,
     PI_KEY_CTRL_R = 18,
+    PI_KEY_CTRL_S = 19,
+    PI_KEY_CTRL_T = 20,
     PI_KEY_CTRL_U = 21,
     PI_KEY_CTRL_V = 22,
     PI_KEY_CTRL_W = 23,
@@ -45,6 +51,7 @@ typedef enum {
     PI_KEY_PAGE_DOWN,
     PI_KEY_INSERT,
     PI_KEY_SHIFT_ENTER,
+    PI_KEY_ALT_ENTER,
     PI_KEY_UNKNOWN
 } pi_key_type_t;
 
@@ -66,6 +73,8 @@ typedef struct pi_terminal {
     int height;
     void *saved_termios;
     bool active;
+    char pending[4096];
+    size_t pending_len;
 } pi_terminal_t;
 
 int pi_terminal_open(pi_terminal_t *terminal, bool fullscreen);

@@ -32,16 +32,23 @@ const char *pi_key_name(pi_key_type_t type) {
         case PI_KEY_PAGE_UP: return "pageUp";
         case PI_KEY_PAGE_DOWN: return "pageDown";
         case PI_KEY_SHIFT_ENTER: return "shift+enter";
+        case PI_KEY_ALT_ENTER: return "alt+enter";
         case PI_KEY_CTRL_A: return "ctrl+a";
         case PI_KEY_CTRL_C: return "ctrl+c";
         case PI_KEY_CTRL_D: return "ctrl+d";
         case PI_KEY_CTRL_E: return "ctrl+e";
+        case PI_KEY_CTRL_F: return "ctrl+f";
+        case PI_KEY_CTRL_G: return "ctrl+g";
+        case PI_KEY_CTRL_J: return "ctrl+j";
         case PI_KEY_CTRL_K: return "ctrl+k";
         case PI_KEY_CTRL_L: return "ctrl+l";
         case PI_KEY_CTRL_N: return "ctrl+n";
         case PI_KEY_CTRL_O: return "ctrl+o";
         case PI_KEY_CTRL_P: return "ctrl+p";
+        case PI_KEY_CTRL_Q: return "ctrl+q";
         case PI_KEY_CTRL_R: return "ctrl+r";
+        case PI_KEY_CTRL_S: return "ctrl+s";
+        case PI_KEY_CTRL_T: return "ctrl+t";
         case PI_KEY_CTRL_U: return "ctrl+u";
         case PI_KEY_CTRL_V: return "ctrl+v";
         case PI_KEY_CTRL_W: return "ctrl+w";
@@ -50,6 +57,45 @@ const char *pi_key_name(pi_key_type_t type) {
         case PI_KEY_CTRL_Z: return "ctrl+z";
         default: return type == PI_KEY_CHAR ? "char" : "unknown";
     }
+}
+
+static pi_key_type_t ctrl_letter_type(int code) {
+    switch (tolower(code)) {
+        case 'a': return PI_KEY_CTRL_A;
+        case 'c': return PI_KEY_CTRL_C;
+        case 'd': return PI_KEY_CTRL_D;
+        case 'e': return PI_KEY_CTRL_E;
+        case 'f': return PI_KEY_CTRL_F;
+        case 'g': return PI_KEY_CTRL_G;
+        case 'j': return PI_KEY_CTRL_J;
+        case 'k': return PI_KEY_CTRL_K;
+        case 'l': return PI_KEY_CTRL_L;
+        case 'n': return PI_KEY_CTRL_N;
+        case 'o': return PI_KEY_CTRL_O;
+        case 'p': return PI_KEY_CTRL_P;
+        case 'q': return PI_KEY_CTRL_Q;
+        case 'r': return PI_KEY_CTRL_R;
+        case 's': return PI_KEY_CTRL_S;
+        case 't': return PI_KEY_CTRL_T;
+        case 'u': return PI_KEY_CTRL_U;
+        case 'v': return PI_KEY_CTRL_V;
+        case 'w': return PI_KEY_CTRL_W;
+        case 'x': return PI_KEY_CTRL_X;
+        case 'y': return PI_KEY_CTRL_Y;
+        case 'z': return PI_KEY_CTRL_Z;
+        default: return PI_KEY_UNKNOWN;
+    }
+}
+
+static void apply_csi_modifiers(pi_key_event_t *event, const char *param) {
+    const char *semi = strchr(param, ';');
+    if (semi == NULL) return;
+    int mod = atoi(semi + 1);
+    if (mod <= 1) return;
+    int bits = mod - 1;
+    event->shift = (bits & 1) != 0;
+    event->alt = (bits & 2) != 0;
+    event->ctrl = (bits & 4) != 0;
 }
 
 size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t max_events, size_t *consumed) {
@@ -68,6 +114,12 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                 continue;
             }
             unsigned char next = (unsigned char)data[i + 1];
+            if (next == '\r' || next == '\n') {
+                event.type = PI_KEY_ALT_ENTER;
+                i += 2;
+                events[count++] = event;
+                continue;
+            }
             if (next == '[') {
                 size_t j = i + 2;
                 while (j < len && !(data[j] >= 0x40 && data[j] <= 0x7e)) j++;
@@ -122,8 +174,30 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                         else event.type = PI_KEY_ENTER;
                     } else if (code == 27) event.type = PI_KEY_ESCAPE;
                     else if (code == 127) event.type = PI_KEY_BACKSPACE;
-                    else event.type = PI_KEY_UNKNOWN;
+                    else if (code >= 32 && code <= 126) {
+                        event.type = PI_KEY_CHAR;
+                        event.text[0] = (char)code;
+                        event.text_len = 1;
+                        const char *semi = strchr(param, ';');
+                        if (semi != NULL) {
+                            int mod = atoi(semi + 1);
+                            if (mod > 1) {
+                                int bits = mod - 1;
+                                event.shift = (bits & 1) != 0;
+                                event.alt = (bits & 2) != 0;
+                                event.ctrl = (bits & 4) != 0;
+                            }
+                        }
+                        if (event.ctrl && !event.alt && code < 128) {
+                            pi_key_type_t ctrl_type = ctrl_letter_type(code);
+                            if (ctrl_type != PI_KEY_UNKNOWN) event.type = ctrl_type;
+                        }
+                    } else event.type = PI_KEY_UNKNOWN;
                 } else event.type = PI_KEY_UNKNOWN;
+                if (final == 'A' || final == 'B' || final == 'C' || final == 'D' ||
+                    final == 'H' || final == 'F') {
+                    apply_csi_modifiers(&event, param);
+                }
                 i = j + 1;
                 events[count++] = event;
                 continue;
@@ -156,7 +230,7 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
             continue;
         }
         if (c == '\n') {
-            event.type = PI_KEY_ENTER;
+            event.type = PI_KEY_CTRL_J;
             i++;
             events[count++] = event;
             continue;
@@ -179,12 +253,18 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                 case 3: event.type = PI_KEY_CTRL_C; break;
                 case 4: event.type = PI_KEY_CTRL_D; break;
                 case 5: event.type = PI_KEY_CTRL_E; break;
+                case 6: event.type = PI_KEY_CTRL_F; break;
+                case 7: event.type = PI_KEY_CTRL_G; break;
+                case 10: event.type = PI_KEY_CTRL_J; break;
                 case 11: event.type = PI_KEY_CTRL_K; break;
                 case 12: event.type = PI_KEY_CTRL_L; break;
                 case 14: event.type = PI_KEY_CTRL_N; break;
                 case 15: event.type = PI_KEY_CTRL_O; break;
                 case 16: event.type = PI_KEY_CTRL_P; break;
+                case 17: event.type = PI_KEY_CTRL_Q; break;
                 case 18: event.type = PI_KEY_CTRL_R; break;
+                case 19: event.type = PI_KEY_CTRL_S; break;
+                case 20: event.type = PI_KEY_CTRL_T; break;
                 case 21: event.type = PI_KEY_CTRL_U; break;
                 case 22: event.type = PI_KEY_CTRL_V; break;
                 case 23: event.type = PI_KEY_CTRL_W; break;
@@ -254,6 +334,7 @@ void pi_terminal_close(pi_terminal_t *terminal) {
     free(terminal->saved_termios);
     terminal->saved_termios = NULL;
     terminal->active = false;
+    terminal->pending_len = 0;
 }
 
 void pi_terminal_update_size(pi_terminal_t *terminal) {
@@ -286,18 +367,41 @@ void pi_terminal_write(const pi_terminal_t *terminal, const char *text) {
 int pi_terminal_read_keys(pi_terminal_t *terminal, int timeout_ms,
                           pi_key_event_t *events, size_t max_events) {
     if (terminal == NULL || max_events == 0) return 0;
-    struct pollfd pfd;
-    pfd.fd = terminal->input_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int ready = poll(&pfd, 1, timeout_ms);
-    if (ready <= 0) return 0;
-    char buffer[256];
-    ssize_t n = read(terminal->input_fd, buffer, sizeof(buffer));
-    if (n <= 0) return n == 0 ? -1 : 0;
-    size_t consumed = 0;
-    size_t count = pi_key_parse(buffer, (size_t)n, events, max_events, &consumed);
-    return (int)count;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (terminal->pending_len == 0) {
+            struct pollfd pfd;
+            pfd.fd = terminal->input_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int ready = poll(&pfd, 1, timeout_ms);
+            if (ready <= 0) return 0;
+            ssize_t n = read(terminal->input_fd, terminal->pending, sizeof(terminal->pending));
+            if (n <= 0) return n == 0 ? -1 : 0;
+            terminal->pending_len = (size_t)n;
+        }
+        size_t consumed = 0;
+        size_t count = pi_key_parse(terminal->pending, terminal->pending_len, events, max_events, &consumed);
+        if (consumed > 0) {
+            memmove(terminal->pending, terminal->pending + consumed, terminal->pending_len - consumed);
+            terminal->pending_len -= consumed;
+        }
+        if (count > 0) return (int)count;
+        if (consumed == 0 && terminal->pending_len > 0 && attempt == 0 &&
+            terminal->pending_len < sizeof(terminal->pending)) {
+            struct pollfd pfd;
+            pfd.fd = terminal->input_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, timeout_ms) <= 0) return 0;
+            ssize_t n = read(terminal->input_fd, terminal->pending + terminal->pending_len,
+                             sizeof(terminal->pending) - terminal->pending_len);
+            if (n <= 0) return 0;
+            terminal->pending_len += (size_t)n;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 int pi_screen_init(pi_screen_t *screen, pi_terminal_t *terminal) {
@@ -935,6 +1039,26 @@ static void line_delete(char **line, size_t *len, size_t start, size_t end) {
     *len -= end - start;
 }
 
+static size_t utf8_prev_boundary(const char *text, size_t pos) {
+    if (pos == 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)text[pos] & 0xC0) == 0x80) pos--;
+    return pos;
+}
+
+static size_t utf8_next_boundary(const char *text, size_t len, size_t pos) {
+    if (pos >= len) return len;
+    pos++;
+    while (pos < len && ((unsigned char)text[pos] & 0xC0) == 0x80) pos++;
+    return pos;
+}
+
+static size_t word_boundary_backward(const char *text, size_t pos) {
+    while (pos > 0 && isspace((unsigned char)text[pos - 1])) pos--;
+    while (pos > 0 && !isspace((unsigned char)text[pos - 1])) pos--;
+    return pos;
+}
+
 bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
     if (editor->line_count == 0) {
         editor_add_line(editor, "");
@@ -953,7 +1077,7 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             editor->col += key->text_len;
             return true;
         case PI_KEY_SHIFT_ENTER:
-        case PI_KEY_CTRL_O: {
+        case PI_KEY_CTRL_J: {
             const char *rest = editor->lines[editor->row] + editor->col;
             char *tail = pi_strdup(rest);
             editor->lines[editor->row][editor->col] = '\0';
@@ -974,9 +1098,15 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             if (key->shift) return pi_editor_handle_key(editor, &(pi_key_event_t){PI_KEY_SHIFT_ENTER, "", 0, false, false, false});
             editor->submitted = true;
             return true;
+        case PI_KEY_ALT_ENTER:
+            return true;
         case PI_KEY_BACKSPACE:
-            if (editor->col > 0) {
-                size_t prev = editor->col - 1;
+            if (editor->col > 0 && key->alt) {
+                size_t prev = word_boundary_backward(editor->lines[editor->row], editor->col);
+                line_delete(&editor->lines[editor->row], &current_len, prev, editor->col);
+                editor->col = prev;
+            } else if (editor->col > 0) {
+                size_t prev = utf8_prev_boundary(editor->lines[editor->row], editor->col);
                 line_delete(&editor->lines[editor->row], &current_len, prev, editor->col);
                 editor->col = prev;
             } else if (editor->row > 0) {
@@ -992,7 +1122,10 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             }
             return true;
         case PI_KEY_DELETE:
-            if (editor->col < current_len) line_delete(&editor->lines[editor->row], &current_len, editor->col, editor->col + 1);
+            if (editor->col < current_len) {
+                size_t next = utf8_next_boundary(editor->lines[editor->row], current_len, editor->col);
+                line_delete(&editor->lines[editor->row], &current_len, editor->col, next);
+            }
             else if (editor->row + 1 < editor->line_count) {
                 char *joined = pi_asprintf("%s%s", editor->lines[editor->row], editor->lines[editor->row + 1]);
                 free(editor->lines[editor->row]);
@@ -1003,14 +1136,14 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             }
             return true;
         case PI_KEY_LEFT:
-            if (editor->col > 0) editor->col--;
+            if (editor->col > 0) editor->col = utf8_prev_boundary(editor->lines[editor->row], editor->col);
             else if (editor->row > 0) {
                 editor->row--;
                 editor->col = strlen(editor->lines[editor->row]);
             }
             return true;
         case PI_KEY_RIGHT:
-            if (editor->col < current_len) editor->col++;
+            if (editor->col < current_len) editor->col = utf8_next_boundary(editor->lines[editor->row], current_len, editor->col);
             else if (editor->row + 1 < editor->line_count) {
                 editor->row++;
                 editor->col = 0;
@@ -1051,6 +1184,12 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
         case PI_KEY_CTRL_K:
             line_delete(&editor->lines[editor->row], &current_len, editor->col, current_len);
             return true;
+        case PI_KEY_CTRL_W: {
+            size_t prev = word_boundary_backward(editor->lines[editor->row], editor->col);
+            line_delete(&editor->lines[editor->row], &current_len, prev, editor->col);
+            editor->col = prev;
+            return true;
+        }
         case PI_KEY_CTRL_C:
         case PI_KEY_ESCAPE:
             editor->cancelled = true;

@@ -1,0 +1,3852 @@
+#if !defined(_WIN32)
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "coding_agent.h"
+#include "pi/base/pi_util.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------ */
+/* ANSI styling                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct tui_color {
+    int r, g, b;
+    int c256;
+} tui_color_t;
+
+static const tui_color_t TC_TEXT = {224, 225, 231, 252};
+static const tui_color_t TC_MUTED = {158, 161, 173, 245};
+static const tui_color_t TC_DIM = {112, 115, 131, 241};
+static const tui_color_t TC_ACCENT = {199, 143, 222, 177};
+static const tui_color_t TC_BORDER = {121, 125, 143, 243};
+static const tui_color_t TC_SUCCESS = {124, 219, 176, 114};
+static const tui_color_t TC_ERROR = {228, 142, 126, 209};
+static const tui_color_t TC_WARNING = {216, 215, 116, 185};
+static const tui_color_t TC_CORAL = {228, 138, 122, 210};
+static const tui_color_t TC_YELLOW = {234, 182, 93, 221};
+static const tui_color_t TC_BLUE = {127, 155, 224, 111};
+static const tui_color_t TC_GREEN = {124, 219, 176, 114};
+static const tui_color_t TC_VIOLET = {201, 143, 226, 177};
+static const tui_color_t TC_USER_BG = {42, 53, 90, 60};
+
+#define TUI_ATTR_BOLD 1
+#define TUI_ATTR_ITALIC 2
+#define TUI_ATTR_DIM 4
+#define TUI_ATTR_UNDERLINE 8
+#define TUI_ATTR_REVERSE 16
+
+static bool tui_truecolor(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *ct = getenv("COLORTERM");
+        cached = ct != NULL && (strstr(ct, "truecolor") != NULL || strstr(ct, "24bit") != NULL);
+    }
+    return cached != 0;
+}
+
+static void tui_emit_fg(pi_buf_t *buf, tui_color_t color) {
+    if (tui_truecolor()) pi_buf_appendf(buf, "\x1b[38;2;%d;%d;%dm", color.r, color.g, color.b);
+    else pi_buf_appendf(buf, "\x1b[38;5;%dm", color.c256);
+}
+
+static void tui_emit_bg(pi_buf_t *buf, tui_color_t color) {
+    if (tui_truecolor()) pi_buf_appendf(buf, "\x1b[48;2;%d;%d;%dm", color.r, color.g, color.b);
+    else pi_buf_appendf(buf, "\x1b[48;5;%dm", color.c256);
+}
+
+static void tui_emit_attrs(pi_buf_t *buf, int attrs) {
+    if (attrs & TUI_ATTR_BOLD) pi_buf_append(buf, "\x1b[1m");
+    if (attrs & TUI_ATTR_ITALIC) pi_buf_append(buf, "\x1b[3m");
+    if (attrs & TUI_ATTR_DIM) pi_buf_append(buf, "\x1b[2m");
+    if (attrs & TUI_ATTR_UNDERLINE) pi_buf_append(buf, "\x1b[4m");
+    if (attrs & TUI_ATTR_REVERSE) pi_buf_append(buf, "\x1b[7m");
+}
+
+static void tui_begin_style(pi_buf_t *buf, const tui_color_t *fg, const tui_color_t *bg, int attrs) {
+    pi_buf_append(buf, "\x1b[0m");
+    if (fg != NULL) tui_emit_fg(buf, *fg);
+    if (bg != NULL) tui_emit_bg(buf, *bg);
+    tui_emit_attrs(buf, attrs);
+}
+
+static void tui_reset_style(pi_buf_t *buf) {
+    pi_buf_append(buf, "\x1b[0m");
+}
+
+static void tui_append_styled(pi_buf_t *buf, const char *text, const tui_color_t *fg,
+                             const tui_color_t *bg, int attrs) {
+    if (text == NULL) return;
+    tui_begin_style(buf, fg, bg, attrs);
+    pi_buf_append(buf, text);
+    tui_reset_style(buf);
+}
+
+static void tui_append_styled_n(pi_buf_t *buf, const char *text, size_t len, const tui_color_t *fg,
+                               const tui_color_t *bg, int attrs) {
+    if (text == NULL || len == 0) return;
+    tui_begin_style(buf, fg, bg, attrs);
+    pi_buf_append_n(buf, text, len);
+    tui_reset_style(buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* Width, wrapping and line buffers                                    */
+/* ------------------------------------------------------------------ */
+
+static size_t tui_ansi_width(const char *text) {
+    if (text == NULL) return 0;
+    size_t width = 0;
+    size_t i = 0;
+    size_t len = strlen(text);
+    while (i < len) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == 0x1b) {
+            if (i + 1 < len && text[i + 1] == '[') {
+                i += 2;
+                while (i < len && !(text[i] >= 0x40 && text[i] <= 0x7e)) i++;
+                if (i < len) i++;
+                continue;
+            }
+            if (i + 1 < len && text[i + 1] == ']') {
+                i += 2;
+                while (i < len) {
+                    if (text[i] == 7) { i++; break; }
+                    if (text[i] == 0x1b && i + 1 < len && text[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        size_t seq = 1;
+        if ((c & 0xE0) == 0xC0) seq = 2;
+        else if ((c & 0xF0) == 0xE0) seq = 3;
+        else if ((c & 0xF8) == 0xF0) seq = 4;
+        if (i + seq > len) seq = len - i;
+        width += pi_utf8_width(text + i, seq);
+        i += seq;
+    }
+    return width;
+}
+
+static char *tui_truncate_ansi(const char *raw, int max_width) {
+    if (max_width < 0) max_width = 0;
+    pi_buf_t out;
+    pi_buf_init(&out);
+    size_t i = 0;
+    size_t len = raw != NULL ? strlen(raw) : 0;
+    size_t width = 0;
+    bool truncated = false;
+    bool styled = false;
+    while (i < len) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == 0x1b) {
+            size_t start = i;
+            if (i + 1 < len && raw[i + 1] == '[') {
+                i += 2;
+                while (i < len && !(raw[i] >= 0x40 && raw[i] <= 0x7e)) i++;
+                if (i < len) i++;
+            } else if (i + 1 < len && raw[i + 1] == ']') {
+                i += 2;
+                while (i < len) {
+                    if (raw[i] == 7) { i++; break; }
+                    if (raw[i] == 0x1b && i + 1 < len && raw[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
+            } else {
+                i += 2;
+            }
+            pi_buf_append_n(&out, raw + start, i - start);
+            styled = true;
+            continue;
+        }
+        size_t seq = 1;
+        if ((c & 0xE0) == 0xC0) seq = 2;
+        else if ((c & 0xF0) == 0xE0) seq = 3;
+        else if ((c & 0xF8) == 0xF0) seq = 4;
+        if (i + seq > len) seq = len - i;
+        size_t cw = pi_utf8_width(raw + i, seq);
+        if (width + cw > (size_t)max_width) { truncated = true; break; }
+        pi_buf_append_n(&out, raw + i, seq);
+        width += cw;
+        i += seq;
+    }
+    if (truncated && styled) pi_buf_append(&out, "\x1b[0m");
+    return pi_buf_steal(&out);
+}
+
+static char *tui_fit_ansi(const char *raw, int width) {
+    if (width < 0) width = 0;
+    char *truncated = tui_truncate_ansi(raw, width);
+    size_t vis = tui_ansi_width(truncated);
+    pi_buf_t out;
+    pi_buf_init(&out);
+    pi_buf_append(&out, truncated);
+    free(truncated);
+    for (size_t i = vis; i < (size_t)width; ++i) pi_buf_append_char(&out, ' ');
+    return pi_buf_steal(&out);
+}
+
+typedef struct tui_lines {
+    char **items;
+    size_t count;
+    size_t cap;
+} tui_lines_t;
+
+static void tui_lines_init(tui_lines_t *lines) {
+    memset(lines, 0, sizeof(*lines));
+}
+
+static void tui_lines_clear(tui_lines_t *lines) {
+    for (size_t i = 0; i < lines->count; ++i) free(lines->items[i]);
+    lines->count = 0;
+}
+
+static void tui_lines_free(tui_lines_t *lines) {
+    tui_lines_clear(lines);
+    free(lines->items);
+    memset(lines, 0, sizeof(*lines));
+}
+
+static void tui_lines_add_owned(tui_lines_t *lines, char *text) {
+    if (lines->count == lines->cap) {
+        size_t cap = lines->cap == 0 ? 32 : lines->cap * 2;
+        lines->items = pi_realloc(lines->items, cap * sizeof(char *));
+        lines->cap = cap;
+    }
+    lines->items[lines->count++] = text != NULL ? text : pi_strdup("");
+}
+
+static void tui_lines_add_full(tui_lines_t *lines, int width, const char *raw) {
+    tui_lines_add_owned(lines, tui_fit_ansi(raw, width));
+}
+
+static char **tui_wrap_plain(const char *text, int width, size_t *count_out) {
+    char **result = NULL;
+    size_t count = 0, cap = 0;
+    if (width < 1) width = 1;
+    const char *p = text != NULL ? text : "";
+    for (;;) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+        if (line_len == 0) {
+            if (count == cap) {
+                cap = cap == 0 ? 8 : cap * 2;
+                result = pi_realloc(result, cap * sizeof(char *));
+            }
+            result[count++] = pi_strdup("");
+        } else {
+            size_t start = 0;
+            while (start < line_len) {
+                while (start < line_len && p[start] == ' ') start++;
+                if (start >= line_len) break;
+                size_t pos = start;
+                size_t w = 0;
+                size_t last_space = (size_t)-1;
+                while (pos < line_len) {
+                    unsigned char c = (unsigned char)p[pos];
+                    size_t seq = 1;
+                    if ((c & 0xE0) == 0xC0) seq = 2;
+                    else if ((c & 0xF0) == 0xE0) seq = 3;
+                    else if ((c & 0xF8) == 0xF0) seq = 4;
+                    if (pos + seq > line_len) seq = line_len - pos;
+                    size_t cw = pi_utf8_width(p + pos, seq);
+                    if (w + cw > (size_t)width) break;
+                    if (seq == 1 && p[pos] == ' ') last_space = pos;
+                    w += cw;
+                    pos += seq;
+                }
+                size_t break_pos = pos;
+                if (pos < line_len && last_space != (size_t)-1 && last_space > start) break_pos = last_space;
+                if (break_pos == start) break_pos = pos > start ? pos : start + 1;
+                size_t end = break_pos;
+                while (end > start && p[end - 1] == ' ') end--;
+                if (count == cap) {
+                    cap = cap == 0 ? 8 : cap * 2;
+                    result = pi_realloc(result, cap * sizeof(char *));
+                }
+                result[count++] = pi_strndup(p + start, end - start);
+                start = break_pos;
+                if (start < line_len && p[start] == ' ') start++;
+            }
+        }
+        if (nl == NULL) break;
+        p = nl + 1;
+    }
+    if (count_out != NULL) *count_out = count;
+    return result;
+}
+
+static void tui_free_lines_array(char **lines, size_t count) {
+    for (size_t i = 0; i < count; ++i) free(lines[i]);
+    free(lines);
+}
+
+/* Add a styled buffer as a full-width line. */
+static void tui_add_padded(tui_lines_t *out, const char *raw, int width, int pad,
+                           const tui_color_t *bg) {
+    int avail = width - pad * 2;
+    if (avail < 1) avail = 1;
+    char *body = tui_truncate_ansi(raw != NULL ? raw : "", avail);
+    size_t vis = tui_ansi_width(body);
+    pi_buf_t buf;
+    pi_buf_init(&buf);
+    if (bg != NULL) {
+        tui_begin_style(&buf, NULL, bg, 0);
+        for (int i = 0; i < pad; ++i) pi_buf_append_char(&buf, ' ');
+        tui_reset_style(&buf);
+        pi_buf_append(&buf, body);
+        tui_begin_style(&buf, NULL, bg, 0);
+        for (int i = 0; i < pad; ++i) pi_buf_append_char(&buf, ' ');
+        size_t used = (size_t)(pad * 2) + vis;
+        while (used < (size_t)width) { pi_buf_append_char(&buf, ' '); used++; }
+        tui_reset_style(&buf);
+    } else {
+        for (int i = 0; i < pad; ++i) pi_buf_append_char(&buf, ' ');
+        pi_buf_append(&buf, body);
+        size_t used = (size_t)pad + vis;
+        while (used < (size_t)width) { pi_buf_append_char(&buf, ' '); used++; }
+    }
+    free(body);
+    tui_lines_add_owned(out, pi_buf_steal(&buf));
+}
+
+static void tui_add_blank_line(tui_lines_t *out, int width, int pad, const tui_color_t *bg) {
+    tui_add_padded(out, "", width, pad, bg);
+}
+
+/* Inline markdown styling (bold, code, italic, links). */
+static void tui_inline_markdown(pi_buf_t *out, const char *text, const tui_color_t *fg,
+                                const tui_color_t *bg, int attrs) {
+    size_t len = strlen(text);
+    size_t i = 0;
+    size_t run = 0;
+    while (i < len) {
+        if (i + 1 < len && text[i] == '*' && text[i + 1] == '*') {
+            const char *close = strstr(text + i + 2, "**");
+            if (close != NULL) {
+                if (i > run) tui_append_styled_n(out, text + run, i - run, fg, bg, attrs);
+                tui_append_styled_n(out, text + i + 2, (size_t)(close - (text + i + 2)), fg, bg, attrs | TUI_ATTR_BOLD);
+                i = (size_t)(close - text) + 2;
+                run = i;
+                continue;
+            }
+        }
+        if (text[i] == '`') {
+            const char *close = strchr(text + i + 1, '`');
+            if (close != NULL) {
+                if (i > run) tui_append_styled_n(out, text + run, i - run, fg, bg, attrs);
+                tui_append_styled_n(out, text + i + 1, (size_t)(close - (text + i + 1)), &TC_VIOLET, bg, attrs);
+                i = (size_t)(close - text) + 1;
+                run = i;
+                continue;
+            }
+        }
+        if (text[i] == '[') {
+            const char *close = strchr(text + i, ']');
+            if (close != NULL && close[1] == '(') {
+                const char *end = strchr(close + 2, ')');
+                if (end != NULL) {
+                    if (i > run) tui_append_styled_n(out, text + run, i - run, fg, bg, attrs);
+                    tui_append_styled_n(out, text + i + 1, (size_t)(close - (text + i + 1)), &TC_BLUE, bg,
+                                        attrs | TUI_ATTR_UNDERLINE);
+                    i = (size_t)(end - text) + 1;
+                    run = i;
+                    continue;
+                }
+            }
+        }
+        if (text[i] == '*' && i + 1 < len && text[i + 1] != ' ') {
+            const char *close = strchr(text + i + 1, '*');
+            if (close != NULL && close > text + i + 1) {
+                if (i > run) tui_append_styled_n(out, text + run, i - run, fg, bg, attrs);
+                tui_append_styled_n(out, text + i + 1, (size_t)(close - (text + i + 1)), fg, bg, attrs | TUI_ATTR_ITALIC);
+                i = (size_t)(close - text) + 1;
+                run = i;
+                continue;
+            }
+        }
+        i++;
+    }
+    if (len > run) tui_append_styled_n(out, text + run, len - run, fg, bg, attrs);
+}
+
+static void tui_markdown_block(tui_lines_t *out, const char *markdown, int width,
+                               int pad, const tui_color_t *bg, const tui_color_t *fg) {
+    int avail = width - pad * 2;
+    if (avail < 1) avail = 1;
+    bool in_code = false;
+    char lang[32] = "";
+    const char *p = markdown != NULL ? markdown : "";
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl != NULL ? (size_t)(nl - p) : strlen(p);
+        char *line = pi_strndup(p, ll);
+        p = nl != NULL ? nl + 1 : p + ll;
+        if (pi_str_startswith(line, "```")) {
+            if (!in_code) {
+                in_code = true;
+                snprintf(lang, sizeof(lang), "%s", line + 3);
+                char *trimmed = pi_str_trim(lang);
+                memmove(lang, trimmed, strlen(trimmed) + 1);
+                pi_buf_t b; pi_buf_init(&b);
+                tui_append_styled(&b, "```", &TC_DIM, bg, 0);
+                if (lang[0] != '\0') tui_append_styled(&b, lang, &TC_GREEN, bg, 0);
+                tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+                pi_buf_free(&b);
+            } else {
+                in_code = false;
+                pi_buf_t b; pi_buf_init(&b);
+                tui_append_styled(&b, "```", &TC_DIM, bg, 0);
+                tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+                pi_buf_free(&b);
+                lang[0] = '\0';
+            }
+            free(line);
+            continue;
+        }
+        if (in_code) {
+            pi_buf_t b; pi_buf_init(&b);
+            pi_buf_append(&b, "  ");
+            tui_append_styled(&b, line, &TC_GREEN, bg, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+            pi_buf_free(&b);
+            free(line);
+            continue;
+        }
+        size_t line_len = strlen(line);
+        if (line_len == 0) {
+            tui_add_blank_line(out, width, pad, bg);
+            free(line);
+            continue;
+        }
+        bool heading = line[0] == '#';
+        size_t heading_level = 0;
+        if (heading) {
+            while (heading_level < line_len && line[heading_level] == '#') heading_level++;
+            if (heading_level < line_len && line[heading_level] == ' ') heading_level++;
+        }
+        bool bullet = (pi_str_startswith(line, "- ") || pi_str_startswith(line, "* ") || pi_str_startswith(line, "+ "));
+        bool quote = line[0] == '>' && (line[1] == ' ' || line[1] == '\0');
+        bool rule = line_len >= 3 && line[0] == '-' && line[1] == '-' && line[2] == '-';
+        size_t number_marker = 0;
+        if (!bullet && isdigit((unsigned char)line[0])) {
+            size_t k = 0;
+            while (k < line_len && isdigit((unsigned char)line[k])) k++;
+            if (k < line_len && line[k] == '.' && k + 1 < line_len && line[k + 1] == ' ') number_marker = k + 2;
+        }
+        if (rule) {
+            pi_buf_t b; pi_buf_init(&b);
+            tui_append_styled(&b, "────────────────────────────────────────────────────────────────────────────────", &TC_DIM, bg, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+            pi_buf_free(&b);
+            free(line);
+            continue;
+        }
+        const char *content = line;
+        const char *prefix = NULL;
+        char marker[32] = "";
+        size_t wrap_width = (size_t)avail;
+        if (heading) {
+            content = line + heading_level;
+            wrap_width = (size_t)avail;
+        } else if (bullet) {
+            content = line + 2;
+            prefix = "- ";
+            wrap_width = (size_t)(avail > 2 ? avail - 2 : 1);
+        } else if (number_marker > 0) {
+            snprintf(marker, sizeof(marker), "%.*s", (int)number_marker, line);
+            content = line + number_marker;
+            prefix = marker;
+            wrap_width = (size_t)(avail > (int)number_marker ? avail - (int)number_marker : 1);
+        } else if (quote) {
+            content = line[1] == ' ' ? line + 2 : line + 1;
+            prefix = "│ ";
+            wrap_width = (size_t)(avail > 2 ? avail - 2 : 1);
+        }
+        size_t wrapped_count = 0;
+        char **wrapped = tui_wrap_plain(content, (int)wrap_width, &wrapped_count);
+        for (size_t wi = 0; wi < wrapped_count; ++wi) {
+            pi_buf_t b; pi_buf_init(&b);
+            if (heading) {
+                tui_inline_markdown(&b, wrapped[wi], &TC_WARNING, bg, TUI_ATTR_BOLD);
+            } else if (prefix != NULL) {
+                tui_append_styled(&b, wi == 0 ? prefix : (quote ? "│ " : (bullet ? "  " : (number_marker > 0 ? (marker[0] ? "   " : "  ") : "  "))),
+                                  quote ? &TC_DIM : &TC_ACCENT, bg, 0);
+                tui_inline_markdown(&b, wrapped[wi], quote ? &TC_MUTED : fg, bg, quote ? TUI_ATTR_ITALIC : 0);
+            } else {
+                tui_inline_markdown(&b, wrapped[wi], fg, bg, 0);
+            }
+            tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+            pi_buf_free(&b);
+        }
+        tui_free_lines_array(wrapped, wrapped_count);
+        free(line);
+    }
+    if (in_code) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "```", &TC_DIM, bg, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+        pi_buf_free(&b);
+    }
+    (void)lang;
+}
+
+/* ------------------------------------------------------------------ */
+/* Event queue and core state                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct tui_event_node {
+    char *type;
+    pi_json *event;
+    struct tui_event_node *next;
+} tui_event_node_t;
+
+typedef struct tui_command {
+    char *name;
+    char *description;
+    char *arg_hint;
+    bool builtin;
+} tui_command_t;
+
+typedef struct tui_item {
+    char *label;
+    char *secondary;
+    char *detail;
+    char *value;
+    bool checked;
+} tui_item_t;
+
+typedef enum tui_overlay_kind {
+    TUI_OVERLAY_NONE = 0,
+    TUI_OVERLAY_MODEL,
+    TUI_OVERLAY_THINKING,
+    TUI_OVERLAY_SETTINGS,
+    TUI_OVERLAY_SESSIONS,
+    TUI_OVERLAY_FORK,
+    TUI_OVERLAY_TREE
+} tui_overlay_kind_t;
+
+typedef struct tui_overlay {
+    tui_overlay_kind_t kind;
+    tui_item_t *items;
+    size_t count;
+    size_t cap;
+    size_t *filtered;
+    size_t filtered_count;
+    size_t selected;
+    char *filter;
+    size_t filter_len;
+    size_t filter_cap;
+    char *note;
+    int max_visible;
+} tui_overlay_t;
+
+typedef struct tui_stats {
+    long long user_messages;
+    long long assistant_messages;
+    long long tool_calls;
+    long long tool_results;
+    long long total_messages;
+    long long input;
+    long long output;
+    long long cache_read;
+    long long cache_write;
+    double cost;
+    double cache_hit_rate;
+    bool has_cache_hit;
+    long long context_tokens;
+    long long context_window;
+    int available_providers;
+} tui_stats_t;
+
+typedef struct tui_ui {
+    pi_ca_runtime_t *runtime;
+    pi_terminal_t terminal;
+    pi_screen_t screen;
+    pi_editor_t editor;
+    tui_lines_t transcript;
+    pi_json *messages;
+    pi_strlist_t notices;
+    pthread_mutex_t event_mutex;
+    tui_event_node_t *event_head;
+    tui_event_node_t *event_tail;
+    tui_command_t *commands;
+    size_t command_count;
+    size_t command_cap;
+    size_t *ac_matches;
+    size_t ac_match_count;
+    size_t ac_match_cap;
+    size_t ac_selected;
+    bool ac_open;
+    bool ac_dismissed;
+    int autocomplete_max;
+    tui_overlay_t overlay;
+    tui_stats_t stats;
+    bool busy;
+    bool expanded_header;
+    bool hide_thinking;
+    bool skill_commands;
+    bool quiet_startup;
+    bool show_hardware_cursor;
+    bool show_images;
+    long long image_width;
+    bool auto_resize_images;
+    bool block_images;
+    int editor_padding_x;
+    int output_pad;
+    char *live_text;
+    size_t live_text_len;
+    size_t live_text_cap;
+    char *live_thinking;
+    size_t live_thinking_len;
+    size_t live_thinking_cap;
+    char *active_tool;
+    char *error_text;
+    char *status_text;
+    long long last_ctrl_c_ms;
+    bool ctrl_c_armed;
+    size_t frame;
+    size_t chat_scroll;
+    bool first_prompt_done;
+    char *double_escape_action;
+    long long last_escape_ms;
+    bool escape_armed;
+} tui_ui_t;
+
+static void tui_event_callback(const char *type, const pi_json *event, void *user_data) {
+    tui_ui_t *ui = user_data;
+    if (ui == NULL) return;
+    tui_event_node_t *node = pi_malloc(sizeof(*node));
+    memset(node, 0, sizeof(*node));
+    node->type = pi_strdup(type != NULL ? type : "");
+    node->event = event != NULL ? pi_json_copy(event) : pi_json_new_object();
+    pthread_mutex_lock(&ui->event_mutex);
+    if (ui->event_tail != NULL) ui->event_tail->next = node;
+    else ui->event_head = node;
+    ui->event_tail = node;
+    pthread_mutex_unlock(&ui->event_mutex);
+}
+
+static void tui_enqueue_synthetic(tui_ui_t *ui, const char *type, const char *message) {
+    pi_json *event = pi_json_new_object();
+    if (message != NULL) pi_json_object_set_cstr(event, "message", message);
+    tui_event_callback(type, event, ui);
+    pi_json_free(event);
+}
+
+static void tui_event_queue_clear(tui_ui_t *ui) {
+    pthread_mutex_lock(&ui->event_mutex);
+    tui_event_node_t *node = ui->event_head;
+    ui->event_head = NULL;
+    ui->event_tail = NULL;
+    pthread_mutex_unlock(&ui->event_mutex);
+    while (node != NULL) {
+        tui_event_node_t *next = node->next;
+        free(node->type);
+        pi_json_free(node->event);
+        free(node);
+        node = next;
+    }
+}
+
+/* Forward declarations. */
+static void tui_rebuild_transcript(tui_ui_t *ui);
+static void tui_refresh_stats(tui_ui_t *ui);
+static void tui_load_messages(tui_ui_t *ui);
+static void tui_ac_refresh(tui_ui_t *ui);
+static void tui_rebuild_commands(tui_ui_t *ui);
+static void tui_overlay_clear(tui_ui_t *ui);
+
+/* ------------------------------------------------------------------ */
+/* Runtime helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+static const char *TUI_THINKING_LEVELS[] = {
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", NULL
+};
+
+static bool tui_valid_thinking_level(const char *level) {
+    if (level == NULL) return false;
+    for (size_t i = 0; TUI_THINKING_LEVELS[i] != NULL; ++i) {
+        if (strcmp(level, TUI_THINKING_LEVELS[i]) == 0) return true;
+    }
+    return false;
+}
+
+static size_t tui_available_thinking_levels(const pi_ai_model_t *model, const char **out, size_t max) {
+    if (model == NULL) {
+        if (max > 0) out[0] = "off";
+        return max > 0 ? 1 : 0;
+    }
+    if (!model->reasoning) {
+        if (max > 0) out[0] = "off";
+        return max > 0 ? 1 : 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; TUI_THINKING_LEVELS[i] != NULL && count < max; ++i) {
+        const char *level = TUI_THINKING_LEVELS[i];
+        bool extended = strcmp(level, "xhigh") == 0 || strcmp(level, "max") == 0;
+        pi_json *mapped = model->thinking_level_map != NULL && model->thinking_level_map->type == PI_JSON_OBJECT
+            ? pi_json_object_get(model->thinking_level_map, level) : NULL;
+        if (mapped != NULL && mapped->type == PI_JSON_NULL) continue;
+        if (extended && mapped == NULL) continue;
+        out[count++] = level;
+    }
+    if (count == 0 && max > 0) out[count++] = "off";
+    return count;
+}
+
+static const char *tui_clamp_thinking(const pi_ai_model_t *model, const char *level) {
+    const char *levels[8];
+    size_t count = tui_available_thinking_levels(model, levels, 8);
+    if (level != NULL) {
+        for (size_t i = 0; i < count; ++i) if (strcmp(levels[i], level) == 0) return levels[i];
+    }
+    int requested = -1;
+    for (size_t i = 0; TUI_THINKING_LEVELS[i] != NULL; ++i) {
+        if (level != NULL && strcmp(TUI_THINKING_LEVELS[i], level) == 0) { requested = (int)i; break; }
+    }
+    if (requested < 0) return count > 0 ? levels[0] : "off";
+    for (size_t i = (size_t)requested; TUI_THINKING_LEVELS[i] != NULL; ++i) {
+        for (size_t j = 0; j < count; ++j) if (strcmp(levels[j], TUI_THINKING_LEVELS[i]) == 0) return levels[j];
+    }
+    for (int i = requested - 1; i >= 0; --i) {
+        for (size_t j = 0; j < count; ++j) if (strcmp(levels[j], TUI_THINKING_LEVELS[i]) == 0) return levels[j];
+    }
+    return count > 0 ? levels[0] : "off";
+}
+
+static bool tui_wildcard_match(const char *pattern, const char *text) {
+    const char *p = pattern;
+    const char *t = text;
+    const char *star_p = NULL;
+    const char *star_t = NULL;
+    while (*t != '\0') {
+        if (*p == '?' || *p == *t) { p++; t++; }
+        else if (*p == '*') { star_p = p++; star_t = t; }
+        else if (star_p != NULL) { p = star_p + 1; t = ++star_t; }
+        else return false;
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+static bool tui_model_in_scope(const pi_ai_model_t *model, const char *scope) {
+    if (scope == NULL || scope[0] == '\0') return true;
+    char *copy = pi_strdup(scope);
+    char *save = NULL;
+    bool matched = false;
+    for (char *token = strtok_r(copy, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
+        char *pattern = pi_str_trim(token);
+        if (pattern[0] == '\0') continue;
+        char *colon = strrchr(pattern, ':');
+        if (colon != NULL && tui_valid_thinking_level(colon + 1)) *colon = '\0';
+        char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
+                                model->id != NULL ? model->id : "", model->name != NULL ? model->name : "");
+        char *lower_hay = pi_str_lower(hay);
+        char *lower_pattern = pi_str_lower(pattern);
+        if (strchr(pattern, '*') != NULL) {
+            if (tui_wildcard_match(pattern, model->id != NULL ? model->id : "") ||
+                tui_wildcard_match(lower_pattern, lower_hay) ||
+                tui_wildcard_match(pattern, hay)) matched = true;
+        } else if (strstr(lower_hay, lower_pattern) != NULL || pi_fuzzy_match(lower_pattern, lower_hay).matches) {
+            matched = true;
+        }
+        free(hay);
+        free(lower_hay);
+        free(lower_pattern);
+        if (matched) break;
+    }
+    free(copy);
+    return matched;
+}
+
+static bool tui_provider_available(tui_ui_t *ui, const char *provider) {
+    if (provider == NULL) return false;
+    char *key = pi_ca_catalog_api_key(&ui->runtime->catalog, provider, NULL);
+    bool available = key != NULL && key[0] != '\0';
+    free(key);
+    if (!available && ui->runtime->options->api_key != NULL && ui->runtime->options->api_key[0] != '\0') {
+        if (ui->runtime->model != NULL && strcmp(ui->runtime->model->provider, provider) == 0) available = true;
+        else if (ui->runtime->options->provider != NULL && strcmp(ui->runtime->options->provider, provider) == 0) available = true;
+    }
+    return available;
+}
+
+static bool tui_model_available(tui_ui_t *ui, const pi_ai_model_t *model) {
+    return model != NULL && tui_provider_available(ui, model->provider);
+}
+
+static size_t tui_collect_models(tui_ui_t *ui, const pi_ai_model_t ***out, bool apply_scope) {
+    const pi_ai_model_t **items = NULL;
+    size_t count = 0, cap = 0;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+        pi_ai_model_t *model = &runtime->catalog.models.items[i];
+        if (apply_scope && !tui_model_in_scope(model, runtime->options->models_scope)) continue;
+        if (!tui_model_available(ui, model)) continue;
+        if (count == cap) {
+            cap = cap == 0 ? 32 : cap * 2;
+            items = pi_realloc(items, cap * sizeof(*items));
+        }
+        items[count++] = model;
+    }
+    *out = items;
+    return count;
+}
+
+static void tui_refresh_stats(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    memset(&ui->stats, 0, sizeof(ui->stats));
+    const pi_json *entries = pi_ca_session_entries(runtime->session);
+    for (size_t i = 0; entries != NULL && i < entries->u.array.count; ++i) {
+        const pi_json *entry = entries->u.array.items[i];
+        const char *etype = pi_json_value_string(entry, "type", "");
+        const pi_json *usage = NULL;
+        if (strcmp(etype, "usage") == 0) usage = pi_json_object_get(entry, "usage");
+        else if (strcmp(etype, "compaction") == 0 || strcmp(etype, "branch_summary") == 0) {
+            usage = pi_json_object_get(entry, "usage");
+        } else if (strcmp(etype, "message") == 0) {
+            const pi_json *msg = pi_json_object_get(entry, "message");
+            if (msg == NULL) continue;
+            ui->stats.total_messages++;
+            const char *role = pi_json_value_string(msg, "role", "");
+            if (strcmp(role, "user") == 0) ui->stats.user_messages++;
+            else if (strcmp(role, "assistant") == 0) {
+                ui->stats.assistant_messages++;
+                const pi_json *content = pi_json_object_get(msg, "content");
+                if (content != NULL && content->type == PI_JSON_ARRAY) {
+                    for (size_t j = 0; j < content->u.array.count; ++j) {
+                        if (strcmp(pi_json_value_string(content->u.array.items[j], "type", ""), "toolCall") == 0) ui->stats.tool_calls++;
+                    }
+                }
+                usage = pi_json_object_get(msg, "usage");
+            } else if (strcmp(role, "toolResult") == 0) {
+                ui->stats.tool_results++;
+                usage = pi_json_object_get(msg, "usage");
+            }
+        }
+        if (usage != NULL && usage->type == PI_JSON_OBJECT) {
+            ui->stats.input += pi_json_value_int(usage, "input", 0);
+            ui->stats.output += pi_json_value_int(usage, "output", 0);
+            ui->stats.cache_read += pi_json_value_int(usage, "cacheRead", 0);
+            ui->stats.cache_write += pi_json_value_int(usage, "cacheWrite", 0);
+            const pi_json *cost = pi_json_object_get(usage, "cost");
+            if (cost != NULL) ui->stats.cost += pi_json_value_double(cost, "total", 0);
+        }
+        if (strcmp(etype, "message") == 0) {
+            const pi_json *msg = pi_json_object_get(entry, "message");
+            if (msg != NULL && strcmp(pi_json_value_string(msg, "role", ""), "assistant") == 0) {
+                const pi_json *usage2 = pi_json_object_get(msg, "usage");
+                if (usage2 != NULL) {
+                    long long prompt = pi_json_value_int(usage2, "input", 0) + pi_json_value_int(usage2, "cacheRead", 0) +
+                                       pi_json_value_int(usage2, "cacheWrite", 0);
+                    if (prompt > 0) {
+                        ui->stats.cache_hit_rate = (double)pi_json_value_int(usage2, "cacheRead", 0) * 100.0 / (double)prompt;
+                        ui->stats.has_cache_hit = true;
+                    }
+                }
+            }
+        }
+    }
+    ui->stats.context_window = runtime->model != NULL ? runtime->model->context_window : 0;
+    ui->stats.context_tokens = runtime->model != NULL && runtime->model->context_window > 0
+        ? pi_ca_runtime_context_tokens(runtime) : 0;
+    pi_strlist_t providers;
+    pi_strlist_init(&providers);
+    for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+        pi_ai_model_t *model = &runtime->catalog.models.items[i];
+        if (pi_strlist_contains(&providers, model->provider)) continue;
+        if (tui_provider_available(ui, model->provider)) pi_strlist_push(&providers, model->provider);
+    }
+    ui->stats.available_providers = (int)providers.count;
+    pi_strlist_free(&providers);
+}
+
+static char *tui_git_branch(const char *cwd) {
+    char *dir = pi_strdup(cwd != NULL ? cwd : ".");
+    for (;;) {
+        char *git = pi_path_join(dir, ".git");
+        char *head_path = pi_path_join(git, "HEAD");
+        if (pi_path_is_file(head_path)) {
+            char *head = pi_read_file(head_path, NULL);
+            char *branch = NULL;
+            if (head != NULL) {
+                char *trimmed = pi_str_trim_dup(head);
+                const char *prefix = "ref: refs/heads/";
+                if (pi_str_startswith(trimmed, prefix)) branch = pi_strdup(trimmed + strlen(prefix));
+                else if (trimmed[0] != '\0') branch = pi_strndup(trimmed, 8);
+                free(trimmed);
+                free(head);
+            }
+            free(head_path);
+            free(git);
+            free(dir);
+            return branch;
+        }
+        free(head_path);
+        free(git);
+        size_t len = strlen(dir);
+        if (len <= 1) break;
+        if (dir[len - 1] == '/') dir[--len] = '\0';
+        char *slash = strrchr(dir, '/');
+        if (slash == NULL) break;
+        if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+    }
+    free(dir);
+    return NULL;
+}
+
+static char *tui_cwd_for_footer(const char *cwd) {
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0' || cwd == NULL) return pi_strdup(cwd != NULL ? cwd : "");
+    size_t hlen = strlen(home);
+    while (hlen > 1 && home[hlen - 1] == '/') hlen--;
+    if (strncmp(cwd, home, hlen) == 0 && (cwd[hlen] == '\0' || cwd[hlen] == '/')) {
+        if (cwd[hlen] == '\0') return pi_strdup("~");
+        return pi_asprintf("~%s", cwd + hlen);
+    }
+    return pi_strdup(cwd);
+}
+
+static char *tui_format_tokens(long long count) {
+    if (count < 1000) return pi_asprintf("%lld", count);
+    if (count < 10000) return pi_asprintf("%.1fk", (double)count / 1000.0);
+    if (count < 1000000) return pi_asprintf("%.0fk", (double)count / 1000.0);
+    if (count < 10000000) return pi_asprintf("%.1fM", (double)count / 1000000.0);
+    return pi_asprintf("%.0fM", (double)count / 1000000.0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings persistence                                                */
+/* ------------------------------------------------------------------ */
+
+static pi_json *tui_load_json_object(const char *path) {
+    if (path != NULL && pi_path_exists(path)) {
+        char *error = NULL;
+        pi_json *value = pi_read_json_file(path, &error);
+        free(error);
+        if (value != NULL && value->type == PI_JSON_OBJECT) return value;
+        pi_json_free(value);
+    }
+    return pi_json_new_object();
+}
+
+static bool tui_json_set_path(pi_json *root, const char *path, pi_json *value) {
+    if (root == NULL || path == NULL) { pi_json_free(value); return false; }
+    char *copy = pi_strdup(path);
+    char *save = NULL;
+    pi_json *current = root;
+    char *last = NULL;
+    for (char *token = strtok_r(copy, ".", &save); token != NULL; token = strtok_r(NULL, ".", &save)) {
+        if (last != NULL) current = pi_json_object_ensure(current, last);
+        last = token;
+    }
+    if (last == NULL || current == NULL) { free(copy); pi_json_free(value); return false; }
+    bool ok = pi_json_object_set(current, last, value);
+    if (!ok) pi_json_free(value);
+    free(copy);
+    return ok;
+}
+
+static void tui_save_setting_value(tui_ui_t *ui, const char *key, const pi_json *value) {
+    if (ui == NULL || key == NULL || value == NULL) return;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *path = pi_path_join(runtime->agent_dir, "settings.json");
+    pi_json *disk = tui_load_json_object(path);
+    tui_json_set_path(disk, key, pi_json_copy(value));
+    pi_write_json_file(path, disk);
+    pi_json_free(disk);
+    free(path);
+    if (runtime->settings.merged != NULL) {
+        tui_json_set_path(runtime->settings.merged, key, pi_json_copy(value));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Model and thinking selection                                        */
+/* ------------------------------------------------------------------ */
+
+static void tui_append_notice(tui_ui_t *ui, const char *text);
+
+static void tui_set_model_object(tui_ui_t *ui, const pi_ai_model_t *model) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (model == NULL) return;
+    bool changed = runtime->model == NULL || strcmp(runtime->model->provider, model->provider) != 0 ||
+                   strcmp(runtime->model->id, model->id) != 0;
+    char *old_provider = runtime->model != NULL ? pi_strdup(runtime->model->provider) : NULL;
+    pi_ai_model_free(runtime->model);
+    runtime->model = pi_ai_model_copy(model);
+    bool same_provider = old_provider != NULL && strcmp(old_provider, model->provider) == 0;
+    if (!(runtime->options->api_key != NULL && runtime->options->api_key[0] != '\0' &&
+          (same_provider || old_provider == NULL))) {
+        free(runtime->api_key);
+        runtime->api_key = pi_ca_catalog_api_key(&runtime->catalog, model->provider, NULL);
+    }
+    free(old_provider);
+    const char *effective = tui_clamp_thinking(runtime->model, runtime->thinking_level);
+    bool thinking_changed = runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0;
+    if (thinking_changed) {
+        free(runtime->thinking_level);
+        runtime->thinking_level = pi_strdup(effective);
+    }
+    if (runtime->agent == NULL) {
+        pi_ca_runtime_reload_agent(runtime);
+    } else {
+        pi_agent_set_model(runtime->agent, runtime->model);
+        pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
+        pi_ca_runtime_reload_agent(runtime);
+    }
+    if (changed) pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
+    if (thinking_changed) pi_ca_session_append_thinking_change(runtime->session, runtime->thinking_level);
+    tui_refresh_stats(ui);
+}
+
+static void tui_set_thinking_level(tui_ui_t *ui, const char *level) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const char *effective = tui_clamp_thinking(runtime->model, level);
+    if (runtime->thinking_level != NULL && strcmp(runtime->thinking_level, effective) == 0) return;
+    free(runtime->thinking_level);
+    runtime->thinking_level = pi_strdup(effective);
+    if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, effective);
+    pi_ca_session_append_thinking_change(runtime->session, effective);
+}
+
+static void tui_cycle_thinking(tui_ui_t *ui) {
+    const char *levels[8];
+    size_t count = tui_available_thinking_levels(ui->runtime->model, levels, 8);
+    if (count <= 1) return;
+    size_t current = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (ui->runtime->thinking_level != NULL && strcmp(ui->runtime->thinking_level, levels[i]) == 0) { current = i; break; }
+    }
+    tui_set_thinking_level(ui, levels[(current + 1) % count]);
+    tui_refresh_stats(ui);
+}
+
+static void tui_cycle_model(tui_ui_t *ui, int direction) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const pi_ai_model_t **models = NULL;
+    size_t count = tui_collect_models(ui, &models, true);
+    if (count == 0) { free(models); return; }
+    size_t current = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (runtime->model != NULL && strcmp(models[i]->provider, runtime->model->provider) == 0 &&
+            strcmp(models[i]->id, runtime->model->id) == 0) { current = i; break; }
+    }
+    size_t next = direction >= 0 ? (current + 1) % count : (current + count - 1) % count;
+    tui_set_model_object(ui, models[next]);
+    free(models);
+}
+
+static void tui_set_model_value(tui_ui_t *ui, const char *value) {
+    if (value == NULL) return;
+    const char *slash = strchr(value, '/');
+    if (slash == NULL) return;
+    char *provider = pi_strndup(value, (size_t)(slash - value));
+    const char *id = slash + 1;
+    pi_ai_model_t *model = pi_ai_model_find_exact(&ui->runtime->catalog.models, provider, id);
+    if (model != NULL) tui_set_model_object(ui, model);
+    free(provider);
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands used by slash autocomplete                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct tui_builtin_command {
+    const char *name;
+    const char *description;
+    const char *arg_hint;
+} tui_builtin_command_t;
+
+static const tui_builtin_command_t TUI_BUILTIN_COMMANDS[] = {
+    {"settings", "Open settings menu", NULL},
+    {"model", "Select model (opens selector UI)", "<provider/model>"},
+    {"tree", "Navigate session tree (switch branches)", NULL},
+    {"thinking", "Set thinking level", "<level>"},
+    {"scoped-models", "Enable/disable models for Ctrl+P cycling", NULL},
+    {"export", "Export session (HTML default, or specify path: .html/.jsonl)", NULL},
+    {"import", "Import a JSONL session, preserving its ID and working directory", NULL},
+    {"share", "Share session via a Radius artifact or a GitHub gist", NULL},
+    {"bug", "Report a bug to the Pi developers", "<description>"},
+    {"copy", "Copy last agent message to clipboard", NULL},
+    {"name", "Set session display name", NULL},
+    {"session", "Show session info and stats", NULL},
+    {"changelog", "Show changelog entries", NULL},
+    {"hotkeys", "Show all keyboard shortcuts", NULL},
+    {"fork", "Create a new fork from a previous user message", NULL},
+    {"clone", "Duplicate the current session at the current position", NULL},
+    {"trust", "Save project trust decision for future sessions", NULL},
+    {"login", "Configure provider authentication", "<provider>"},
+    {"logout", "Remove provider authentication", NULL},
+    {"new", "Start a new session", NULL},
+    {"compact", "Manually compact the session context", NULL},
+    {"resume", "Resume another session", NULL},
+    {"reload", "Reload keybindings, extensions, skills, prompts, themes, and context files", NULL},
+    {"quit", "Quit pi", NULL},
+    {NULL, NULL, NULL}
+};
+
+static void tui_command_clear(tui_ui_t *ui) {
+    for (size_t i = 0; i < ui->command_count; ++i) {
+        free(ui->commands[i].name);
+        free(ui->commands[i].description);
+        free(ui->commands[i].arg_hint);
+    }
+    free(ui->commands);
+    ui->commands = NULL;
+    ui->command_count = 0;
+    ui->command_cap = 0;
+}
+
+static void tui_command_add(tui_ui_t *ui, const char *name, const char *description,
+                            const char *arg_hint, bool builtin) {
+    if (name == NULL || name[0] == '\0') return;
+    if (ui->command_count == ui->command_cap) {
+        size_t cap = ui->command_cap == 0 ? 32 : ui->command_cap * 2;
+        ui->commands = pi_realloc(ui->commands, cap * sizeof(*ui->commands));
+        ui->command_cap = cap;
+    }
+    tui_command_t *cmd = &ui->commands[ui->command_count++];
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->name = pi_strdup(name);
+    cmd->description = pi_strdup(description != NULL ? description : "");
+    cmd->arg_hint = arg_hint != NULL ? pi_strdup(arg_hint) : NULL;
+    cmd->builtin = builtin;
+}
+
+static void tui_rebuild_commands(tui_ui_t *ui) {
+    tui_command_clear(ui);
+    for (size_t i = 0; TUI_BUILTIN_COMMANDS[i].name != NULL; ++i) {
+        tui_command_add(ui, TUI_BUILTIN_COMMANDS[i].name, TUI_BUILTIN_COMMANDS[i].description,
+                        TUI_BUILTIN_COMMANDS[i].arg_hint, true);
+    }
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (!runtime->options->no_mcp && pi_strlist_contains(&runtime->resources.extensions, "builtin:mcp")) {
+        tui_command_add(ui, "mcp", "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure", NULL, true);
+    }
+    for (size_t i = 0; i < runtime->resources.template_count; ++i) {
+        const pi_ca_prompt_template_t *tpl = &runtime->resources.templates[i];
+        tui_command_add(ui, tpl->name, tpl->description, NULL, false);
+    }
+    if (ui->skill_commands) {
+        for (size_t i = 0; i < runtime->resources.skill_count; ++i) {
+            const pi_ca_skill_t *skill = &runtime->resources.skills[i];
+            char *name = pi_asprintf("skill:%s", skill->name);
+            tui_command_add(ui, name, skill->description, NULL, false);
+            free(name);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Transcript rendering                                                */
+/* ------------------------------------------------------------------ */
+
+static void tui_render_thinking_lines(tui_lines_t *out, const char *text, int width, int pad,
+                                      const tui_color_t *bg, bool hidden) {
+    if (text == NULL || text[0] == '\0') return;
+    if (hidden) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "Thinking...", &TC_MUTED, bg, TUI_ATTR_ITALIC);
+        tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+        pi_buf_free(&b);
+        return;
+    }
+    int avail = width - pad * 2;
+    if (avail < 1) avail = 1;
+    size_t count = 0;
+    char **lines = tui_wrap_plain(text, avail, &count);
+    for (size_t i = 0; i < count; ++i) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, lines[i], &TC_DIM, bg, TUI_ATTR_ITALIC);
+        tui_add_padded(out, pi_buf_cstr(&b), width, pad, bg);
+        pi_buf_free(&b);
+    }
+    tui_free_lines_array(lines, count);
+}
+
+static void tui_render_user_message(tui_ui_t *ui, tui_lines_t *out, const pi_json *msg) {
+    int width = ui->screen.width;
+    int pad = ui->output_pad;
+    char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+    if (text == NULL || text[0] == '\0') { free(text); return; }
+    tui_add_blank_line(out, width, pad, &TC_USER_BG);
+    tui_markdown_block(out, text, width, pad, &TC_USER_BG, &TC_TEXT);
+    tui_add_blank_line(out, width, pad, &TC_USER_BG);
+    free(text);
+}
+
+static void tui_render_assistant_message(tui_ui_t *ui, tui_lines_t *out, const pi_json *msg) {
+    int width = ui->screen.width;
+    int pad = ui->output_pad;
+    bool have_block = false;
+    tui_add_blank_line(out, width, pad, NULL);
+    const pi_json *content = pi_json_object_get(msg, "content");
+    if (content != NULL && content->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < content->u.array.count; ++i) {
+            const pi_json *block = content->u.array.items[i];
+            const char *type = pi_json_value_string(block, "type", "");
+            if (strcmp(type, "text") == 0) {
+                const pi_json *value = pi_json_object_get(block, "text");
+                if (value == NULL || value->type != PI_JSON_STRING || value->u.string.len == 0) continue;
+                if (have_block) tui_add_blank_line(out, width, pad, NULL);
+                tui_markdown_block(out, value->u.string.ptr, width, pad, NULL, &TC_TEXT);
+                have_block = true;
+            } else if (strcmp(type, "thinking") == 0) {
+                const pi_json *value = pi_json_object_get(block, "thinking");
+                if (value == NULL || value->type != PI_JSON_STRING || value->u.string.len == 0) continue;
+                if (have_block) tui_add_blank_line(out, width, pad, NULL);
+                tui_render_thinking_lines(out, value->u.string.ptr, width, pad, NULL, ui->hide_thinking);
+                have_block = true;
+            } else if (strcmp(type, "toolCall") == 0) {
+                if (have_block) tui_add_blank_line(out, width, pad, NULL);
+                const char *name = pi_json_value_string(block, "name", "tool");
+                const pi_json *args = pi_json_object_get(block, "arguments");
+                char *args_text = args != NULL ? pi_json_dump(args, -1, NULL) : pi_strdup("{}");
+                pi_buf_t b; pi_buf_init(&b);
+                tui_append_styled(&b, "→ ", &TC_ACCENT, NULL, TUI_ATTR_BOLD);
+                tui_append_styled(&b, name, &TC_TEXT, NULL, TUI_ATTR_BOLD);
+                if (args_text != NULL) {
+                    pi_buf_append_char(&b, ' ');
+                    tui_append_styled(&b, args_text, &TC_MUTED, NULL, 0);
+                }
+                tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+                pi_buf_free(&b);
+                free(args_text);
+                have_block = true;
+            }
+        }
+    }
+    const char *error = pi_json_value_string(msg, "errorMessage", NULL);
+    if (error != NULL && error[0] != '\0') {
+        if (have_block) tui_add_blank_line(out, width, pad, NULL);
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        size_t count = 0;
+        char **lines = tui_wrap_plain(error, avail, &count);
+        for (size_t i = 0; i < count; ++i) {
+            pi_buf_t b; pi_buf_init(&b);
+            tui_append_styled(&b, i == 0 ? "Error: " : "  ", &TC_ERROR, NULL, TUI_ATTR_BOLD);
+            tui_append_styled(&b, lines[i], &TC_ERROR, NULL, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+            pi_buf_free(&b);
+        }
+        tui_free_lines_array(lines, count);
+        have_block = true;
+    }
+    if (!have_block) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "(empty response)", &TC_DIM, NULL, TUI_ATTR_ITALIC);
+        tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+        pi_buf_free(&b);
+    }
+    tui_add_blank_line(out, width, pad, NULL);
+}
+
+static void tui_render_tool_result(tui_ui_t *ui, tui_lines_t *out, const pi_json *msg) {
+    int width = ui->screen.width;
+    int pad = ui->output_pad;
+    bool error = pi_json_value_bool(msg, "isError", 0);
+    const char *name = pi_json_value_string(msg, "toolName", "tool");
+    tui_add_blank_line(out, width, pad, NULL);
+    pi_buf_t b; pi_buf_init(&b);
+    tui_append_styled(&b, error ? "✗ " : "✓ ", error ? &TC_ERROR : &TC_SUCCESS, NULL, TUI_ATTR_BOLD);
+    tui_append_styled(&b, name, &TC_TEXT, NULL, TUI_ATTR_BOLD);
+    if (error) tui_append_styled(&b, " (error)", &TC_ERROR, NULL, 0);
+    tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+    pi_buf_free(&b);
+    char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+    if (text != NULL && text[0] != '\0') {
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        const char *p = text;
+        while (*p != '\0') {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+            char *line = pi_strndup(p, len);
+            int inner = avail - 2; if (inner < 1) inner = 1;
+            size_t count = 0;
+            char **wrapped = tui_wrap_plain(line, inner, &count);
+            for (size_t i = 0; i < count; ++i) {
+                pi_buf_t lb; pi_buf_init(&lb);
+                tui_append_styled(&lb, "  ", &TC_DIM, NULL, 0);
+                tui_append_styled(&lb, wrapped[i], error ? &TC_ERROR : &TC_MUTED, NULL, 0);
+                tui_add_padded(out, pi_buf_cstr(&lb), width, pad, NULL);
+                pi_buf_free(&lb);
+            }
+            tui_free_lines_array(wrapped, count);
+            free(line);
+            if (nl == NULL) break;
+            p = nl + 1;
+        }
+    }
+    free(text);
+    tui_add_blank_line(out, width, pad, NULL);
+}
+
+static void tui_render_bash_message(tui_ui_t *ui, tui_lines_t *out, const pi_json *msg) {
+    int width = ui->screen.width;
+    int pad = ui->output_pad;
+    const char *command = pi_json_value_string(msg, "command", "");
+    const char *output = pi_json_value_string(msg, "output", "");
+    pi_buf_t line; pi_buf_init(&line);
+    tui_begin_style(&line, &TC_BORDER, NULL, 0);
+    for (int i = 0; i < width; ++i) pi_buf_append(&line, "─");
+    tui_reset_style(&line);
+    tui_add_blank_line(out, width, pad, NULL);
+    tui_lines_add_full(out, width, pi_buf_cstr(&line));
+    pi_buf_free(&line);
+    pi_buf_t cmd; pi_buf_init(&cmd);
+    tui_append_styled(&cmd, " $", &TC_SUCCESS, NULL, TUI_ATTR_BOLD);
+    pi_buf_append_char(&cmd, ' ');
+    tui_append_styled(&cmd, command, &TC_TEXT, NULL, 0);
+    tui_add_padded(out, pi_buf_cstr(&cmd), width, pad, NULL);
+    pi_buf_free(&cmd);
+    tui_add_blank_line(out, width, pad, NULL);
+    if (output != NULL && output[0] != '\0') {
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        const char *p = output;
+        while (*p != '\0') {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+            char *row = pi_strndup(p, len);
+            size_t count = 0;
+            char **wrapped = tui_wrap_plain(row, avail, &count);
+            for (size_t i = 0; i < count; ++i) {
+                pi_buf_t ob; pi_buf_init(&ob);
+                tui_append_styled(&ob, wrapped[i], &TC_TEXT, NULL, 0);
+                tui_add_padded(out, pi_buf_cstr(&ob), width, pad, NULL);
+                pi_buf_free(&ob);
+            }
+            tui_free_lines_array(wrapped, count);
+            free(row);
+            if (nl == NULL) break;
+            p = nl + 1;
+        }
+    }
+    tui_add_blank_line(out, width, pad, NULL);
+    pi_buf_t bottom; pi_buf_init(&bottom);
+    tui_begin_style(&bottom, &TC_BORDER, NULL, 0);
+    for (int i = 0; i < width; ++i) pi_buf_append(&bottom, "─");
+    tui_reset_style(&bottom);
+    tui_lines_add_full(out, width, pi_buf_cstr(&bottom));
+    pi_buf_free(&bottom);
+}
+
+static void tui_render_summary_message(tui_ui_t *ui, tui_lines_t *out, const pi_json *msg, const char *label) {
+    int width = ui->screen.width;
+    int pad = ui->output_pad;
+    char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+    if (text == NULL || text[0] == '\0') {
+        free(text);
+        const char *summary = pi_json_value_string(msg, "summary", NULL);
+        text = pi_strdup(summary != NULL ? summary : "");
+    }
+    tui_add_blank_line(out, width, pad, NULL);
+    pi_buf_t b; pi_buf_init(&b);
+    tui_append_styled(&b, label, &TC_ACCENT, NULL, TUI_ATTR_BOLD);
+    tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+    pi_buf_free(&b);
+    if (text[0] != '\0') tui_markdown_block(out, text, width, pad, NULL, &TC_TEXT);
+    tui_add_blank_line(out, width, pad, NULL);
+    free(text);
+}
+
+static void tui_rebuild_transcript(tui_ui_t *ui) {
+    int width = ui->screen.width > 0 ? ui->screen.width : 80;
+    int pad = ui->output_pad;
+    if (pad < 0) pad = 0;
+    if (pad * 2 >= width) pad = 0;
+    tui_lines_clear(&ui->transcript);
+    if (ui->messages != NULL && ui->messages->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < ui->messages->u.array.count; ++i) {
+            const pi_json *msg = ui->messages->u.array.items[i];
+            const char *role = pi_json_value_string(msg, "role", "");
+            if (strcmp(role, "system") == 0) continue;
+            if (strcmp(role, "user") == 0) tui_render_user_message(ui, &ui->transcript, msg);
+            else if (strcmp(role, "assistant") == 0) tui_render_assistant_message(ui, &ui->transcript, msg);
+            else if (strcmp(role, "toolResult") == 0) tui_render_tool_result(ui, &ui->transcript, msg);
+            else if (strcmp(role, "bashExecution") == 0) tui_render_bash_message(ui, &ui->transcript, msg);
+            else if (strcmp(role, "compactionSummary") == 0) tui_render_summary_message(ui, &ui->transcript, msg, "Compacted history");
+            else if (strcmp(role, "branchSummary") == 0) tui_render_summary_message(ui, &ui->transcript, msg, "Branch summary");
+            else if (strcmp(role, "custom") == 0) {
+                char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+                if (text[0] != '\0') {
+                    tui_add_blank_line(&ui->transcript, width, pad, NULL);
+                    tui_markdown_block(&ui->transcript, text, width, pad, NULL, &TC_MUTED);
+                    tui_add_blank_line(&ui->transcript, width, pad, NULL);
+                }
+                free(text);
+            }
+        }
+    }
+    if (ui->busy && ((ui->live_text != NULL && ui->live_text[0] != '\0') ||
+                     (ui->live_thinking != NULL && ui->live_thinking[0] != '\0'))) {
+        tui_add_blank_line(&ui->transcript, width, pad, NULL);
+        if (ui->live_thinking != NULL && ui->live_thinking[0] != '\0') {
+            tui_render_thinking_lines(&ui->transcript, ui->live_thinking, width, pad, NULL, ui->hide_thinking);
+            if (ui->live_text != NULL && ui->live_text[0] != '\0') tui_add_blank_line(&ui->transcript, width, pad, NULL);
+        }
+        if (ui->live_text != NULL && ui->live_text[0] != '\0') {
+            tui_markdown_block(&ui->transcript, ui->live_text, width, pad, NULL, &TC_TEXT);
+        }
+        tui_add_blank_line(&ui->transcript, width, pad, NULL);
+    }
+    if (ui->error_text != NULL && ui->error_text[0] != '\0') {
+        tui_add_blank_line(&ui->transcript, width, pad, NULL);
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        size_t count = 0;
+        char **lines = tui_wrap_plain(ui->error_text, avail, &count);
+        for (size_t i = 0; i < count; ++i) {
+            pi_buf_t b; pi_buf_init(&b);
+            tui_append_styled(&b, lines[i], &TC_ERROR, NULL, 0);
+            tui_add_padded(&ui->transcript, pi_buf_cstr(&b), width, pad, NULL);
+            pi_buf_free(&b);
+        }
+        tui_free_lines_array(lines, count);
+        tui_add_blank_line(&ui->transcript, width, pad, NULL);
+    }
+    if (ui->notices.count > 0) {
+        tui_add_blank_line(&ui->transcript, width, pad, NULL);
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        for (size_t i = 0; i < ui->notices.count; ++i) {
+            const char *note = ui->notices.items[i];
+            if (note == NULL || note[0] == '\0') { tui_add_blank_line(&ui->transcript, width, pad, NULL); continue; }
+            size_t count = 0;
+            char **lines = tui_wrap_plain(note, avail, &count);
+            for (size_t j = 0; j < count; ++j) {
+                pi_buf_t b; pi_buf_init(&b);
+                tui_append_styled(&b, lines[j], &TC_MUTED, NULL, 0);
+                tui_add_padded(&ui->transcript, pi_buf_cstr(&b), width, pad, NULL);
+                pi_buf_free(&b);
+            }
+            tui_free_lines_array(lines, count);
+        }
+    }
+}
+
+static void tui_load_messages(tui_ui_t *ui) {
+    pi_json_free(ui->messages);
+    ui->messages = pi_ca_session_context_messages(ui->runtime->session);
+    if (ui->messages == NULL) ui->messages = pi_json_new_array();
+    tui_rebuild_transcript(ui);
+}
+
+static void tui_append_notice(tui_ui_t *ui, const char *text) {
+    if (ui == NULL || text == NULL) return;
+    if (ui->notices.count > 0) pi_strlist_push(&ui->notices, "");
+    const char *p = text;
+    while (true) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+        char *line = pi_strndup(p, len);
+        pi_strlist_push_owned(&ui->notices, line);
+        if (nl == NULL) break;
+        p = nl + 1;
+    }
+    tui_rebuild_transcript(ui);
+}
+
+/* ------------------------------------------------------------------ */
+/* Slash autocomplete                                                  */
+/* ------------------------------------------------------------------ */
+
+static void tui_ac_refresh(tui_ui_t *ui) {
+    ui->ac_match_count = 0;
+    ui->ac_open = false;
+    if (ui->ac_dismissed) return;
+    char *text = pi_editor_get_text(&ui->editor);
+    size_t len = strlen(text);
+    if (len == 0 || text[0] != '/' || ui->editor.row != 0 || ui->editor.col != len) {
+        free(text);
+        return;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        if (isspace((unsigned char)text[i])) { free(text); return; }
+    }
+    char *query = pi_str_lower(text + 1);
+    for (size_t i = 0; i < ui->command_count; ++i) {
+        tui_command_t *cmd = &ui->commands[i];
+        char *lower = pi_str_lower(cmd->name);
+        bool match = query[0] == '\0' || strstr(lower, query) != NULL || pi_fuzzy_match(query, lower).matches;
+        free(lower);
+        if (!match) continue;
+        if (ui->ac_match_count == ui->ac_match_cap) {
+            size_t cap = ui->ac_match_cap == 0 ? 32 : ui->ac_match_cap * 2;
+            ui->ac_matches = pi_realloc(ui->ac_matches, cap * sizeof(size_t));
+            ui->ac_match_cap = cap;
+        }
+        ui->ac_matches[ui->ac_match_count++] = i;
+    }
+    free(query);
+    free(text);
+    if (ui->ac_match_count > 0) {
+        ui->ac_open = true;
+        if (ui->ac_selected >= ui->ac_match_count) ui->ac_selected = ui->ac_match_count - 1;
+    }
+}
+
+static tui_command_t *tui_ac_selected_command(tui_ui_t *ui) {
+    if (!ui->ac_open || ui->ac_selected >= ui->ac_match_count) return NULL;
+    size_t index = ui->ac_matches[ui->ac_selected];
+    return index < ui->command_count ? &ui->commands[index] : NULL;
+}
+
+static int tui_ac_visible_limit(tui_ui_t *ui) {
+    int limit = ui->autocomplete_max;
+    if (limit < 3) limit = 3;
+    if (limit > 20) limit = 20;
+    return limit;
+}
+
+static void tui_ac_render(tui_ui_t *ui, tui_lines_t *out, int width) {
+    if (!ui->ac_open || ui->ac_match_count == 0) return;
+    int max_visible = tui_ac_visible_limit(ui);
+    size_t start = ui->ac_selected >= (size_t)max_visible ? ui->ac_selected - (size_t)max_visible + 1 : 0;
+    size_t end = start + (size_t)max_visible;
+    if (end > ui->ac_match_count) end = ui->ac_match_count;
+    if (end - start < (size_t)max_visible) start = end >= (size_t)max_visible ? end - (size_t)max_visible : 0;
+    size_t primary_width = 0;
+    for (size_t i = 0; i < ui->ac_match_count; ++i) {
+        tui_command_t *cmd = &ui->commands[ui->ac_matches[i]];
+        size_t w = strlen(cmd->name);
+        if (w > primary_width) primary_width = w;
+    }
+    primary_width += 2;
+    for (size_t i = start; i < end; ++i) {
+        tui_command_t *cmd = &ui->commands[ui->ac_matches[i]];
+        bool selected = i == ui->ac_selected;
+        pi_buf_t b; pi_buf_init(&b);
+        if (selected) tui_begin_style(&b, &TC_ACCENT, NULL, 0);
+        else tui_begin_style(&b, &TC_TEXT, NULL, 0);
+        pi_buf_append(&b, selected ? "→ " : "  ");
+        pi_buf_append(&b, cmd->name);
+        size_t name_w = strlen(cmd->name);
+        for (size_t p = name_w; p < primary_width; ++p) pi_buf_append_char(&b, ' ');
+        char *desc = NULL;
+        if (cmd->arg_hint != NULL && cmd->arg_hint[0] != '\0') {
+            desc = pi_asprintf("%s — %s", cmd->arg_hint, cmd->description != NULL ? cmd->description : "");
+        } else {
+            desc = pi_strdup(cmd->description != NULL ? cmd->description : "");
+        }
+        if (selected) {
+            pi_buf_append(&b, desc);
+            tui_reset_style(&b);
+        } else {
+            tui_reset_style(&b);
+            tui_begin_style(&b, &TC_MUTED, NULL, 0);
+            pi_buf_append(&b, desc);
+            tui_reset_style(&b);
+        }
+        free(desc);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    }
+    if (ui->ac_match_count > (size_t)max_visible) {
+        char *scroll = pi_asprintf("  (%zu/%zu)", ui->ac_selected + 1, ui->ac_match_count);
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, scroll, &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        free(scroll);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Overlay helpers and model/thinking/session selectors                */
+/* ------------------------------------------------------------------ */
+
+static void tui_item_free(tui_item_t *item) {
+    free(item->label);
+    free(item->secondary);
+    free(item->detail);
+    free(item->value);
+    memset(item, 0, sizeof(*item));
+}
+
+static void tui_overlay_clear(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
+    free(ov->items);
+    free(ov->filtered);
+    free(ov->filter);
+    free(ov->note);
+    memset(ov, 0, sizeof(*ov));
+    ov->kind = TUI_OVERLAY_NONE;
+}
+
+static void tui_overlay_add_item(tui_ui_t *ui, const char *label, const char *secondary,
+                                 const char *detail, const char *value, bool checked) {
+    tui_overlay_t *ov = &ui->overlay;
+    if (ov->count == ov->cap) {
+        size_t cap = ov->cap == 0 ? 32 : ov->cap * 2;
+        ov->items = pi_realloc(ov->items, cap * sizeof(*ov->items));
+        ov->cap = cap;
+    }
+    tui_item_t *item = &ov->items[ov->count++];
+    memset(item, 0, sizeof(*item));
+    item->label = pi_strdup(label != NULL ? label : "");
+    item->secondary = secondary != NULL ? pi_strdup(secondary) : NULL;
+    item->detail = detail != NULL ? pi_strdup(detail) : NULL;
+    item->value = value != NULL ? pi_strdup(value) : NULL;
+    item->checked = checked;
+}
+
+static char *tui_single_line(const char *text, size_t max_width) {
+    if (text == NULL) return pi_strdup("");
+    char *copy = pi_strdup(text);
+    for (char *p = copy; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\n' || c == '\r' || c == '\t' || c < 32) *p = ' ';
+    }
+    char *trimmed = pi_str_trim_dup(copy);
+    free(copy);
+    char *result = pi_utf8_truncate(trimmed, max_width, "");
+    free(trimmed);
+    return result;
+}
+
+static bool tui_item_matches(const tui_item_t *item, const char *query, bool label_only) {
+    if (query == NULL || query[0] == '\0') return true;
+    char *hay = label_only
+        ? pi_strdup(item->label != NULL ? item->label : "")
+        : pi_asprintf("%s %s %s", item->label != NULL ? item->label : "",
+                       item->secondary != NULL ? item->secondary : "",
+                       item->detail != NULL ? item->detail : "");
+    char *lower_hay = pi_str_lower(hay);
+    char *lower_query = pi_str_lower(query);
+    bool match = strstr(lower_hay, lower_query) != NULL || pi_fuzzy_match(lower_query, lower_hay).matches;
+    free(hay); free(lower_hay); free(lower_query);
+    return match;
+}
+
+static void tui_overlay_refilter(tui_ui_t *ui, bool reset_selected) {
+    tui_overlay_t *ov = &ui->overlay;
+    free(ov->filtered);
+    ov->filtered = ov->count > 0 ? pi_malloc(ov->count * sizeof(size_t)) : NULL;
+    ov->filtered_count = 0;
+    for (size_t i = 0; i < ov->count; ++i) {
+        if (tui_item_matches(&ov->items[i], ov->filter, ov->kind == TUI_OVERLAY_SETTINGS)) {
+            ov->filtered[ov->filtered_count++] = i;
+        }
+    }
+    if (reset_selected) ov->selected = 0;
+    if (ov->filtered_count == 0) ov->selected = 0;
+    else if (ov->selected >= ov->filtered_count) ov->selected = ov->filtered_count - 1;
+}
+
+static tui_item_t *tui_overlay_selected(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    if (ov->filtered_count == 0 || ov->selected >= ov->filtered_count) return NULL;
+    return &ov->items[ov->filtered[ov->selected]];
+}
+
+static void tui_overlay_move(tui_ui_t *ui, int delta) {
+    tui_overlay_t *ov = &ui->overlay;
+    if (ov->filtered_count == 0) return;
+    long long next = (long long)ov->selected + delta;
+    long long count = (long long)ov->filtered_count;
+    while (next < 0) next += count;
+    while (next >= count) next -= count;
+    ov->selected = (size_t)next;
+}
+
+static void tui_open_model_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_MODEL;
+    ui->overlay.max_visible = 10;
+    const pi_ai_model_t **models = NULL;
+    size_t count = tui_collect_models(ui, &models, false);
+    size_t *order = count > 0 ? pi_malloc(count * sizeof(size_t)) : NULL;
+    size_t order_count = 0;
+    size_t current_index = SIZE_MAX;
+    size_t default_index = SIZE_MAX;
+    const char *default_provider = pi_ca_settings_string(&ui->runtime->settings, "defaultProvider", NULL);
+    const char *default_model = pi_ca_settings_string(&ui->runtime->settings, "defaultModel", NULL);
+    for (size_t i = 0; i < count; ++i) {
+        if (ui->runtime->model != NULL && strcmp(ui->runtime->model->provider, models[i]->provider) == 0 &&
+            strcmp(ui->runtime->model->id, models[i]->id) == 0) current_index = i;
+        if (default_provider != NULL && default_model != NULL &&
+            strcmp(default_provider, models[i]->provider) == 0 && strcmp(default_model, models[i]->id) == 0) default_index = i;
+    }
+    if (current_index != SIZE_MAX) order[order_count++] = current_index;
+    if (default_index != SIZE_MAX && default_index != current_index) order[order_count++] = default_index;
+    for (size_t i = 0; i < count; ++i) {
+        if (i == current_index || i == default_index) continue;
+        order[order_count++] = i;
+    }
+    for (size_t k = 0; k < order_count; ++k) {
+        const pi_ai_model_t *model = models[order[k]];
+        bool current = ui->runtime->model != NULL && strcmp(ui->runtime->model->provider, model->provider) == 0 &&
+                       strcmp(ui->runtime->model->id, model->id) == 0;
+        char *value = pi_asprintf("%s/%s", model->provider, model->id);
+        char *detail = pi_asprintf("Model Name: %s", model->name != NULL ? model->name : model->id);
+        tui_overlay_add_item(ui, model->id, model->provider, detail, value, current);
+        free(value); free(detail);
+    }
+    free(order);
+    free(models);
+    tui_overlay_refilter(ui, true);
+    ui->overlay.selected = 0;
+    ui->overlay.note = pi_strdup("Model catalogs refreshed.");
+}
+
+static void tui_open_thinking_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_THINKING;
+    ui->overlay.max_visible = 10;
+    const char *levels[8];
+    size_t count = tui_available_thinking_levels(ui->runtime->model, levels, 8);
+    const char *current = ui->runtime->thinking_level != NULL ? ui->runtime->thinking_level : "off";
+    for (size_t i = 0; i < count; ++i) {
+        tui_overlay_add_item(ui, levels[i], NULL, NULL, levels[i], strcmp(levels[i], current) == 0);
+    }
+    tui_overlay_refilter(ui, true);
+    for (size_t i = 0; i < ui->overlay.filtered_count; ++i) {
+        if (ui->overlay.items[ui->overlay.filtered[i]].checked) { ui->overlay.selected = i; break; }
+    }
+}
+
+typedef enum tui_setting_type { TUI_SETTING_BOOL, TUI_SETTING_INT, TUI_SETTING_ENUM } tui_setting_type_t;
+typedef enum tui_setting_field {
+    TUI_SET_AUTO_COMPACT,
+    TUI_SET_SHOW_IMAGES,
+    TUI_SET_IMAGE_WIDTH,
+    TUI_SET_AUTO_RESIZE_IMAGES,
+    TUI_SET_BLOCK_IMAGES,
+    TUI_SET_SKILL_COMMANDS,
+    TUI_SET_HARDWARE_CURSOR,
+    TUI_SET_EDITOR_PADDING,
+    TUI_SET_OUTPUT_PADDING,
+    TUI_SET_AUTOCOMPLETE_MAX,
+    TUI_SET_HIDE_THINKING,
+    TUI_SET_STEERING_MODE,
+    TUI_SET_FOLLOW_UP_MODE,
+    TUI_SET_QUIET_STARTUP,
+    TUI_SET_DOUBLE_ESCAPE,
+    TUI_SET_HTTP_TIMEOUT,
+    TUI_SET_GENERIC
+} tui_setting_field_t;
+
+typedef struct tui_setting_def {
+    const char *name;
+    const char *key;
+    const char *description;
+    tui_setting_type_t type;
+    tui_setting_field_t field;
+    long long min;
+    long long max;
+    long long step;
+    const char *const *values;
+    const char *default_value;
+} tui_setting_def_t;
+
+static const char *const TUI_VALUES_BOOL[] = {"true", "false", NULL};
+static const char *const TUI_VALUES_STEERING[] = {"one-at-a-time", "all", NULL};
+static const char *const TUI_VALUES_TRANSPORT[] = {"sse", "websocket", "websocket-cached", "auto", NULL};
+static const char *const TUI_VALUES_SHARE[] = {"auto", "gist", "radius", NULL};
+static const char *const TUI_VALUES_HTTP_TIMEOUT[] = {"300000", "600000", "0", NULL};
+static const char *const TUI_VALUES_CACHE_WARMING[] = {"off", "streaming", "idle", NULL};
+static const char *const TUI_VALUES_IMAGE_WIDTH[] = {"60", "80", "120", NULL};
+static const char *const TUI_VALUES_MERMAID[] = {"off", "final", "streaming", NULL};
+static const char *const TUI_VALUES_QUIET_STARTUP[] = {"true", "header", "false", NULL};
+static const char *const TUI_VALUES_PROJECT_TRUST[] = {"ask", "always", "never", NULL};
+static const char *const TUI_VALUES_DOUBLE_ESCAPE[] = {"tree", "fork", "none", NULL};
+static const char *const TUI_VALUES_TREE_FILTER[] = {"default", "no-tools", "user-only", "labeled-only", "all", NULL};
+static const char *const TUI_VALUES_CONFIGURE[] = {"configure", NULL};
+static const char *const TUI_VALUES_TUI_MODE[] = {"regular", "fullscreen", NULL};
+static const char *const TUI_VALUES_EXIT_OUTPUT[] = {"transcript", "resume-hint", NULL};
+static const char *const TUI_VALUES_SCROLLBAR[] = {"auto", "always", "hidden", NULL};
+static const char *const TUI_VALUES_WHEEL[] = {"auto", "1", "2", "3", "5", "10", NULL};
+static const char *const TUI_VALUES_THEME[] = {"dark", "light", NULL};
+
+static const tui_setting_def_t TUI_SETTING_DEFS[] = {
+    {"Auto-compact", "compaction.enabled", "Automatically compact context when it gets too large", TUI_SETTING_BOOL, TUI_SET_AUTO_COMPACT, 0, 0, 0, NULL, NULL},
+    {"Show images", "terminal.showImages", "Render images inline in terminal", TUI_SETTING_BOOL, TUI_SET_SHOW_IMAGES, 0, 0, 0, NULL, NULL},
+    {"Image width", "terminal.imageWidthCells", "Preferred inline image width in terminal cells", TUI_SETTING_ENUM, TUI_SET_IMAGE_WIDTH, 0, 0, 0, TUI_VALUES_IMAGE_WIDTH, "60"},
+    {"Auto-resize images", "images.autoResize", "Resize large images to 2000x2000 max for better model compatibility", TUI_SETTING_BOOL, TUI_SET_AUTO_RESIZE_IMAGES, 0, 0, 0, NULL, NULL},
+    {"Block images", "images.blockImages", "Prevent images from being sent to LLM providers", TUI_SETTING_BOOL, TUI_SET_BLOCK_IMAGES, 0, 0, 0, NULL, NULL},
+    {"Skill commands", "enableSkillCommands", "Register skills as /skill:name commands", TUI_SETTING_BOOL, TUI_SET_SKILL_COMMANDS, 0, 0, 0, NULL, NULL},
+    {"Show hardware cursor", "showHardwareCursor", "Use the terminal cursor instead of Pi's drawn cursor", TUI_SETTING_BOOL, TUI_SET_HARDWARE_CURSOR, 0, 0, 0, NULL, NULL},
+    {"Editor padding", "editorPaddingX", "Horizontal padding for input editor (0-3)", TUI_SETTING_INT, TUI_SET_EDITOR_PADDING, 0, 3, 1, NULL, NULL},
+    {"Output padding", "outputPad", "Horizontal padding for messages, tool output, and command output", TUI_SETTING_INT, TUI_SET_OUTPUT_PADDING, 0, 1, 1, NULL, NULL},
+    {"Autocomplete max items", "autocompleteMaxVisible", "Max visible items in autocomplete dropdown (3-20)", TUI_SETTING_INT, TUI_SET_AUTOCOMPLETE_MAX, 3, 20, 1, NULL, NULL},
+    {"Clear on shrink", "terminal.clearOnShrink", "Clear empty rows when content shrinks (may cause flicker)", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "false"},
+    {"Terminal progress", "terminal.showTerminalProgress", "Show OSC 9;4 progress indicators in the terminal tab bar", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "false"},
+    {"Steering mode", "steeringMode", "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", TUI_SETTING_ENUM, TUI_SET_STEERING_MODE, 0, 0, 0, TUI_VALUES_STEERING, "one-at-a-time"},
+    {"Follow-up mode", "followUpMode", "Option+Enter queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", TUI_SETTING_ENUM, TUI_SET_FOLLOW_UP_MODE, 0, 0, 0, TUI_VALUES_STEERING, "one-at-a-time"},
+    {"Transport", "transport", "Preferred transport for providers that support multiple transports", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_TRANSPORT, "auto"},
+    {"Session share destination", "sessionShareDestination", "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_SHARE, "auto"},
+    {"HTTP idle timeout", "httpIdleTimeoutMs", "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", TUI_SETTING_ENUM, TUI_SET_HTTP_TIMEOUT, 0, 0, 0, TUI_VALUES_HTTP_TIMEOUT, "300000"},
+    {"Cache warming", "cacheWarming", "off; streaming while the agent runs; idle also between runs while continuation stays profitable", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_CACHE_WARMING, "idle"},
+    {"Hide thinking", "hideThinkingBlock", "Hide thinking blocks in assistant responses", TUI_SETTING_BOOL, TUI_SET_HIDE_THINKING, 0, 0, 0, NULL, NULL},
+    {"Mermaid diagrams", "markdown.mermaid", "Render Mermaid code blocks as Unicode diagrams", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_MERMAID, "streaming"},
+    {"Show link URLs", "markdown.showLinkUrls", "Print link targets after link text, also when the terminal makes links clickable", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "false"},
+    {"Collapse changelog", "collapseChangelog", "Show condensed changelog after updates", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "false"},
+    {"Quiet startup", "quietStartup", "Disable verbose printing at startup", TUI_SETTING_ENUM, TUI_SET_QUIET_STARTUP, 0, 0, 0, TUI_VALUES_QUIET_STARTUP, "false"},
+    {"Default project trust", "defaultProjectTrust", "Fallback behavior when no extension or saved trust decision decides project trust", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_PROJECT_TRUST, "ask"},
+    {"Double-escape action", "doubleEscapeAction", "Action when pressing Escape twice with empty editor", TUI_SETTING_ENUM, TUI_SET_DOUBLE_ESCAPE, 0, 0, 0, TUI_VALUES_DOUBLE_ESCAPE, "tree"},
+    {"Tree filter mode", "treeFilterMode", "Default filter when opening /tree", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_TREE_FILTER, "default"},
+    {"Warnings", "warnings", "Enable or disable individual warnings", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_CONFIGURE, "configure"},
+    {"Notices", "notices", "Notices about cache misses, cache warming, compaction costs and dropped reasoning", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_CONFIGURE, "configure"},
+    {"Default thinking level per model", "modelThinkingLevels", "Override the default thinking level for specific models.", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_CONFIGURE, "configure"},
+    {"TUI mode", "tuiMode", "Interface layout; regular mode uses the terminal's normal scrollback", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_TUI_MODE, "fullscreen"},
+    {"Fullscreen exit output", "fullscreenExitOutput", "Print the transcript or only a session resume hint when exiting fullscreen mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_EXIT_OUTPUT, "transcript"},
+    {"Fullscreen scrollbar", "fullscreenScrollbar", "Scrollbar behavior in fullscreen mode; has no effect in regular mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_SCROLLBAR, "auto"},
+    {"Fullscreen copy on select", "fullscreenCopyOnSelect", "Automatically copy selected text in fullscreen mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "true"},
+    {"Fullscreen wheel scrolling", "fullscreenWheelScrollLines", "Lines per mouse-wheel event in fullscreen mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_WHEEL, "auto"},
+    {"Theme", "theme", "Color theme for the interface", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_THEME, "dark"},
+    {NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL}
+};
+
+static long long tui_setting_current(tui_ui_t *ui, const tui_setting_def_t *def) {
+    switch (def->field) {
+        case TUI_SET_AUTO_COMPACT: return ui->runtime->auto_compaction ? 1 : 0;
+        case TUI_SET_SHOW_IMAGES: return ui->show_images ? 1 : 0;
+        case TUI_SET_AUTO_RESIZE_IMAGES: return ui->auto_resize_images ? 1 : 0;
+        case TUI_SET_BLOCK_IMAGES: return ui->block_images ? 1 : 0;
+        case TUI_SET_SKILL_COMMANDS: return ui->skill_commands ? 1 : 0;
+        case TUI_SET_HARDWARE_CURSOR: return ui->show_hardware_cursor ? 1 : 0;
+        case TUI_SET_EDITOR_PADDING: return ui->editor_padding_x;
+        case TUI_SET_OUTPUT_PADDING: return ui->output_pad;
+        case TUI_SET_AUTOCOMPLETE_MAX: return ui->autocomplete_max;
+        case TUI_SET_HIDE_THINKING: return ui->hide_thinking ? 1 : 0;
+        default: return 0;
+    }
+}
+
+static void tui_setting_current_string(tui_ui_t *ui, const tui_setting_def_t *def, char *buf, size_t size) {
+    const char *current = NULL;
+    switch (def->field) {
+        case TUI_SET_IMAGE_WIDTH: snprintf(buf, size, "%lld", ui->image_width); return;
+        case TUI_SET_STEERING_MODE: current = ui->runtime->steering_mode; break;
+        case TUI_SET_FOLLOW_UP_MODE: current = ui->runtime->follow_up_mode; break;
+        case TUI_SET_QUIET_STARTUP: current = pi_ca_settings_string(&ui->runtime->settings, def->key, def->default_value); break;
+        case TUI_SET_DOUBLE_ESCAPE: current = ui->double_escape_action; break;
+        case TUI_SET_HTTP_TIMEOUT: {
+            long long timeout = pi_ca_settings_int(&ui->runtime->settings, def->key, 300000);
+            snprintf(buf, size, "%lld", timeout);
+            return;
+        }
+        default:
+            if (def->values == TUI_VALUES_BOOL) {
+                bool value = pi_ca_settings_bool(&ui->runtime->settings, def->key, def->default_value != NULL && strcmp(def->default_value, "true") == 0);
+                snprintf(buf, size, "%s", value ? "true" : "false");
+                return;
+            }
+            current = pi_ca_settings_string(&ui->runtime->settings, def->key, def->default_value);
+            break;
+    }
+    if (current == NULL) current = def->default_value != NULL ? def->default_value : "";
+    snprintf(buf, size, "%s", current);
+}
+
+static void tui_setting_format(tui_ui_t *ui, const tui_setting_def_t *def, char *buf, size_t size) {
+    if (def->type == TUI_SETTING_ENUM) {
+        tui_setting_current_string(ui, def, buf, size);
+        return;
+    }
+    long long value = tui_setting_current(ui, def);
+    if (def->type == TUI_SETTING_BOOL) snprintf(buf, size, "%s", value ? "true" : "false");
+    else snprintf(buf, size, "%lld", value);
+}
+
+static void tui_setting_apply(tui_ui_t *ui, const tui_setting_def_t *def) {
+    pi_json *json_value = NULL;
+    if (def->type == TUI_SETTING_ENUM) {
+        char current[128];
+        tui_setting_current_string(ui, def, current, sizeof(current));
+        size_t count = 0;
+        while (def->values != NULL && def->values[count] != NULL) count++;
+        if (count <= 1) return;
+        const char *next_value = def->values != NULL && count > 0 ? def->values[0] : "";
+        for (size_t i = 0; i < count; ++i) {
+            if (strcmp(def->values[i], current) == 0) { next_value = def->values[(i + 1) % count]; break; }
+        }
+        switch (def->field) {
+            case TUI_SET_IMAGE_WIDTH: ui->image_width = atoll(next_value); break;
+            case TUI_SET_STEERING_MODE:
+                free(ui->runtime->steering_mode);
+                ui->runtime->steering_mode = pi_strdup(next_value);
+                if (ui->runtime->agent != NULL) pi_agent_set_queue_modes(ui->runtime->agent, next_value, NULL);
+                break;
+            case TUI_SET_FOLLOW_UP_MODE:
+                free(ui->runtime->follow_up_mode);
+                ui->runtime->follow_up_mode = pi_strdup(next_value);
+                if (ui->runtime->agent != NULL) pi_agent_set_queue_modes(ui->runtime->agent, NULL, next_value);
+                break;
+            case TUI_SET_QUIET_STARTUP: ui->quiet_startup = strcmp(next_value, "false") != 0; break;
+            case TUI_SET_DOUBLE_ESCAPE:
+                free(ui->double_escape_action);
+                ui->double_escape_action = pi_strdup(next_value);
+                break;
+            default: break;
+        }
+        if (def->field == TUI_SET_HTTP_TIMEOUT || def->field == TUI_SET_IMAGE_WIDTH) json_value = pi_json_new_int(atoll(next_value));
+        else if (def->values == TUI_VALUES_BOOL) json_value = pi_json_new_bool(strcmp(next_value, "true") == 0);
+        else json_value = pi_json_new_cstr(next_value);
+    } else {
+        long long value = tui_setting_current(ui, def);
+        if (def->type == TUI_SETTING_BOOL) {
+            value = value ? 0 : 1;
+            json_value = pi_json_new_bool(value != 0);
+        } else {
+            value += def->step > 0 ? def->step : 1;
+            if (value > def->max) value = def->min;
+            json_value = pi_json_new_int(value);
+        }
+        switch (def->field) {
+            case TUI_SET_AUTO_COMPACT: ui->runtime->auto_compaction = value != 0; break;
+            case TUI_SET_SHOW_IMAGES: ui->show_images = value != 0; break;
+            case TUI_SET_AUTO_RESIZE_IMAGES: ui->auto_resize_images = value != 0; break;
+            case TUI_SET_BLOCK_IMAGES: ui->block_images = value != 0; break;
+            case TUI_SET_SKILL_COMMANDS: ui->skill_commands = value != 0; tui_rebuild_commands(ui); tui_ac_refresh(ui); break;
+            case TUI_SET_HARDWARE_CURSOR: ui->show_hardware_cursor = value != 0; break;
+            case TUI_SET_EDITOR_PADDING: ui->editor_padding_x = (int)value; break;
+            case TUI_SET_OUTPUT_PADDING: ui->output_pad = (int)value; tui_rebuild_transcript(ui); break;
+            case TUI_SET_AUTOCOMPLETE_MAX: ui->autocomplete_max = (int)value; break;
+            case TUI_SET_HIDE_THINKING: ui->hide_thinking = value != 0; tui_rebuild_transcript(ui); break;
+            default: break;
+        }
+    }
+    tui_save_setting_value(ui, def->key, json_value);
+    pi_json_free(json_value);
+}
+
+static void tui_open_settings(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_SETTINGS;
+    ui->overlay.max_visible = 10;
+    for (size_t i = 0; TUI_SETTING_DEFS[i].name != NULL; ++i) {
+        const tui_setting_def_t *def = &TUI_SETTING_DEFS[i];
+        char value[128];
+        tui_setting_format(ui, def, value, sizeof(value));
+        tui_overlay_add_item(ui, def->name, value, def->description, def->key, false);
+    }
+    tui_overlay_refilter(ui, true);
+}
+
+static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *notice) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    pi_ca_session_t *loaded = pi_ca_session_load(path, NULL);
+    if (loaded == NULL) { tui_append_notice(ui, "Could not load session."); return false; }
+    pi_ca_session_free(runtime->session);
+    runtime->session = loaded;
+    const pi_json *entries = pi_ca_session_entries(runtime->session);
+    const char *recorded_provider = NULL;
+    const char *recorded_model = NULL;
+    const char *recorded_thinking = NULL;
+    for (size_t i = 0; entries != NULL && i < entries->u.array.count; ++i) {
+        const pi_json *entry = entries->u.array.items[i];
+        const char *etype = pi_json_value_string(entry, "type", "");
+        if (strcmp(etype, "model_change") == 0) {
+            recorded_provider = pi_json_value_string(entry, "provider", NULL);
+            recorded_model = pi_json_value_string(entry, "modelId", NULL);
+        } else if (strcmp(etype, "thinking_level_change") == 0) {
+            recorded_thinking = pi_json_value_string(entry, "thinkingLevel", NULL);
+        }
+    }
+    if (recorded_provider != NULL && recorded_model != NULL) {
+        pi_ai_model_t *model = pi_ai_model_find_exact(&runtime->catalog.models, recorded_provider, recorded_model);
+        if (model != NULL) {
+            pi_ai_model_free(runtime->model);
+            runtime->model = pi_ai_model_copy(model);
+        }
+    }
+    const char *effective_thinking = tui_clamp_thinking(runtime->model, recorded_thinking != NULL ? recorded_thinking : runtime->thinking_level);
+    free(runtime->thinking_level);
+    runtime->thinking_level = pi_strdup(effective_thinking);
+    pi_ca_runtime_reload_agent(runtime);
+    if (runtime->agent != NULL) {
+        pi_json *messages = pi_ca_session_context_messages(runtime->session);
+        pi_agent_set_messages(runtime->agent, messages);
+        pi_json_free(messages);
+    }
+    free(ui->error_text); ui->error_text = NULL;
+    ui->live_text[0] = '\0'; ui->live_text_len = 0;
+    ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+    pi_strlist_free(&ui->notices); pi_strlist_init(&ui->notices);
+    ui->chat_scroll = 0;
+    tui_load_messages(ui);
+    tui_refresh_stats(ui);
+    tui_rebuild_transcript(ui);
+    if (notice != NULL) tui_append_notice(ui, notice);
+    return true;
+}
+
+static void tui_open_sessions_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_SESSIONS;
+    ui->overlay.max_visible = 10;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *session_dir = runtime->session_dir != NULL ? pi_strdup(runtime->session_dir)
+        : pi_ca_default_session_dir(runtime->cwd, runtime->agent_dir);
+    pi_json *sessions = pi_ca_session_list(runtime->agent_dir, session_dir, false);
+    free(session_dir);
+    if (sessions != NULL && sessions->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < sessions->u.array.count; ++i) {
+            const pi_json *item = sessions->u.array.items[i];
+            const char *path = pi_json_value_string(item, "path", "");
+            const char *id = pi_json_value_string(item, "id", "");
+            const char *name = pi_json_value_string(item, "name", NULL);
+            const char *first = pi_json_value_string(item, "firstMessage", NULL);
+            const char *cwd = pi_json_value_string(item, "cwd", "");
+            long long count = pi_json_value_int(item, "messageCount", 0);
+            char *label = name != NULL && name[0] != '\0' ? pi_strdup(name) : pi_strndup(id, 12);
+            char *first_line = tui_single_line(first != NULL && first[0] != '\0' ? first : NULL, 72);
+            char *secondary = first_line[0] != '\0'
+                ? pi_asprintf("%s · %lld messages · %s", first_line, count, cwd)
+                : pi_asprintf("%lld messages · %s", count, cwd);
+            tui_overlay_add_item(ui, label, secondary, path, path, false);
+            free(first_line); free(label); free(secondary);
+        }
+    }
+    pi_json_free(sessions);
+    tui_overlay_refilter(ui, true);
+}
+
+static void tui_open_fork_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_FORK;
+    ui->overlay.max_visible = 10;
+    const pi_json *entries = pi_ca_session_entries(ui->runtime->session);
+    for (size_t i = 0; entries != NULL && i < entries->u.array.count; ++i) {
+        const pi_json *entry = entries->u.array.items[i];
+        if (strcmp(pi_json_value_string(entry, "type", ""), "message") != 0) continue;
+        const pi_json *msg = pi_json_object_get(entry, "message");
+        if (msg == NULL || strcmp(pi_json_value_string(msg, "role", ""), "user") != 0) continue;
+        char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+        char *label = tui_single_line(text[0] != '\0' ? text : "(empty message)", 80);
+        char *detail = tui_single_line(text, 160);
+        const char *id = pi_json_value_string(entry, "id", "");
+        char *secondary = pi_asprintf("message %zu", i + 1);
+        tui_overlay_add_item(ui, label, secondary, detail, id, false);
+        free(text); free(label); free(detail); free(secondary);
+    }
+    tui_overlay_refilter(ui, true);
+    if (ui->overlay.filtered_count > 0) ui->overlay.selected = ui->overlay.filtered_count - 1;
+}
+
+static const char *tui_entry_summary(const pi_json *entry, char **text_out) {
+    *text_out = NULL;
+    const char *type = pi_json_value_string(entry, "type", "");
+    if (strcmp(type, "message") == 0) {
+        const pi_json *msg = pi_json_object_get(entry, "message");
+        const char *role = pi_json_value_string(msg, "role", "message");
+        char *text = pi_ai_content_text_alloc(pi_json_object_get(msg, "content"));
+        *text_out = text;
+        if (strcmp(role, "user") == 0) return "user";
+        if (strcmp(role, "assistant") == 0) return "assistant";
+        if (strcmp(role, "toolResult") == 0) return "tool";
+        if (strcmp(role, "bashExecution") == 0) return "bash";
+        return role;
+    }
+    if (strcmp(type, "compaction") == 0) { *text_out = pi_strdup("Compacted history"); return "compaction"; }
+    if (strcmp(type, "branch_summary") == 0) { *text_out = pi_strdup("Branch summary"); return "summary"; }
+    if (strcmp(type, "session_info") == 0) { *text_out = pi_strdup(pi_json_value_string(entry, "name", "")); return "name"; }
+    if (strcmp(type, "model_change") == 0) {
+        *text_out = pi_asprintf("%s/%s", pi_json_value_string(entry, "provider", ""), pi_json_value_string(entry, "modelId", ""));
+        return "model";
+    }
+    if (strcmp(type, "thinking_level_change") == 0) {
+        *text_out = pi_strdup(pi_json_value_string(entry, "thinkingLevel", ""));
+        return "thinking";
+    }
+    if (strcmp(type, "custom") == 0) { *text_out = pi_strdup(pi_json_value_string(entry, "customType", "custom")); return "custom"; }
+    return type;
+}
+
+static void tui_open_tree_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_TREE;
+    ui->overlay.max_visible = 10;
+    pi_json *path = pi_ca_session_active_path(ui->runtime->session);
+    size_t selectable = 0;
+    for (size_t i = 0; path != NULL && i < path->u.array.count; ++i) {
+        const pi_json *entry = path->u.array.items[i];
+        const char *id = pi_json_value_string(entry, "id", "");
+        char *text = NULL;
+        const char *kind = tui_entry_summary(entry, &text);
+        if (text == NULL) text = pi_strdup("");
+        char *single = tui_single_line(text, 90);
+        char *label = pi_asprintf("%s: %s", kind, single);
+        char *detail = tui_single_line(text, 160);
+        bool current = strcmp(id, pi_ca_session_leaf(ui->runtime->session)) == 0;
+        tui_overlay_add_item(ui, label, id, detail, id, current);
+        selectable++;
+        free(single); free(label); free(detail); free(text);
+        if (current) ui->overlay.selected = selectable - 1;
+    }
+    pi_json_free(path);
+    tui_overlay_refilter(ui, false);
+    if (ui->overlay.filtered_count > 0 && ui->overlay.selected >= ui->overlay.filtered_count) {
+        ui->overlay.selected = ui->overlay.filtered_count - 1;
+    }
+}
+
+static void tui_sync_agent_messages(tui_ui_t *ui) {
+    if (ui->runtime->agent == NULL) return;
+    pi_json *messages = pi_ca_session_context_messages(ui->runtime->session);
+    pi_agent_set_messages(ui->runtime->agent, messages);
+    pi_json_free(messages);
+}
+
+static void tui_reset_live_state(tui_ui_t *ui) {
+    ui->live_text[0] = '\0'; ui->live_text_len = 0;
+    ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+    free(ui->error_text); ui->error_text = NULL;
+    ui->chat_scroll = 0;
+}
+
+static bool tui_fork_at_entry(tui_ui_t *ui, const char *entry_id, const char *notice) {
+    char *error = NULL;
+    pi_ca_session_t *forked = pi_ca_session_fork_at(ui->runtime->session, entry_id,
+                                                    ui->runtime->session_dir, ui->runtime->agent_dir, &error);
+    if (forked == NULL) {
+        char *message = pi_asprintf("Could not fork session: %s", error != NULL ? error : "unknown error");
+        tui_append_notice(ui, message);
+        free(message); free(error);
+        return false;
+    }
+    free(error);
+    pi_ca_session_free(ui->runtime->session);
+    ui->runtime->session = forked;
+    tui_sync_agent_messages(ui);
+    tui_reset_live_state(ui);
+    pi_strlist_free(&ui->notices); pi_strlist_init(&ui->notices);
+    tui_load_messages(ui);
+    tui_refresh_stats(ui);
+    tui_rebuild_transcript(ui);
+    if (notice != NULL) tui_append_notice(ui, notice);
+    return true;
+}
+
+static void tui_save_default_model(tui_ui_t *ui) {
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL || item->value == NULL) return;
+    const char *slash = strchr(item->value, '/');
+    if (slash == NULL) return;
+    char *provider = pi_strndup(item->value, (size_t)(slash - item->value));
+    const char *model = slash + 1;
+    pi_json *pv = pi_json_new_cstr(provider);
+    pi_json *mv = pi_json_new_cstr(model);
+    tui_save_setting_value(ui, "defaultProvider", pv);
+    tui_save_setting_value(ui, "defaultModel", mv);
+    pi_json_free(pv); pi_json_free(mv);
+    free(ui->overlay.note);
+    ui->overlay.note = pi_asprintf("Saved default model: %s/%s", provider, model);
+    free(provider);
+}
+
+static void tui_overlay_confirm(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL) {
+        if (ov->kind == TUI_OVERLAY_SETTINGS) return;
+        tui_overlay_clear(ui);
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_MODEL) {
+        char *value = pi_strdup(item->value);
+        tui_overlay_clear(ui);
+        tui_set_model_value(ui, value);
+        free(value);
+    } else if (ov->kind == TUI_OVERLAY_THINKING) {
+        char *value = pi_strdup(item->value);
+        tui_overlay_clear(ui);
+        tui_set_thinking_level(ui, value);
+        tui_refresh_stats(ui);
+        free(value);
+    } else if (ov->kind == TUI_OVERLAY_SETTINGS) {
+        const tui_setting_def_t *def = NULL;
+        for (size_t i = 0; TUI_SETTING_DEFS[i].name != NULL; ++i) {
+            if (strcmp(TUI_SETTING_DEFS[i].key, item->value) == 0) { def = &TUI_SETTING_DEFS[i]; break; }
+        }
+        if (def == NULL) return;
+        size_t selected_before = ov->selected;
+        tui_setting_apply(ui, def);
+        char value[32];
+        tui_setting_format(ui, def, value, sizeof(value));
+        free(item->secondary);
+        item->secondary = pi_strdup(value);
+        if (ov->filter != NULL && ov->filter[0] != '\0') {
+            tui_overlay_refilter(ui, false);
+            ov->selected = selected_before;
+            if (ov->selected >= ov->filtered_count && ov->filtered_count > 0) ov->selected = ov->filtered_count - 1;
+        }
+    } else if (ov->kind == TUI_OVERLAY_SESSIONS) {
+        char *path = pi_strdup(item->value);
+        tui_overlay_clear(ui);
+        tui_switch_session_path(ui, path, "Resumed session.");
+        free(path);
+    } else if (ov->kind == TUI_OVERLAY_FORK) {
+        char *id = pi_strdup(item->value);
+        tui_overlay_clear(ui);
+        tui_fork_at_entry(ui, id, "Forked to new session.");
+        free(id);
+    } else if (ov->kind == TUI_OVERLAY_TREE) {
+        char *id = pi_strdup(item->value);
+        tui_overlay_clear(ui);
+        if (pi_ca_session_set_leaf(ui->runtime->session, id) == 0) {
+            tui_sync_agent_messages(ui);
+            tui_reset_live_state(ui);
+            tui_load_messages(ui);
+            tui_refresh_stats(ui);
+            tui_rebuild_transcript(ui);
+            tui_append_notice(ui, "Switched branch.");
+        } else {
+            tui_append_notice(ui, "Could not switch branch.");
+        }
+        free(id);
+    }
+}
+
+static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
+    tui_overlay_t *ov = &ui->overlay;
+    (void)running;
+    switch (key->type) {
+        case PI_KEY_ESCAPE:
+        case PI_KEY_CTRL_C:
+            tui_overlay_clear(ui);
+            return;
+        case PI_KEY_UP:
+            tui_overlay_move(ui, -1);
+            return;
+        case PI_KEY_DOWN:
+            tui_overlay_move(ui, 1);
+            return;
+        case PI_KEY_PAGE_UP:
+            tui_overlay_move(ui, -(ov->max_visible > 0 ? ov->max_visible : 10));
+            return;
+        case PI_KEY_PAGE_DOWN:
+            tui_overlay_move(ui, ov->max_visible > 0 ? ov->max_visible : 10);
+            return;
+        case PI_KEY_ENTER:
+            tui_overlay_confirm(ui);
+            return;
+        case PI_KEY_CTRL_S:
+            if (ov->kind == TUI_OVERLAY_MODEL) tui_save_default_model(ui);
+            return;
+        case PI_KEY_BACKSPACE:
+        case PI_KEY_DELETE:
+            if (ov->filter_len > 0) {
+                size_t pos = ov->filter_len;
+                while (pos > 0 && ((unsigned char)ov->filter[pos - 1] & 0xC0) == 0x80) pos--;
+                if (pos > 0) pos--;
+                ov->filter_len = pos;
+                ov->filter[pos] = '\0';
+                tui_overlay_refilter(ui, true);
+            }
+            return;
+        case PI_KEY_CHAR:
+            if (key->text_len == 1 && key->text[0] == ' ' && ov->kind == TUI_OVERLAY_SETTINGS && ov->filter_len == 0) {
+                tui_overlay_confirm(ui);
+                return;
+            }
+            if (ov->filter_len + key->text_len + 1 > ov->filter_cap) {
+                size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+                while (cap < ov->filter_len + key->text_len + 1) cap *= 2;
+                ov->filter = pi_realloc(ov->filter, cap);
+                ov->filter_cap = cap;
+            }
+            memcpy(ov->filter + ov->filter_len, key->text, key->text_len);
+            ov->filter_len += key->text_len;
+            ov->filter[ov->filter_len] = '\0';
+            tui_overlay_refilter(ui, true);
+            return;
+        default:
+            return;
+    }
+}
+
+static void tui_add_rule(tui_lines_t *out, int width, const tui_color_t *color) {
+    pi_buf_t b; pi_buf_init(&b);
+    tui_begin_style(&b, color, NULL, 0);
+    for (int i = 0; i < width; ++i) pi_buf_append(&b, "─");
+    tui_reset_style(&b);
+    tui_lines_add_full(out, width, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+}
+
+static void tui_overlay_render_line(tui_ui_t *ui, tui_lines_t *out, int width, const tui_item_t *item,
+                                    bool selected, size_t label_width) {
+    tui_overlay_kind_t kind = ui->overlay.kind;
+    pi_buf_t b; pi_buf_init(&b);
+    if (selected) tui_begin_style(&b, &TC_ACCENT, NULL, 0);
+    else tui_begin_style(&b, &TC_TEXT, NULL, 0);
+    pi_buf_append(&b, selected ? "→ " : "  ");
+    if (kind == TUI_OVERLAY_MODEL) {
+        pi_buf_append(&b, item->checked ? "✓ " : "  ");
+        pi_buf_append(&b, item->label);
+        if (item->secondary != NULL) {
+            char *provider = pi_asprintf(" [%s]", item->secondary);
+            if (selected) pi_buf_append(&b, provider);
+            else { tui_reset_style(&b); tui_begin_style(&b, &TC_MUTED, NULL, 0); pi_buf_append(&b, provider); }
+            free(provider);
+        }
+    } else if (kind == TUI_OVERLAY_THINKING) {
+        pi_buf_append(&b, item->checked ? "✓ " : "  ");
+        pi_buf_append(&b, item->label);
+    } else if (kind == TUI_OVERLAY_SETTINGS) {
+        pi_buf_append(&b, item->label);
+        size_t lw = strlen(item->label);
+        while (lw < label_width) { pi_buf_append_char(&b, ' '); lw++; }
+        if (selected) pi_buf_append(&b, item->secondary != NULL ? item->secondary : "");
+        else {
+            tui_reset_style(&b);
+            tui_begin_style(&b, &TC_MUTED, NULL, 0);
+            pi_buf_append(&b, item->secondary != NULL ? item->secondary : "");
+        }
+    } else {
+        pi_buf_append(&b, item->label);
+        if (item->secondary != NULL && item->secondary[0] != '\0') {
+            if (selected) pi_buf_appendf(&b, "  %s", item->secondary);
+            else {
+                tui_reset_style(&b);
+                tui_begin_style(&b, &TC_MUTED, NULL, 0);
+                pi_buf_appendf(&b, "  %s", item->secondary);
+            }
+        }
+    }
+    tui_reset_style(&b);
+    tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+    pi_buf_free(&b);
+}
+
+static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
+    tui_overlay_t *ov = &ui->overlay;
+    tui_add_rule(out, width, &TC_BORDER);
+    if (ov->kind == TUI_OVERLAY_MODEL) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t info; pi_buf_init(&info);
+        tui_append_styled(&info, "Only showing models from configured providers. Use /login to add providers.", &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&info), width, 0, NULL);
+        pi_buf_free(&info);
+        tui_add_blank_line(out, width, 0, NULL);
+    }
+    pi_buf_t search; pi_buf_init(&search);
+    tui_append_styled(&search, "> ", &TC_ACCENT, NULL, 0);
+    if (ov->filter != NULL && ov->filter[0] != '\0') tui_append_styled(&search, ov->filter, &TC_TEXT, NULL, 0);
+    tui_add_padded(out, pi_buf_cstr(&search), width, 0, NULL);
+    pi_buf_free(&search);
+    tui_add_blank_line(out, width, 0, NULL);
+    int max_visible = ov->max_visible > 0 ? ov->max_visible : 10;
+    size_t label_width = 0;
+    if (ov->kind == TUI_OVERLAY_SETTINGS) {
+        for (size_t i = 0; i < ov->count; ++i) {
+            size_t lw = strlen(ov->items[i].label);
+            if (lw > label_width) label_width = lw;
+        }
+        label_width += 2;
+    }
+    if (ov->filtered_count == 0) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "  No matching items", &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    } else {
+        size_t start = ov->selected >= (size_t)max_visible ? ov->selected - (size_t)max_visible + 1 : 0;
+        size_t end = start + (size_t)max_visible;
+        if (end > ov->filtered_count) end = ov->filtered_count;
+        if (end - start < (size_t)max_visible) start = end >= (size_t)max_visible ? end - (size_t)max_visible : 0;
+        for (size_t i = start; i < end; ++i) {
+            const tui_item_t *item = &ov->items[ov->filtered[i]];
+            tui_overlay_render_line(ui, out, width, item, i == ov->selected, label_width);
+        }
+        if (ov->filtered_count > (size_t)max_visible) {
+            char *scroll = pi_asprintf("  (%zu/%zu)", ov->selected + 1, ov->filtered_count);
+            pi_buf_t b; pi_buf_init(&b);
+            tui_append_styled(&b, scroll, &TC_MUTED, NULL, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+            pi_buf_free(&b);
+            free(scroll);
+        }
+    }
+    const tui_item_t *sel = tui_overlay_selected(ui);
+    const char *detail = sel != NULL ? sel->detail : NULL;
+    if (ov->kind == TUI_OVERLAY_MODEL && sel != NULL) detail = sel->detail;
+    if (detail != NULL && detail[0] != '\0') {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b; pi_buf_init(&b);
+        if (ov->kind == TUI_OVERLAY_SETTINGS) tui_append_styled(&b, "  ", &TC_MUTED, NULL, 0);
+        else tui_append_styled(&b, "  ", &TC_MUTED, NULL, 0);
+        char *detail_line = tui_single_line(detail, (size_t)(width > 4 ? width - 4 : 1));
+        tui_append_styled(&b, detail_line, ov->kind == TUI_OVERLAY_MODEL ? &TC_TEXT : &TC_MUTED, NULL, 0);
+        free(detail_line);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    } else if (ov->kind == TUI_OVERLAY_MODEL) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "  No models available. Use /login to add providers.", &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    }
+    if (ov->note != NULL && ov->note[0] != '\0') {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, "  ", &TC_MUTED, NULL, 0);
+        tui_append_styled(&b, ov->note, &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    }
+    const char *hint = "Enter to select · Escape/Ctrl+C to cancel";
+    if (ov->kind == TUI_OVERLAY_MODEL) hint = "Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_SETTINGS) hint = "Type to search · enter/space to change · escape/ctrl+c to cancel";
+    else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter to resume · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_FORK) hint = "Enter to fork · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_TREE) hint = "Enter to switch branch · Escape/Ctrl+C to cancel";
+    tui_add_blank_line(out, width, 0, NULL);
+    pi_buf_t hb; pi_buf_init(&hb);
+    tui_append_styled(&hb, hint, &TC_DIM, NULL, 0);
+    tui_add_padded(out, pi_buf_cstr(&hb), width, 2, NULL);
+    pi_buf_free(&hb);
+    tui_add_rule(out, width, &TC_BORDER);
+}
+
+/* ------------------------------------------------------------------ */
+/* Header, warnings, footer and editor                                 */
+/* ------------------------------------------------------------------ */
+
+static bool tui_supports_logo(void) {
+    const char *term = getenv("TERM_PROGRAM");
+    return term == NULL || strcmp(term, "Apple_Terminal") != 0;
+}
+
+static void tui_append_hint(pi_buf_t *b, const char *key, const char *description) {
+    tui_append_styled(b, key, &TC_DIM, NULL, 0);
+    pi_buf_append_char(b, ' ');
+    tui_append_styled(b, description, &TC_MUTED, NULL, 0);
+}
+
+static void tui_append_logo_top(pi_buf_t *b) {
+    tui_begin_style(b, &TC_CORAL, &TC_BLUE, 0);
+    pi_buf_append(b, "▀");
+    tui_reset_style(b);
+    tui_append_styled(b, "▀█", &TC_CORAL, NULL, 0);
+    pi_buf_append_char(b, ' ');
+}
+
+static void tui_append_logo_bottom(pi_buf_t *b) {
+    tui_append_styled(b, "█▀", &TC_BLUE, NULL, 0);
+    pi_buf_append_char(b, ' ');
+    tui_append_styled(b, "█", &TC_YELLOW, NULL, 0);
+}
+
+static void tui_append_compact_hints(pi_buf_t *b) {
+    tui_append_hint(b, "escape", "interrupt");
+    tui_append_styled(b, " · ", &TC_MUTED, NULL, 0);
+    tui_append_hint(b, "ctrl+c/ctrl+d", "clear/exit");
+    tui_append_styled(b, " · ", &TC_MUTED, NULL, 0);
+    tui_append_hint(b, "/", "commands");
+    tui_append_styled(b, " · ", &TC_MUTED, NULL, 0);
+    tui_append_hint(b, "!", "bash");
+    tui_append_styled(b, " · ", &TC_MUTED, NULL, 0);
+    tui_append_hint(b, "ctrl+o", "more");
+}
+
+static const char *TUI_EXPANDED_KEYS[] = {
+    "escape", "ctrl+c", "ctrl+c twice", "ctrl+d", "ctrl+z", "ctrl+k", "shift+tab",
+    "ctrl+p/shift+ctrl+p", "ctrl+l", "ctrl+o", "ctrl+t", "ctrl+g", "/", "!", "!!",
+    "option+enter", "option+up", "ctrl+v", "drop files"
+};
+static const char *TUI_EXPANDED_DESC[] = {
+    "to interrupt", "to clear", "to exit", "to exit (empty)", "to suspend", "to delete to end",
+    "to cycle thinking level", "to cycle models", "to select model", "to expand tools",
+    "to expand thinking", "for external editor", "for commands", "to run bash",
+    "to run bash (no context)", "to queue follow-up", "to edit all queued messages",
+    "to paste files on macOS, images, or text", "to attach"
+};
+
+static void tui_build_header(tui_ui_t *ui, tui_lines_t *out, int width) {
+    if (ui->quiet_startup) return;
+    tui_add_blank_line(out, width, 0, NULL);
+    bool logo = tui_supports_logo();
+    pi_buf_t b; pi_buf_init(&b);
+    pi_buf_append_char(&b, ' ');
+    if (logo) {
+        tui_append_logo_top(&b);
+        pi_buf_append_char(&b, ' ');
+        tui_append_styled(&b, "v" PI_VERSION, &TC_DIM, NULL, 0);
+    } else {
+        tui_append_styled(&b, "P", &TC_CORAL, NULL, 0);
+        tui_append_styled(&b, "i", &TC_YELLOW, NULL, 0);
+        pi_buf_append_char(&b, ' ');
+        tui_append_styled(&b, "v" PI_VERSION, &TC_DIM, NULL, 0);
+    }
+    tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+    pi_buf_free(&b);
+    pi_buf_init(&b);
+    pi_buf_append_char(&b, ' ');
+    if (logo) {
+        tui_append_logo_bottom(&b);
+        pi_buf_append_char(&b, ' ');
+    }
+    if (!ui->expanded_header) tui_append_compact_hints(&b);
+    else tui_append_hint(&b, TUI_EXPANDED_KEYS[0], TUI_EXPANDED_DESC[0]);
+    tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+    pi_buf_free(&b);
+    if (ui->expanded_header) {
+        size_t count = sizeof(TUI_EXPANDED_KEYS) / sizeof(TUI_EXPANDED_KEYS[0]);
+        for (size_t i = 1; i < count; ++i) {
+            pi_buf_init(&b);
+            pi_buf_append_char(&b, ' ');
+            tui_append_hint(&b, TUI_EXPANDED_KEYS[i], TUI_EXPANDED_DESC[i]);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+            pi_buf_free(&b);
+        }
+    } else {
+        pi_buf_init(&b);
+        pi_buf_append_char(&b, ' ');
+        tui_append_styled(&b, "Press ctrl+o to show full startup help and loaded resources.", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    }
+    tui_add_blank_line(out, width, 0, NULL);
+    pi_buf_init(&b);
+    pi_buf_append_char(&b, ' ');
+    tui_append_styled(&b, "Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.",
+                      &TC_DIM, NULL, 0);
+    tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+    pi_buf_free(&b);
+    tui_add_blank_line(out, width, 0, NULL);
+}
+
+static void tui_add_wrapped_notice_line(tui_lines_t *out, const char *text, int width, int pad,
+                                        const tui_color_t *color) {
+    int avail = width - pad * 2; if (avail < 1) avail = 1;
+    size_t count = 0;
+    char **lines = tui_wrap_plain(text, avail, &count);
+    for (size_t i = 0; i < count; ++i) {
+        pi_buf_t b; pi_buf_init(&b);
+        tui_append_styled(&b, lines[i], color, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, pad, NULL);
+        pi_buf_free(&b);
+    }
+    tui_free_lines_array(lines, count);
+}
+
+static void tui_build_warnings(tui_ui_t *ui, tui_lines_t *out, int width) {
+    if (ui->runtime->model != NULL) return;
+    tui_add_blank_line(out, width, 0, NULL);
+    tui_add_wrapped_notice_line(out,
+        "Warning: No models available. Use /login to log into a provider via OAuth or API key. See:",
+        width, 1, &TC_WARNING);
+    const char *pkg = getenv("PI_PACKAGE_DIR");
+    char *p1 = pkg != NULL && pkg[0] != '\0' ? pi_asprintf("%s/docs/providers.md", pkg) : pi_strdup("docs/providers.md");
+    char *p2 = pkg != NULL && pkg[0] != '\0' ? pi_asprintf("%s/docs/models.md", pkg) : pi_strdup("docs/models.md");
+    tui_add_wrapped_notice_line(out, p1, width, 1, &TC_MUTED);
+    tui_add_wrapped_notice_line(out, p2, width, 1, &TC_MUTED);
+    free(p1); free(p2);
+}
+
+static void tui_build_footer(tui_ui_t *ui, tui_lines_t *out, int width) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *pwd = tui_cwd_for_footer(runtime->cwd);
+    char *branch = tui_git_branch(runtime->cwd);
+    char *pwd_line = NULL;
+    if (branch != NULL && branch[0] != '\0') {
+        if (pi_ca_session_name(runtime->session)[0] != '\0')
+            pwd_line = pi_asprintf("%s (%s) • %s", pwd, branch, pi_ca_session_name(runtime->session));
+        else pwd_line = pi_asprintf("%s (%s)", pwd, branch);
+    } else if (pi_ca_session_name(runtime->session)[0] != '\0') {
+        pwd_line = pi_asprintf("%s • %s", pwd, pi_ca_session_name(runtime->session));
+    } else {
+        pwd_line = pi_strdup(pwd);
+    }
+    free(pwd); free(branch);
+    pi_buf_t b; pi_buf_init(&b);
+    tui_append_styled(&b, pwd_line, &TC_MUTED, NULL, TUI_ATTR_DIM);
+    tui_lines_add_full(out, width, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+    free(pwd_line);
+    pi_buf_t left; pi_buf_init(&left);
+    bool have = false;
+    if (ui->stats.input > 0) { char *v = tui_format_tokens(ui->stats.input); pi_buf_appendf(&left, "↑%s", v); free(v); have = true; }
+    if (ui->stats.output > 0) { char *v = tui_format_tokens(ui->stats.output); if (have) pi_buf_append_char(&left, ' '); pi_buf_appendf(&left, "↓%s", v); free(v); have = true; }
+    if (ui->stats.cache_read > 0) { char *v = tui_format_tokens(ui->stats.cache_read); if (have) pi_buf_append_char(&left, ' '); pi_buf_appendf(&left, "R%s", v); free(v); have = true; }
+    if (ui->stats.cache_write > 0) { char *v = tui_format_tokens(ui->stats.cache_write); if (have) pi_buf_append_char(&left, ' '); pi_buf_appendf(&left, "W%s", v); free(v); have = true; }
+    if ((ui->stats.cache_read > 0 || ui->stats.cache_write > 0) && ui->stats.has_cache_hit) {
+        if (have) pi_buf_append_char(&left, ' ');
+        pi_buf_appendf(&left, "CH%.1f%%", ui->stats.cache_hit_rate);
+        have = true;
+    }
+    if (ui->stats.cost > 0) { if (have) pi_buf_append_char(&left, ' '); pi_buf_appendf(&left, "$%.3f", ui->stats.cost); have = true; }
+    char *win = tui_format_tokens(ui->stats.context_window);
+    double pct = ui->stats.context_window > 0
+        ? (double)ui->stats.context_tokens * 100.0 / (double)ui->stats.context_window : 0.0;
+    if (have) pi_buf_append_char(&left, ' ');
+    pi_buf_appendf(&left, "%.1f%%/%s%s", pct, win, runtime->auto_compaction ? " (auto)" : "");
+    free(win);
+    char *left_text = pi_buf_steal(&left);
+    char *right_text = NULL;
+    if (runtime->model != NULL) {
+        bool reasoning = runtime->model->reasoning;
+        const char *level = runtime->thinking_level != NULL ? runtime->thinking_level : "off";
+        if (reasoning) {
+            if (strcmp(level, "off") == 0) right_text = pi_asprintf("%s • thinking off", runtime->model->id);
+            else right_text = pi_asprintf("%s • %s", runtime->model->id, level);
+        } else {
+            right_text = pi_strdup(runtime->model->id);
+        }
+        if (ui->stats.available_providers > 1) {
+            char *with_provider = pi_asprintf("(%s) %s", runtime->model->provider, right_text);
+            free(right_text);
+            right_text = with_provider;
+        }
+    } else {
+        right_text = pi_strdup("unknown");
+    }
+    if ((int)tui_ansi_width(left_text) > width) {
+        char *trunc = pi_utf8_truncate(left_text, (size_t)width, "...");
+        free(left_text); left_text = trunc;
+    }
+    size_t lw = tui_ansi_width(left_text);
+    size_t rw = tui_ansi_width(right_text);
+    char *line2 = NULL;
+    if (lw + 2 + rw <= (size_t)width) {
+        line2 = pi_asprintf("%s%*s%s", left_text, (int)((size_t)width - lw - rw), "", right_text);
+    } else {
+        size_t avail_right = width > (int)lw + 2 ? (size_t)width - lw - 2 : 0;
+        if (avail_right > 0) {
+            char *trunc = pi_utf8_truncate(right_text, avail_right, "");
+            free(right_text); right_text = trunc;
+            rw = tui_ansi_width(right_text);
+            line2 = pi_asprintf("%s%*s%s", left_text, (int)((size_t)width - lw - rw), "", right_text);
+        } else {
+            line2 = pi_strdup(left_text);
+        }
+    }
+    free(left_text); free(right_text);
+    pi_buf_init(&b);
+    tui_append_styled(&b, line2, &TC_MUTED, NULL, TUI_ATTR_DIM);
+    tui_lines_add_full(out, width, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+    free(line2);
+}
+
+static char *tui_slice_cols(const char *line, int start_col, int max_cols) {
+    if (line == NULL) return pi_strdup("");
+    pi_buf_t b; pi_buf_init(&b);
+    size_t i = 0;
+    size_t len = strlen(line);
+    int col = 0;
+    int used = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)line[i];
+        size_t seq = 1;
+        if ((c & 0xE0) == 0xC0) seq = 2;
+        else if ((c & 0xF0) == 0xE0) seq = 3;
+        else if ((c & 0xF8) == 0xF0) seq = 4;
+        if (i + seq > len) seq = len - i;
+        int cw = (int)pi_utf8_width(line + i, seq);
+        int next = col + cw;
+        if (next <= start_col) { col = next; i += seq; continue; }
+        if (used + cw > max_cols) break;
+        pi_buf_append_n(&b, line + i, seq);
+        used += cw;
+        col = next;
+        i += seq;
+    }
+    return pi_buf_steal(&b);
+}
+
+static int tui_build_bottom(tui_ui_t *ui, tui_lines_t *bottom, int *cursor_x, bool *cursor_visible) {
+    int width = ui->screen.width;
+    int height = ui->screen.height;
+    *cursor_x = 0;
+    *cursor_visible = true;
+    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+        tui_overlay_render(ui, bottom, width);
+        *cursor_x = 2 + (int)tui_ansi_width(ui->overlay.filter != NULL ? ui->overlay.filter : "");
+        return 1;
+    }
+    int pad = ui->editor_padding_x;
+    if (pad < 0) pad = 0;
+    if (pad * 2 >= width) pad = 0;
+    int max_visible = height * 3 / 10;
+    if (max_visible < 5) max_visible = 5;
+    size_t line_count = ui->editor.line_count;
+    if (line_count == 0) line_count = 1;
+    size_t current_row = ui->editor.row < line_count ? ui->editor.row : line_count - 1;
+    size_t start = current_row >= (size_t)max_visible ? current_row - (size_t)max_visible + 1 : 0;
+    size_t end = start + (size_t)max_visible;
+    if (end > line_count) end = line_count;
+    bool bash_mode = ui->editor.line_count > 0 && ui->editor.lines[0] != NULL && ui->editor.lines[0][0] == '!';
+    const tui_color_t *border_color = bash_mode ? &TC_SUCCESS : &TC_BORDER;
+    if (ui->busy) {
+        char *frame = pi_loader_frame(ui->frame, "Working");
+        size_t flen = strlen(frame);
+        size_t spin_len = 1;
+        if (flen > 0 && ((unsigned char)frame[0] & 0xE0) == 0xC0) spin_len = 2;
+        else if (flen > 0 && ((unsigned char)frame[0] & 0xF0) == 0xE0) spin_len = 3;
+        else if (flen > 0 && ((unsigned char)frame[0] & 0xF8) == 0xF0) spin_len = 4;
+        char *spinner = pi_strndup(frame, spin_len);
+        const char *label = frame + spin_len;
+        while (*label == ' ') label++;
+        int used = 3 + 1 + 1 + (int)strlen(label) + 1;
+        int dashes = width > used ? width - used : 0;
+        pi_buf_t b; pi_buf_init(&b);
+        tui_begin_style(&b, border_color, NULL, 0); pi_buf_append(&b, "── "); tui_reset_style(&b);
+        tui_append_styled(&b, spinner, &TC_ACCENT, NULL, 0);
+        pi_buf_append_char(&b, ' ');
+        tui_append_styled(&b, label, &TC_MUTED, NULL, 0);
+        if (dashes > 0) {
+            pi_buf_append_char(&b, ' ');
+            tui_begin_style(&b, border_color, NULL, 0);
+            for (int i = 0; i < dashes; ++i) pi_buf_append(&b, "─");
+            tui_reset_style(&b);
+        }
+        tui_lines_add_full(bottom, width, pi_buf_cstr(&b));
+        pi_buf_free(&b);
+        free(spinner); free(frame);
+    } else {
+        tui_add_rule(bottom, width, border_color);
+    }
+    int cursor_rel_row = 0;
+    for (size_t r = start; r < end; ++r) {
+        const char *line = (r < ui->editor.line_count && ui->editor.lines[r] != NULL) ? ui->editor.lines[r] : "";
+        size_t line_len = strlen(line);
+        size_t cursor_byte = ui->editor.col <= line_len ? ui->editor.col : line_len;
+        bool is_cursor_line = ui->editor.row == r;
+        int cursor_vis = is_cursor_line ? (int)pi_utf8_width(line, cursor_byte) : 0;
+        int avail = width - pad * 2; if (avail < 1) avail = 1;
+        int offset = 0;
+        if (is_cursor_line && cursor_vis >= avail) offset = cursor_vis - (avail - 1);
+        char *slice = tui_slice_cols(line, offset, avail);
+        tui_add_padded(bottom, slice, width, pad, NULL);
+        free(slice);
+        if (is_cursor_line) {
+            cursor_rel_row = (int)bottom->count - 1;
+            *cursor_x = pad + cursor_vis - offset;
+            if (*cursor_x >= width) *cursor_x = width - 1;
+        }
+    }
+    tui_add_rule(bottom, width, border_color);
+    tui_ac_render(ui, bottom, width);
+    return cursor_rel_row;
+}
+
+static void tui_render_frame(tui_ui_t *ui) {
+    int width = ui->screen.width;
+    int height = ui->screen.height;
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
+    pi_screen_clear(&ui->screen);
+    tui_lines_t header, warnings, footer, bottom;
+    tui_lines_init(&header); tui_lines_init(&warnings); tui_lines_init(&footer); tui_lines_init(&bottom);
+    tui_build_header(ui, &header, width);
+    tui_build_warnings(ui, &warnings, width);
+    tui_build_footer(ui, &footer, width);
+    int cursor_x = 0;
+    bool cursor_visible = true;
+    int rel_cursor = tui_build_bottom(ui, &bottom, &cursor_x, &cursor_visible);
+    int footer_h = (int)footer.count;
+    if (footer_h > height) footer_h = height;
+    int bottom_limit = height - footer_h;
+    if (bottom_limit < 0) bottom_limit = 0;
+    int bottom_count = (int)bottom.count;
+    if (bottom_count > bottom_limit) bottom_count = bottom_limit;
+    int bottom_top = bottom_limit - bottom_count;
+    if (bottom_top < 0) bottom_top = 0;
+    size_t top_total = header.count + warnings.count;
+    size_t top_drop = top_total > (size_t)bottom_top ? top_total - (size_t)bottom_top : 0;
+    size_t top_used = top_total > top_drop ? top_total - top_drop : 0;
+    if (top_used > (size_t)bottom_top) top_used = (size_t)bottom_top;
+    for (size_t i = top_drop; i < top_total; ++i) {
+        size_t idx = i - top_drop;
+        if (idx >= (size_t)bottom_top) break;
+        const char *line = i < header.count ? header.items[i] : warnings.items[i - header.count];
+        pi_screen_set_line(&ui->screen, (int)idx, line);
+    }
+    int chat_top = (int)top_used;
+    if (chat_top > bottom_top) chat_top = bottom_top;
+    size_t chat_rows = bottom_top > chat_top ? (size_t)(bottom_top - chat_top) : 0;
+    size_t total = ui->transcript.count;
+    size_t scroll = ui->chat_scroll;
+    if (scroll > total) scroll = total;
+    size_t end = total > scroll ? total - scroll : 0;
+    size_t start = end > chat_rows ? end - chat_rows : 0;
+    for (size_t i = 0; i < chat_rows; ++i) {
+        size_t idx = start + i;
+        if (idx < end) pi_screen_set_line(&ui->screen, chat_top + (int)i, ui->transcript.items[idx]);
+    }
+    for (int i = 0; i < bottom_count; ++i) {
+        pi_screen_set_line(&ui->screen, bottom_top + i, bottom.items[i]);
+    }
+    int footer_top = height - footer_h;
+    for (int i = 0; i < footer_h; ++i) {
+        pi_screen_set_line(&ui->screen, footer_top + i, footer.items[i]);
+    }
+    if (rel_cursor >= 0 && rel_cursor < bottom_count) {
+        int y = bottom_top + rel_cursor;
+        if (y >= 0 && y < height) pi_screen_set_cursor(&ui->screen, cursor_x, y, cursor_visible);
+        else pi_screen_set_cursor(&ui->screen, 0, 0, false);
+    } else {
+        pi_screen_set_cursor(&ui->screen, 0, 0, false);
+    }
+    pi_screen_flush(&ui->screen);
+    tui_lines_free(&header); tui_lines_free(&warnings); tui_lines_free(&footer); tui_lines_free(&bottom);
+}
+
+/* ------------------------------------------------------------------ */
+/* Prompt worker and input submission                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct tui_prompt_job {
+    pi_ca_runtime_t *runtime;
+    tui_ui_t *ui;
+    pi_json *content;
+} tui_prompt_job_t;
+
+static void *tui_prompt_worker(void *arg) {
+    tui_prompt_job_t *job = arg;
+    pi_ca_runtime_t *runtime = job->runtime;
+    tui_ui_t *ui = job->ui;
+    size_t before = pi_ca_session_entry_count(runtime->session);
+    pi_json *last = NULL;
+    char *error = NULL;
+    int rc = pi_ca_runtime_prompt(runtime, job->content, &last, &error);
+    size_t after = pi_ca_session_entry_count(runtime->session);
+    if ((rc != 0 || (error != NULL && error[0] != '\0')) && after == before) {
+        tui_enqueue_synthetic(ui, "tui_prompt_error", error != NULL ? error : "Agent run failed");
+    }
+    pi_json_free(last);
+    free(error);
+    pi_json_free(job->content);
+    free(job);
+    tui_enqueue_synthetic(ui, "tui_prompt_done", NULL);
+    pthread_mutex_lock(&runtime->state_mutex);
+    runtime->rpc_worker_active = false;
+    runtime->rpc_worker_done = true;
+    pthread_cond_broadcast(&runtime->state_cond);
+    pthread_mutex_unlock(&runtime->state_mutex);
+    return NULL;
+}
+
+static void tui_wait_for_worker(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    pthread_mutex_lock(&runtime->state_mutex);
+    while (runtime->rpc_worker_active) pthread_cond_wait(&runtime->state_cond, &runtime->state_mutex);
+    pthread_mutex_unlock(&runtime->state_mutex);
+}
+
+static void tui_start_prompt(tui_ui_t *ui, const char *text) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (text == NULL || text[0] == '\0') return;
+    if (runtime->model == NULL) {
+        tui_append_notice(ui, "No model selected. Use /login or /model to choose one.");
+        return;
+    }
+    if (ui->busy) return;
+    tui_prompt_job_t *job = pi_malloc(sizeof(*job));
+    memset(job, 0, sizeof(*job));
+    job->runtime = runtime;
+    job->ui = ui;
+    job->content = pi_json_new_cstr(text);
+    ui->busy = true;
+    ui->live_text[0] = '\0'; ui->live_text_len = 0;
+    ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+    free(ui->error_text); ui->error_text = NULL;
+    runtime->abort_requested = false;
+    pthread_mutex_lock(&runtime->state_mutex);
+    runtime->rpc_worker_active = true;
+    runtime->rpc_worker_done = false;
+    runtime->rpc_worker_go = true;
+    pthread_mutex_unlock(&runtime->state_mutex);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    int rc = pthread_create(&thread, &attr, tui_prompt_worker, job);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        pthread_mutex_lock(&runtime->state_mutex);
+        runtime->rpc_worker_active = false;
+        runtime->rpc_worker_done = true;
+        pthread_cond_broadcast(&runtime->state_cond);
+        pthread_mutex_unlock(&runtime->state_mutex);
+        ui->busy = false;
+        pi_json_free(job->content);
+        free(job);
+        tui_append_notice(ui, "Could not start prompt worker.");
+    }
+}
+
+static void tui_queue_busy_message(tui_ui_t *ui, const char *text, bool follow_up) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (runtime->agent == NULL) {
+        tui_append_notice(ui, "Agent is not ready yet.");
+        return;
+    }
+    bool expanded = false;
+    char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, text, &expanded);
+    const char *effective = expanded && expanded_text != NULL ? expanded_text : text;
+    if (follow_up) pi_agent_follow_up(runtime->agent, effective);
+    else pi_agent_steer(runtime->agent, effective);
+    char *label = pi_asprintf("%s: %s", follow_up ? "Queued follow-up" : "Queued steering", effective);
+    if (strlen(label) > 120) label[120] = '\0';
+    tui_append_notice(ui, label);
+    free(label);
+    free(expanded_text);
+}
+
+static void tui_abort_prompt(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (!ui->busy) return;
+    runtime->abort_requested = true;
+    if (runtime->agent != NULL) pi_agent_abort(runtime->agent);
+    tui_append_notice(ui, "Interrupting current request...");
+}
+
+static void tui_run_bash_input(tui_ui_t *ui, const char *trimmed) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    bool exclude = trimmed[1] == '!';
+    const char *command = trimmed + (exclude ? 2 : 1);
+    while (*command == ' ') command++;
+    if (*command == '\0') return;
+    pi_json *args = pi_json_new_object();
+    pi_json_object_set_cstr(args, "command", command);
+    pi_ca_tool_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cwd = runtime->cwd;
+    pi_ca_tool_result_t tool_result;
+    memset(&tool_result, 0, sizeof(tool_result));
+    char *tool_error = NULL;
+    pi_ca_tools_execute("bash", args, &ctx, &tool_result, &tool_error);
+    pi_json *structured = tool_result.details != NULL ? pi_json_object_get(tool_result.details, "structuredContent") : NULL;
+    const char *output = structured != NULL ? pi_json_value_string(structured, "output", "") : "";
+    long long exit_code = structured != NULL ? pi_json_value_int(structured, "exit_code", -1) : -1;
+    bool truncated = structured != NULL ? pi_json_value_bool(structured, "truncated", false) : false;
+    pi_json *message = pi_json_new_object();
+    pi_json_object_set_cstr(message, "role", "bashExecution");
+    pi_json_object_set_cstr(message, "command", command);
+    pi_json_object_set_cstr(message, "output", output);
+    pi_json_object_set_int(message, "exitCode", exit_code);
+    pi_json_object_set_bool(message, "cancelled", 0);
+    pi_json_object_set_bool(message, "truncated", truncated);
+    if (exclude) pi_json_object_set_bool(message, "excludeFromContext", 1);
+    pi_json_object_set_int(message, "timestamp", (long long)pi_now_ms());
+    pi_ca_session_append_message(runtime->session, message);
+    pi_json_free(message);
+    tui_sync_agent_messages(ui);
+    tui_load_messages(ui);
+    tui_refresh_stats(ui);
+    tui_rebuild_transcript(ui);
+    if (tool_error != NULL && tool_error[0] != '\0') tui_append_notice(ui, tool_error);
+    pi_json_free(args);
+    pi_ca_tool_result_free(&tool_result);
+    free(tool_error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Slash command implementations                                       */
+/* ------------------------------------------------------------------ */
+
+static void tui_new_session(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    pi_ca_session_options_t options;
+    memset(&options, 0, sizeof(options));
+    options.no_session = !runtime->persist_session;
+    options.session_dir = runtime->session_dir;
+    options.agent_dir = runtime->agent_dir;
+    options.cwd = runtime->cwd;
+    pi_ca_session_t *session = pi_ca_session_new(&options);
+    if (session == NULL) { tui_append_notice(ui, "Could not create a new session."); return; }
+    pi_ca_session_free(runtime->session);
+    runtime->session = session;
+    pi_ca_runtime_reload_agent(runtime);
+    tui_sync_agent_messages(ui);
+    tui_reset_live_state(ui);
+    pi_strlist_free(&ui->notices); pi_strlist_init(&ui->notices);
+    ui->editor.cancelled = false;
+    tui_load_messages(ui);
+    tui_refresh_stats(ui);
+    tui_rebuild_transcript(ui);
+    tui_append_notice(ui, "Started a new session.");
+}
+
+static void tui_reload_resources(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const pi_ca_cli_options_t *options = runtime->options;
+    pi_ca_resources_free(&runtime->resources);
+    pi_ca_resources_init(&runtime->resources);
+    pi_ca_resources_load(&runtime->resources, runtime->cwd, runtime->agent_dir, &runtime->settings,
+                         options->no_context_files, options->no_skills, options->no_prompt_templates,
+                         options->no_extensions, &options->skills, &options->prompt_templates,
+                         &options->extensions, &options->theme_paths);
+    if (options->no_themes) {
+        pi_strlist_free(&runtime->resources.themes);
+        pi_strlist_init(&runtime->resources.themes);
+    }
+    if (runtime->model != NULL) pi_ca_runtime_reload_agent(runtime);
+    tui_rebuild_commands(ui);
+    ui->ac_dismissed = false;
+    tui_ac_refresh(ui);
+    tui_rebuild_transcript(ui);
+    tui_append_notice(ui, "Reloaded keybindings, extensions, skills, prompts, themes, and context files.");
+}
+
+static bool tui_copy_to_clipboard(const char *text) {
+    if (text == NULL) return false;
+#if defined(__APPLE__)
+    FILE *pipe = popen("pbcopy", "w");
+#else
+    FILE *pipe = popen("wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null", "w");
+#endif
+    if (pipe == NULL) return false;
+    fwrite(text, 1, strlen(text), pipe);
+    int rc = pclose(pipe);
+    return rc == 0;
+}
+
+static void tui_export_session(tui_ui_t *ui, const char *args) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *dest = NULL;
+    if (args != NULL && args[0] != '\0') {
+        char *expanded = pi_path_expand_home(args);
+        dest = pi_path_absolute(expanded);
+        free(expanded);
+    } else {
+        dest = pi_asprintf("pi-session-%s.html", pi_ca_session_id(runtime->session));
+    }
+    char *error = NULL;
+    if (strlen(dest) > 6 && strcmp(dest + strlen(dest) - 6, ".jsonl") == 0) {
+        pi_buf_t out; pi_buf_init(&out);
+        const pi_json *header = pi_ca_session_header(runtime->session);
+        if (header != NULL) {
+            char *line = pi_json_dump(header, -1, NULL);
+            if (line != NULL) { pi_buf_append(&out, line); pi_buf_append_char(&out, '\n'); free(line); }
+        }
+        pi_json *path = pi_ca_session_active_path(runtime->session);
+        for (size_t i = 0; path != NULL && i < path->u.array.count; ++i) {
+            char *line = pi_json_dump(path->u.array.items[i], -1, NULL);
+            if (line != NULL) { pi_buf_append(&out, line); pi_buf_append_char(&out, '\n'); free(line); }
+        }
+        pi_json_free(path);
+        if (pi_write_file(dest, pi_buf_cstr(&out), out.len) != 0) error = pi_strdup("Could not write session file");
+        pi_buf_free(&out);
+    } else if (pi_ca_session_export_html(runtime->session, dest, &error) != 0) {
+        if (error == NULL) error = pi_strdup("Could not export session");
+    }
+    if (error != NULL) {
+        char *message = pi_asprintf("Export failed: %s", error);
+        tui_append_notice(ui, message);
+        free(message); free(error);
+    } else {
+        char *message = pi_asprintf("Exported to: %s", dest);
+        tui_append_notice(ui, message);
+        free(message);
+    }
+    free(dest);
+}
+
+static void tui_show_session_info(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    tui_refresh_stats(ui);
+    pi_json *msgs = pi_ca_session_context_messages(runtime->session);
+    size_t msg_count = msgs != NULL && msgs->type == PI_JSON_ARRAY ? msgs->u.array.count : 0;
+    pi_json_free(msgs);
+    char *win = tui_format_tokens(ui->stats.context_window);
+    double pct = ui->stats.context_window > 0
+        ? (double)ui->stats.context_tokens * 100.0 / (double)ui->stats.context_window : 0.0;
+    const char *name = pi_ca_session_name(runtime->session);
+    const char *path = pi_ca_session_path(runtime->session);
+    char *text = pi_asprintf(
+        "Session ID: %s\n"
+        "File: %s\n"
+        "Name: %s\n"
+        "Directory: %s\n"
+        "Messages: %zu (user %lld, assistant %lld, tool calls %lld, tool results %lld)\n"
+        "Tokens: ↑%lld ↓%lld R%lld W%lld\n"
+        "Cost: $%.3f\n"
+        "Context: %.1f%%/%s%s\n"
+        "Model: %s",
+        pi_ca_session_id(runtime->session),
+        path[0] != '\0' ? path : "(in-memory)",
+        name[0] != '\0' ? name : "(none)",
+        runtime->cwd,
+        msg_count, ui->stats.user_messages, ui->stats.assistant_messages, ui->stats.tool_calls, ui->stats.tool_results,
+        ui->stats.input, ui->stats.output, ui->stats.cache_read, ui->stats.cache_write,
+        ui->stats.cost, pct, win, runtime->auto_compaction ? " (auto)" : "",
+        runtime->model != NULL ? runtime->model->id : "no-model");
+    free(win);
+    tui_append_notice(ui, text);
+    free(text);
+}
+
+static void tui_show_hotkeys(tui_ui_t *ui) {
+    size_t count = sizeof(TUI_EXPANDED_KEYS) / sizeof(TUI_EXPANDED_KEYS[0]);
+    pi_buf_t b; pi_buf_init(&b);
+    pi_buf_append(&b, "Keyboard shortcuts:");
+    for (size_t i = 0; i < count; ++i) {
+        pi_buf_appendf(&b, "\n%s  %s", TUI_EXPANDED_KEYS[i], TUI_EXPANDED_DESC[i]);
+    }
+    pi_buf_append(&b, "\nctrl+j  new line\nctrl+w  delete word\nalt+p  cycle model backward");
+    tui_append_notice(ui, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+}
+
+static void tui_show_mcp(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (runtime->mcp_count == 0) { tui_append_notice(ui, "No MCP servers connected."); return; }
+    pi_buf_t b; pi_buf_init(&b);
+    pi_buf_append(&b, "MCP servers:");
+    for (size_t i = 0; i < runtime->mcp_count; ++i) {
+        pi_ca_mcp_connection_t *conn = &runtime->mcp[i];
+        pi_buf_appendf(&b, "\n  %s (%s)", conn->name != NULL ? conn->name : "", conn->exposure != NULL ? conn->exposure : "codemode");
+        if (conn->tools != NULL && conn->tools->type == PI_JSON_ARRAY) {
+            for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
+                const char *tool = pi_json_value_string(conn->tools->u.array.items[j], "name", "");
+                if (tool[0] != '\0') pi_buf_appendf(&b, "\n    - %s", tool);
+            }
+        }
+    }
+    tui_append_notice(ui, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+}
+
+static void tui_show_changelog(tui_ui_t *ui) {
+    size_t len = 0;
+    char *text = pi_read_file("CHANGES.md", &len);
+    if (text == NULL || len == 0) {
+        free(text);
+        tui_append_notice(ui, "Changelog not found.");
+        return;
+    }
+    size_t take = len > 4000 ? 4000 : len;
+    char *cut = pi_strndup(text, take);
+    char *message = pi_asprintf("Changelog (CHANGES.md):\n%s%s", cut, len > take ? "\n..." : "");
+    tui_append_notice(ui, message);
+    free(message); free(cut); free(text);
+}
+
+static void tui_show_help(tui_ui_t *ui) {
+    pi_buf_t b; pi_buf_init(&b);
+    pi_buf_append(&b, "Commands:");
+    for (size_t i = 0; i < ui->command_count; ++i) {
+        pi_buf_appendf(&b, "\n/%s  %s", ui->commands[i].name, ui->commands[i].description);
+    }
+    pi_buf_append(&b, "\n\nType / to search commands, ! to run bash, !! to run bash without context.");
+    tui_append_notice(ui, pi_buf_cstr(&b));
+    pi_buf_free(&b);
+}
+
+static void tui_set_model_from_pattern(tui_ui_t *ui, const char *args) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *pattern = pi_strdup(args != NULL ? args : "");
+    char *thinking = NULL;
+    char *colon = strrchr(pattern, ':');
+    if (colon != NULL && tui_valid_thinking_level(colon + 1)) {
+        thinking = pi_strdup(colon + 1);
+        *colon = '\0';
+    }
+    char *error = NULL;
+    pi_ai_model_t *model = pi_ca_catalog_find(&runtime->catalog, pattern, runtime->options->provider,
+                                              runtime->api_key, NULL, &error);
+    if (model == NULL) {
+        char *message = pi_asprintf("Model error: %s", error != NULL ? error : "not found");
+        tui_append_notice(ui, message);
+        free(message);
+    } else {
+        tui_set_model_object(ui, model);
+        if (thinking != NULL) { tui_set_thinking_level(ui, thinking); tui_refresh_stats(ui); }
+    }
+    free(error); free(thinking); free(pattern);
+}
+
+static void tui_submit_editor(tui_ui_t *ui, bool follow_up, bool *running);
+
+static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const char *p = text + 1;
+    const char *space = strchr(p, ' ');
+    size_t name_len = space != NULL ? (size_t)(space - p) : strlen(p);
+    char *name = pi_strndup(p, name_len);
+    char *args = space != NULL ? pi_str_trim_dup(space + 1) : pi_strdup("");
+    if (ui->busy && strcmp(name, "quit") != 0 && strcmp(name, "exit") != 0 &&
+        strcmp(name, "help") != 0 && strcmp(name, "hotkeys") != 0) {
+        tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
+        free(name); free(args);
+        return;
+    }
+    if (strcmp(name, "quit") == 0 || strcmp(name, "exit") == 0) {
+        *running = false;
+    } else if (strcmp(name, "help") == 0) {
+        tui_show_help(ui);
+    } else if (strcmp(name, "hotkeys") == 0) {
+        tui_show_hotkeys(ui);
+    } else if (strcmp(name, "settings") == 0) {
+        tui_open_settings(ui);
+    } else if (strcmp(name, "model") == 0) {
+        if (args[0] == '\0') tui_open_model_selector(ui);
+        else tui_set_model_from_pattern(ui, args);
+    } else if (strcmp(name, "thinking") == 0) {
+        if (args[0] == '\0') tui_open_thinking_selector(ui);
+        else if (!tui_valid_thinking_level(args)) tui_append_notice(ui, "Invalid thinking level.");
+        else { tui_set_thinking_level(ui, args); tui_refresh_stats(ui); }
+    } else if (strcmp(name, "tree") == 0) {
+        tui_open_tree_selector(ui);
+    } else if (strcmp(name, "fork") == 0) {
+        tui_open_fork_selector(ui);
+    } else if (strcmp(name, "clone") == 0) {
+        const char *leaf = pi_ca_session_leaf(runtime->session);
+        if (leaf == NULL || leaf[0] == '\0') tui_append_notice(ui, "Cannot clone session: no current entry selected");
+        else tui_fork_at_entry(ui, leaf, "Cloned session.");
+    } else if (strcmp(name, "new") == 0) {
+        tui_new_session(ui);
+    } else if (strcmp(name, "name") == 0) {
+        if (args[0] == '\0') {
+            const char *current = pi_ca_session_name(runtime->session);
+            char *message = pi_asprintf("Session name: %s", current[0] != '\0' ? current : "(none)");
+            tui_append_notice(ui, message);
+            free(message);
+        } else {
+            pi_ca_session_append_session_info(runtime->session, args);
+            char *message = pi_asprintf("Session name set: %s", args);
+            tui_append_notice(ui, message);
+            free(message);
+        }
+    } else if (strcmp(name, "session") == 0) {
+        tui_show_session_info(ui);
+    } else if (strcmp(name, "compact") == 0) {
+        pi_json *result = NULL;
+        char *error = NULL;
+        if (pi_ca_runtime_compact(runtime, "manual", args[0] != '\0' ? args : NULL, &result, &error) != 0) {
+            char *message = pi_asprintf("Compaction failed: %s", error != NULL ? error : "unknown error");
+            tui_append_notice(ui, message);
+            free(message);
+        } else {
+            pi_ca_runtime_reload_agent(runtime);
+            tui_sync_agent_messages(ui);
+            tui_reset_live_state(ui);
+            tui_load_messages(ui);
+            tui_refresh_stats(ui);
+            tui_rebuild_transcript(ui);
+            tui_append_notice(ui, "Conversation compacted.");
+        }
+        pi_json_free(result); free(error);
+    } else if (strcmp(name, "export") == 0) {
+        tui_export_session(ui, args);
+    } else if (strcmp(name, "import") == 0) {
+        if (args[0] == '\0') tui_append_notice(ui, "Usage: /import <path>");
+        else {
+            char *expanded = pi_path_expand_home(args);
+            tui_switch_session_path(ui, expanded, "Imported session.");
+            free(expanded);
+        }
+    } else if (strcmp(name, "copy") == 0) {
+        char *last = pi_ca_runtime_last_text(runtime);
+        if (last == NULL || last[0] == '\0') tui_append_notice(ui, "No assistant message to copy.");
+        else if (tui_copy_to_clipboard(last)) tui_append_notice(ui, "Copied last assistant message to clipboard.");
+        else tui_append_notice(ui, "Could not copy to clipboard.");
+        free(last);
+    } else if (strcmp(name, "resume") == 0) {
+        tui_open_sessions_selector(ui);
+    } else if (strcmp(name, "reload") == 0) {
+        tui_reload_resources(ui);
+    } else if (strcmp(name, "mcp") == 0) {
+        tui_show_mcp(ui);
+    } else if (strcmp(name, "changelog") == 0) {
+        tui_show_changelog(ui);
+    } else if (strcmp(name, "trust") == 0) {
+        runtime->settings.project_trusted = true;
+        tui_append_notice(ui, "Project trusted for this session.");
+    } else if (strcmp(name, "login") == 0 || strcmp(name, "logout") == 0) {
+        tui_append_notice(ui, "Provider authentication is managed with: pi auth login/logout <provider>");
+    } else if (strcmp(name, "scoped-models") == 0) {
+        tui_append_notice(ui, "Configure scoped models with --models or the modelsScope setting.");
+    } else if (strcmp(name, "share") == 0 || strcmp(name, "bug") == 0) {
+        tui_append_notice(ui, "This command is not available in this build.");
+    } else {
+        bool expanded = false;
+        char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, text, &expanded);
+        if (expanded && expanded_text != NULL) {
+            tui_start_prompt(ui, expanded_text);
+        } else {
+            char *message = pi_asprintf("Unknown command: /%s", name);
+            tui_append_notice(ui, message);
+            free(message);
+        }
+        free(expanded_text);
+    }
+    free(name);
+    free(args);
+}
+
+static void tui_submit_editor(tui_ui_t *ui, bool follow_up, bool *running) {
+    char *text = pi_editor_get_text(&ui->editor);
+    char *trimmed = pi_str_trim_dup(text != NULL ? text : "");
+    free(text);
+    ui->editor.submitted = false;
+    if (trimmed[0] == '\0') { free(trimmed); return; }
+    pi_editor_push_history(&ui->editor);
+    pi_editor_set_text(&ui->editor, "");
+    ui->ac_open = false;
+    ui->ac_dismissed = false;
+    ui->ac_selected = 0;
+    if (trimmed[0] == '!') {
+        if (ui->busy) tui_append_notice(ui, "Agent is running. Press Esc to abort before running bash.");
+        else tui_run_bash_input(ui, trimmed);
+        free(trimmed);
+        return;
+    }
+    if (trimmed[0] == '/') {
+        tui_dispatch_command(ui, trimmed, running);
+        free(trimmed);
+        return;
+    }
+    if (ui->busy) {
+        tui_queue_busy_message(ui, trimmed, follow_up);
+    } else {
+        bool expanded = false;
+        char *expanded_text = pi_ca_expand_prompt_template(&ui->runtime->resources, trimmed, &expanded);
+        const char *effective = expanded && expanded_text != NULL ? expanded_text : trimmed;
+        tui_start_prompt(ui, effective);
+        free(expanded_text);
+    }
+    free(trimmed);
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming event processing                                          */
+/* ------------------------------------------------------------------ */
+
+static void tui_append_live(char **buffer, size_t *len, size_t *cap, const char *delta) {
+    if (delta == NULL) return;
+    size_t dlen = strlen(delta);
+    if (*len + dlen + 1 > *cap) {
+        size_t new_cap = *cap == 0 ? 256 : *cap;
+        while (new_cap < *len + dlen + 1) new_cap *= 2;
+        *buffer = pi_realloc(*buffer, new_cap);
+        *cap = new_cap;
+    }
+    memcpy(*buffer + *len, delta, dlen);
+    *len += dlen;
+    (*buffer)[*len] = '\0';
+}
+
+static void tui_process_event(tui_ui_t *ui, const char *type, const pi_json *event) {
+    if (strcmp(type, "tui_prompt_error") == 0) {
+        const char *message = pi_json_value_string(event, "message", "Agent run failed");
+        free(ui->error_text);
+        ui->error_text = pi_strdup(message);
+    } else if (strcmp(type, "tui_prompt_done") == 0) {
+        ui->busy = false;
+        ui->live_text[0] = '\0'; ui->live_text_len = 0;
+        ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+        free(ui->active_tool); ui->active_tool = NULL;
+        pi_json_free(ui->messages);
+        ui->messages = pi_ca_session_context_messages(ui->runtime->session);
+        if (ui->messages == NULL) ui->messages = pi_json_new_array();
+        if (ui->error_text != NULL) {
+            size_t count = ui->messages->u.array.count;
+            if (count > 0) {
+                const pi_json *last = ui->messages->u.array.items[count - 1];
+                if (strcmp(pi_json_value_string(last, "role", ""), "assistant") == 0 &&
+                    strcmp(pi_json_value_string(last, "stopReason", ""), "error") != 0) {
+                    free(ui->error_text); ui->error_text = NULL;
+                }
+            }
+        }
+        tui_refresh_stats(ui);
+        tui_rebuild_transcript(ui);
+        ui->first_prompt_done = true;
+        return;
+    }
+    if (strcmp(type, "message_start") == 0) {
+        const pi_json *message = pi_json_object_get(event, "message");
+        const char *role = pi_json_value_string(message, "role", "");
+        if (strcmp(role, "assistant") == 0) {
+            ui->live_text[0] = '\0'; ui->live_text_len = 0;
+            ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+            free(ui->active_tool); ui->active_tool = NULL;
+        }
+        return;
+    }
+    if (strcmp(type, "message_update") == 0) {
+        const pi_json *inner = pi_json_object_get(event, "assistantMessageEvent");
+        const char *etype = pi_json_value_string(inner, "type", "");
+        if (strcmp(etype, "text_delta") == 0) {
+            tui_append_live(&ui->live_text, &ui->live_text_len, &ui->live_text_cap, pi_json_value_string(inner, "delta", ""));
+            tui_rebuild_transcript(ui);
+        } else if (strcmp(etype, "thinking_delta") == 0) {
+            tui_append_live(&ui->live_thinking, &ui->live_thinking_len, &ui->live_thinking_cap, pi_json_value_string(inner, "delta", ""));
+            tui_rebuild_transcript(ui);
+        }
+        return;
+    }
+    if (strcmp(type, "message_end") == 0) {
+        const pi_json *message = pi_json_object_get(event, "message");
+        const char *role = pi_json_value_string(message, "role", "");
+        if (strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0 || strcmp(role, "toolResult") == 0) {
+            pi_json_array_push(ui->messages, pi_json_copy(message));
+            if (strcmp(role, "assistant") == 0) {
+                ui->live_text[0] = '\0'; ui->live_text_len = 0;
+                ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
+            }
+            tui_rebuild_transcript(ui);
+        }
+        return;
+    }
+    if (strcmp(type, "tool_execution_start") == 0) {
+        const char *name = pi_json_value_string(event, "toolName", NULL);
+        free(ui->active_tool);
+        ui->active_tool = name != NULL ? pi_strdup(name) : NULL;
+        return;
+    }
+    if (strcmp(type, "tool_execution_end") == 0) {
+        free(ui->active_tool); ui->active_tool = NULL;
+        return;
+    }
+    if (strcmp(type, "auto_retry_start") == 0) {
+        tui_append_notice(ui, "Request failed; retrying...");
+    }
+}
+
+static void tui_drain_events(tui_ui_t *ui) {
+    pthread_mutex_lock(&ui->event_mutex);
+    tui_event_node_t *node = ui->event_head;
+    ui->event_head = NULL;
+    ui->event_tail = NULL;
+    pthread_mutex_unlock(&ui->event_mutex);
+    while (node != NULL) {
+        tui_event_node_t *next = node->next;
+        tui_process_event(ui, node->type, node->event);
+        free(node->type);
+        pi_json_free(node->event);
+        free(node);
+        node = next;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal helpers and key handling                                   */
+/* ------------------------------------------------------------------ */
+
+static void tui_reopen_terminal(tui_ui_t *ui) {
+    pi_terminal_open(&ui->terminal, true);
+    ui->screen.terminal = &ui->terminal;
+    pi_terminal_update_size(&ui->terminal);
+    if (ui->screen.width != ui->terminal.width || ui->screen.height != ui->terminal.height) {
+        pi_screen_resize(&ui->screen, ui->terminal.width, ui->terminal.height);
+    } else {
+        ui->screen.force_redraw = true;
+    }
+}
+
+static void tui_external_editor(tui_ui_t *ui) {
+#if !defined(_WIN32)
+    char path[] = "/tmp/pi-editor-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { tui_append_notice(ui, "Could not create temporary editor file."); return; }
+    char *text = pi_editor_get_text(&ui->editor);
+    if (text != NULL) {
+        size_t len = strlen(text);
+        size_t written = 0;
+        while (written < len) {
+            ssize_t n = write(fd, text + written, len - written);
+            if (n <= 0) break;
+            written += (size_t)n;
+        }
+    }
+    free(text);
+    close(fd);
+    const char *editor = getenv("VISUAL");
+    if (editor == NULL || editor[0] == '\0') editor = getenv("EDITOR");
+    if (editor == NULL || editor[0] == '\0') editor = "vi";
+    char *command = pi_asprintf("%s '%s'", editor, path);
+    pi_terminal_close(&ui->terminal);
+    int rc = system(command);
+    free(command);
+    tui_reopen_terminal(ui);
+    if (rc == 0) {
+        char *edited = pi_read_file(path, NULL);
+        if (edited != NULL) {
+            pi_editor_set_text(&ui->editor, edited);
+            free(edited);
+            ui->ac_dismissed = false;
+        }
+    } else {
+        tui_append_notice(ui, "External editor exited with an error.");
+    }
+    unlink(path);
+#else
+    (void)ui;
+#endif
+}
+
+static void tui_suspend_process(tui_ui_t *ui) {
+#if !defined(_WIN32)
+    pi_terminal_close(&ui->terminal);
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+    tui_reopen_terminal(ui);
+#else
+    (void)ui;
+#endif
+}
+
+static bool tui_ac_accept(tui_ui_t *ui) {
+    tui_command_t *cmd = tui_ac_selected_command(ui);
+    if (cmd == NULL) return false;
+    bool has_args = cmd->arg_hint != NULL && cmd->arg_hint[0] != '\0';
+    char *text = pi_asprintf("/%s%s", cmd->name, has_args ? " " : "");
+    pi_editor_set_text(&ui->editor, text);
+    free(text);
+    ui->ac_open = false;
+    ui->ac_dismissed = true;
+    return true;
+}
+
+static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
+    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+        tui_overlay_handle_key(ui, key, running);
+        return;
+    }
+    if (key->type == PI_KEY_ESCAPE) {
+        if (ui->ac_open) {
+            ui->ac_open = false;
+            ui->ac_dismissed = true;
+            return;
+        }
+        if (ui->busy) tui_abort_prompt(ui);
+        else {
+            char *text = pi_editor_get_text(&ui->editor);
+            bool empty = text == NULL || text[0] == '\0';
+            free(text);
+            if (empty) {
+                long long now = (long long)pi_now_ms();
+                if (ui->escape_armed && now - ui->last_escape_ms <= 600) {
+                    ui->escape_armed = false;
+                    if (ui->double_escape_action != NULL && strcmp(ui->double_escape_action, "tree") == 0) tui_open_tree_selector(ui);
+                    else if (ui->double_escape_action != NULL && strcmp(ui->double_escape_action, "fork") == 0) tui_open_fork_selector(ui);
+                } else {
+                    ui->escape_armed = true;
+                    ui->last_escape_ms = now;
+                }
+            }
+        }
+        return;
+    }
+    ui->escape_armed = false;
+    if (key->type == PI_KEY_CTRL_C) {
+        if (ui->busy) { tui_abort_prompt(ui); return; }
+        char *text = pi_editor_get_text(&ui->editor);
+        bool empty = text == NULL || text[0] == '\0';
+        free(text);
+        if (!empty) {
+            pi_editor_set_text(&ui->editor, "");
+            ui->ctrl_c_armed = false;
+            ui->ac_open = false;
+            ui->ac_dismissed = false;
+            return;
+        }
+        long long now = (long long)pi_now_ms();
+        if (ui->ctrl_c_armed && now - ui->last_ctrl_c_ms <= 2000) {
+            *running = false;
+            return;
+        }
+        ui->ctrl_c_armed = true;
+        ui->last_ctrl_c_ms = now;
+        tui_append_notice(ui, "Press ctrl+c again to exit.");
+        return;
+    }
+    ui->ctrl_c_armed = false;
+    if (key->type == PI_KEY_CTRL_D) {
+        char *text = pi_editor_get_text(&ui->editor);
+        bool empty = text == NULL || text[0] == '\0';
+        free(text);
+        if (empty) { *running = false; return; }
+    }
+    if (key->type == PI_KEY_CTRL_O) {
+        ui->expanded_header = !ui->expanded_header;
+        tui_append_notice(ui, ui->expanded_header ? "Tool output: expanded" : "Tool output: collapsed");
+        return;
+    }
+    if (key->type == PI_KEY_TAB && key->shift) {
+        if (!ui->busy) { tui_cycle_thinking(ui); tui_refresh_stats(ui); }
+        return;
+    }
+    if (key->type == PI_KEY_CTRL_P) {
+        if (!ui->busy) tui_cycle_model(ui, key->shift ? -1 : 1);
+        return;
+    }
+    if (key->type == PI_KEY_UP && key->alt) {
+        if (ui->runtime->agent != NULL) {
+            pi_json *queue = pi_agent_clear_queue(ui->runtime->agent);
+            pi_buf_t restored; pi_buf_init(&restored);
+            size_t restored_count = 0;
+            const char *keys[2] = {"steering", "followUp"};
+            for (int k = 0; k < 2; ++k) {
+                pi_json *list = pi_json_object_get(queue, keys[k]);
+                for (size_t i = 0; list != NULL && list->type == PI_JSON_ARRAY && i < list->u.array.count; ++i) {
+                    const char *text = pi_json_value_string(list->u.array.items[i], "", "");
+                    if (restored.len > 0) pi_buf_append_char(&restored, '\n');
+                    pi_buf_append(&restored, text);
+                    restored_count++;
+                }
+            }
+            pi_json_free(queue);
+            if (restored.len > 0) {
+                char *existing = pi_editor_get_text(&ui->editor);
+                if (existing != NULL && existing[0] != '\0') {
+                    char *joined = pi_asprintf("%s\n%s", existing, pi_buf_cstr(&restored));
+                    pi_editor_set_text(&ui->editor, joined);
+                    free(joined);
+                } else {
+                    pi_editor_set_text(&ui->editor, pi_buf_cstr(&restored));
+                }
+                free(existing);
+                char *message = pi_asprintf("Restored %zu queued message%s to the editor.",
+                                             restored_count, restored_count == 1 ? "" : "s");
+                tui_append_notice(ui, message);
+                free(message);
+            }
+            pi_buf_free(&restored);
+        }
+        return;
+    }
+    if (key->type == PI_KEY_CHAR && key->alt && key->text_len == 1 && tolower((unsigned char)key->text[0]) == 'p') {
+        if (!ui->busy) tui_cycle_model(ui, -1);
+        return;
+    }
+    if (key->type == PI_KEY_CTRL_L) {
+        if (!ui->busy) { ui->ac_open = false; tui_open_model_selector(ui); }
+        return;
+    }
+    if (key->type == PI_KEY_CTRL_T) {
+        ui->hide_thinking = !ui->hide_thinking;
+        tui_rebuild_transcript(ui);
+        return;
+    }
+    if (key->type == PI_KEY_CTRL_G) {
+        if (!ui->busy) tui_external_editor(ui);
+        return;
+    }
+    if (key->type == PI_KEY_CTRL_Z) {
+        tui_suspend_process(ui);
+        return;
+    }
+    if (key->type == PI_KEY_ALT_ENTER || key->type == PI_KEY_CTRL_Q) {
+        tui_submit_editor(ui, true, running);
+        return;
+    }
+    if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) {
+        size_t page = ui->screen.height > 10 ? (size_t)ui->screen.height - 10 : 5;
+        if (key->type == PI_KEY_PAGE_UP) {
+            ui->chat_scroll += page;
+            if (ui->chat_scroll > ui->transcript.count) ui->chat_scroll = ui->transcript.count;
+        } else if (ui->chat_scroll > page) ui->chat_scroll -= page;
+        else ui->chat_scroll = 0;
+        return;
+    }
+    if (ui->ac_open) {
+        if (key->type == PI_KEY_UP) {
+            if (ui->ac_match_count > 0) ui->ac_selected = (ui->ac_selected + ui->ac_match_count - 1) % ui->ac_match_count;
+            return;
+        }
+        if (key->type == PI_KEY_DOWN) {
+            if (ui->ac_match_count > 0) ui->ac_selected = (ui->ac_selected + 1) % ui->ac_match_count;
+            return;
+        }
+        if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) return;
+        if (key->type == PI_KEY_TAB) { tui_ac_accept(ui); return; }
+        if (key->type == PI_KEY_ENTER) {
+            tui_command_t *cmd = tui_ac_selected_command(ui);
+            char *current = pi_editor_get_text(&ui->editor);
+            char *exact = cmd != NULL ? pi_asprintf("/%s", cmd->name) : NULL;
+            bool is_exact = cmd != NULL && current != NULL && strcmp(current, exact) == 0;
+            free(exact); free(current);
+            if (!is_exact) { tui_ac_accept(ui); return; }
+            ui->ac_open = false;
+            ui->ac_dismissed = true;
+        }
+    }
+    pi_key_event_t mapped = *key;
+    if (mapped.type == PI_KEY_CTRL_D) mapped.type = PI_KEY_DELETE;
+    if (mapped.type == PI_KEY_CHAR && mapped.text_len == 1 &&
+        (mapped.text[0] == '\n' || mapped.text[0] == '\r')) {
+        mapped.type = PI_KEY_CTRL_J;
+        mapped.text_len = 0;
+        mapped.text[0] = '\0';
+    }
+    char *before = pi_editor_get_text(&ui->editor);
+    bool was_open = ui->ac_open;
+    pi_editor_handle_key(&ui->editor, &mapped);
+    char *after = pi_editor_get_text(&ui->editor);
+    if (before != NULL && after != NULL && strcmp(before, after) != 0) {
+        ui->ac_dismissed = false;
+        ui->ac_selected = 0;
+    }
+    free(before);
+    free(after);
+    if (!ui->ac_dismissed || was_open) tui_ac_refresh(ui);
+    if (ui->editor.submitted) tui_submit_editor(ui, false, running);
+}
+
+/* ------------------------------------------------------------------ */
+/* Initialization, cleanup, and main loop                              */
+/* ------------------------------------------------------------------ */
+
+static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
+    memset(ui, 0, sizeof(*ui));
+    ui->runtime = runtime;
+    pthread_mutex_init(&ui->event_mutex, NULL);
+    pi_editor_init(&ui->editor);
+    tui_lines_init(&ui->transcript);
+    pi_strlist_init(&ui->notices);
+    ui->messages = pi_json_new_array();
+    ui->live_text_cap = 256;
+    ui->live_text = pi_malloc(ui->live_text_cap);
+    ui->live_text[0] = '\0';
+    ui->live_thinking_cap = 256;
+    ui->live_thinking = pi_malloc(ui->live_thinking_cap);
+    ui->live_thinking[0] = '\0';
+    ui->output_pad = (int)pi_ca_settings_int(&runtime->settings, "outputPad", 1);
+    if (ui->output_pad < 0) ui->output_pad = 0;
+    if (ui->output_pad > 4) ui->output_pad = 4;
+    ui->editor_padding_x = (int)pi_ca_settings_int(&runtime->settings, "editorPaddingX", 0);
+    if (ui->editor_padding_x < 0) ui->editor_padding_x = 0;
+    if (ui->editor_padding_x > 8) ui->editor_padding_x = 8;
+    ui->autocomplete_max = (int)pi_ca_settings_int(&runtime->settings, "autocompleteMaxVisible", 5);
+    if (ui->autocomplete_max < 3) ui->autocomplete_max = 3;
+    if (ui->autocomplete_max > 20) ui->autocomplete_max = 20;
+    ui->hide_thinking = pi_ca_settings_bool(&runtime->settings, "hideThinkingBlock", false);
+    ui->skill_commands = pi_ca_settings_bool(&runtime->settings, "enableSkillCommands", true);
+    const char *quiet_mode = pi_ca_settings_string(&runtime->settings, "quietStartup", "false");
+    ui->quiet_startup = quiet_mode != NULL && strcmp(quiet_mode, "false") != 0;
+    ui->show_hardware_cursor = pi_ca_settings_bool(&runtime->settings, "showHardwareCursor", false);
+    ui->show_images = pi_ca_settings_bool(&runtime->settings, "terminal.showImages", true);
+    ui->image_width = pi_ca_settings_int(&runtime->settings, "terminal.imageWidthCells", 60);
+    ui->auto_resize_images = pi_ca_settings_bool(&runtime->settings, "images.autoResize", true);
+    ui->block_images = pi_ca_settings_bool(&runtime->settings, "images.blockImages", false);
+    ui->double_escape_action = pi_strdup(pi_ca_settings_string(&runtime->settings, "doubleEscapeAction", "tree"));
+    ui->overlay.kind = TUI_OVERLAY_NONE;
+}
+
+static void tui_free_state(tui_ui_t *ui) {
+    tui_event_queue_clear(ui);
+    tui_overlay_clear(ui);
+    tui_command_clear(ui);
+    free(ui->ac_matches);
+    pi_strlist_free(&ui->notices);
+    pi_json_free(ui->messages);
+    tui_lines_free(&ui->transcript);
+    pi_editor_free(&ui->editor);
+    free(ui->live_text);
+    free(ui->live_thinking);
+    free(ui->active_tool);
+    free(ui->error_text);
+    free(ui->status_text);
+    free(ui->double_escape_action);
+    pthread_mutex_destroy(&ui->event_mutex);
+}
+
+static void tui_start_initial_prompt(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const pi_ca_cli_options_t *options = runtime->options;
+    if (options->messages.count == 0 && options->file_args.count == 0) return;
+    pi_buf_t combined; pi_buf_init(&combined);
+    for (size_t i = 0; i < options->file_args.count; ++i) {
+        char *expanded = pi_path_expand_home(options->file_args.items[i]);
+        char *path = pi_path_is_absolute(expanded) ? pi_strdup(expanded) : pi_path_join(runtime->cwd, expanded);
+        free(expanded);
+        if (!pi_path_is_file(path)) {
+            char *message = pi_asprintf("File not found: %s", path);
+            tui_append_notice(ui, message);
+            free(message); free(path);
+            continue;
+        }
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_size == 0) { free(path); continue; }
+        const char *mime = pi_mime_type(path);
+        if (pi_str_startswith(mime, "image/")) {
+            pi_buf_appendf(&combined, "<file name=\"%s\"></file>\n", path);
+        } else {
+            char *content = pi_read_file(path, NULL);
+            if (content != NULL) {
+                if (pi_str_startswith(content, "\xEF\xBB\xBF")) memmove(content, content + 3, strlen(content + 3) + 1);
+                pi_buf_appendf(&combined, "<file name=\"%s\">\n%s\n</file>\n", path, content);
+                free(content);
+            } else {
+                char *message = pi_asprintf("Could not read file: %s", path);
+                tui_append_notice(ui, message);
+                free(message);
+            }
+        }
+        free(path);
+    }
+    if (options->messages.count > 0) pi_buf_append(&combined, options->messages.items[0]);
+    if (combined.len > 0) {
+        bool expanded = false;
+        char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, pi_buf_cstr(&combined), &expanded);
+        const char *effective = expanded && expanded_text != NULL ? expanded_text : pi_buf_cstr(&combined);
+        tui_start_prompt(ui, effective);
+        free(expanded_text);
+    }
+    pi_buf_free(&combined);
+}
+
+int pi_ca_runtime_interactive(pi_ca_runtime_t *runtime) {
+    tui_ui_t ui;
+    tui_init_state(&ui, runtime);
+    pi_terminal_open(&ui.terminal, true);
+    pi_screen_init(&ui.screen, &ui.terminal);
+    runtime->ui_event_cb = tui_event_callback;
+    runtime->ui_event_user = &ui;
+    tui_rebuild_commands(&ui);
+    tui_refresh_stats(&ui);
+    tui_load_messages(&ui);
+    if (runtime->options->resume_session && runtime->options->session_arg == NULL) {
+        tui_open_sessions_selector(&ui);
+    } else {
+        tui_start_initial_prompt(&ui);
+    }
+    bool running = true;
+    size_t frame = 0;
+    while (running) {
+        tui_drain_events(&ui);
+        pi_terminal_update_size(&ui.terminal);
+        if (ui.terminal.width != ui.screen.width || ui.terminal.height != ui.screen.height) {
+            pi_screen_resize(&ui.screen, ui.terminal.width, ui.terminal.height);
+            tui_rebuild_transcript(&ui);
+        }
+        ui.frame = frame++;
+        tui_render_frame(&ui);
+        pi_key_event_t keys[128];
+        int timeout = ui.busy ? 50 : 100;
+        int count = pi_terminal_read_keys(&ui.terminal, timeout, keys, 128);
+        if (count < 0) break;
+        for (int i = 0; i < count && running; ++i) {
+            tui_handle_key(&ui, &keys[i], &running);
+            if (i + 1 == count) tui_drain_events(&ui);
+        }
+    }
+    runtime->ui_event_cb = NULL;
+    runtime->ui_event_user = NULL;
+    if (ui.busy) {
+        runtime->abort_requested = true;
+        if (runtime->agent != NULL) pi_agent_abort(runtime->agent);
+        tui_wait_for_worker(&ui);
+    }
+    pi_screen_free(&ui.screen);
+    pi_terminal_close(&ui.terminal);
+    tui_free_state(&ui);
+    return 0;
+}

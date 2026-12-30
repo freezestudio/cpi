@@ -105,6 +105,7 @@ add_library(pi_coding_agent STATIC
   packages/coding-agent/src/config.c
   packages/coding-agent/src/resources.c
   packages/coding-agent/src/runtime.c
+  packages/coding-agent/src/interactive.c
   packages/coding-agent/src/commands.c
 )
 target_link_libraries(pi_coding_agent PUBLIC pi_base pi_ai pi_agent pi_mcp pi_tui pi_codemode pi_durable pi_telemetry pi_schema pi_chord pi_evals Threads::Threads)
@@ -157,6 +158,9 @@ if(PI_BUILD_TESTS)
     add_test(NAME provider-e2e
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_provider_e2e.py" "$<TARGET_FILE:pi>")
     set_tests_properties(provider-e2e PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+    add_test(NAME tui-e2e
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tui_e2e.py" "$<TARGET_FILE:pi>")
+    set_tests_properties(tui-e2e PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
   endif()
 endif()
 

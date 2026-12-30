@@ -91,6 +91,7 @@ typedef struct pi_ai_request {
     const pi_http_headers_t *headers;
     pi_ai_event_cb on_event;
     void *user_data;
+    int (*is_cancelled)(void *user_data);
 } pi_ai_request_t;
 
 typedef struct pi_ai_response {
