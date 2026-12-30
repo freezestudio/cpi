@@ -1,0 +1,36 @@
+# Build and install trees
+build/
+build-*/
+install/
+dist/
+
+# Compiled artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# IDE and editor files
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*~
+
+# Generated files
+cmake/generated/
+generated/
+
+# Local environment and logs
+.env
+.env.local
+*.log
+*.tmp
+*.bak
+
+# Python caches
+__pycache__/
+*.py[cod]

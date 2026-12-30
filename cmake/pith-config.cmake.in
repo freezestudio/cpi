@@ -1,0 +1,23 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(PkgConfig REQUIRED)
+
+# Find required dependencies
+pkg_check_modules(CURL REQUIRED libcurl>=8.0.0)
+pkg_check_modules(OPENSSL REQUIRED openssl)
+
+# Include directories
+include_directories(${PACKAGE_PREFIX_DIR}/include)
+
+# Link libraries
+link_libraries(@PACKAGE_NAME@-core)
+
+# Check if all required components are available
+check_required_components(@PACKAGE_NAME@)
+
+# Set imported targets
+set_and_check(PITH_VERSION_MAJOR @PROJECT_VERSION_MAJOR@)
+set_and_check(PITH_VERSION_MINOR @PROJECT_VERSION_MINOR@)
+set_and_check(PITH_VERSION_PATCH @PROJECT_VERSION_PATCH@)
