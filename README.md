@@ -5,7 +5,7 @@ Pure C implementation of the pi agent harness, together with an ordered JSON lib
 ## Components
 
 - `pith_base_json`: ordered JSON parsing, serialization, and object/array operations (`include/pith/base/json.h`, `src/base/json.c`).
-- `pith-core`: Agent, JSONL v3 session, configuration, tool, platform, MCP, plugin, and LLM provider modules (`src/lib/`).
+- `pith-core`: Agent, JSONL v3 session, configuration, tool, platform, MCP, plugin, LLM provider (including non-streaming tool-call loop), and fuzzy matching modules (`src/lib/`).
 - `pith`: command-line executable (`src/main.c`, `src/cli/main.c`).
 
 Both components are built by the same top-level CMake project.
@@ -42,7 +42,10 @@ ctest --test-dir build --output-on-failure
 ```
 
 Provider-backed agent execution (positional prompt) uses the `curl` command and
-environment API keys; no libcurl headers are required. A positional prompt without
+environment API keys; no libcurl headers are required. Enabled built-in tools
+are advertised to OpenAI-compatible and Anthropic endpoints, tool calls are
+executed automatically, and assistant `toolCall` / `toolResult` messages are
+persisted in JSONL v3 sessions. A positional prompt without
 a configured provider reports the missing configuration instead of using the legacy
 local placeholder. The CLI supports Pi-style
 `--print`, `--continue`, `--resume`, `--session`, `--fork`, and JSONL v3

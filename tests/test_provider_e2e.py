@@ -45,23 +45,113 @@ class Handler(BaseHTTPRequestHandler):
                 ),
                 "",
             )
-            response = {
-                "id": "mock",
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "mock response: " + last_user,
+            if messages and messages[-1].get("role") == "tool":
+                last_tool = messages[-1].get("content", "")
+                response = {
+                    "id": "mock-tool-final",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "tool result: " + last_tool,
+                            }
                         }
-                    }
-                ],
-                "usage": {"prompt_tokens": 3, "completion_tokens": 4},
-            }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 6},
+                }
+            elif isinstance(last_user, str) and last_user.startswith("tool:") \
+                    and payload.get("tools"):
+                tool_name = last_user.split(":", 1)[1] or "bash"
+                command = "printf tool-ok" if tool_name == "bash" else "x"
+                args = {"command": command} if tool_name == "bash" else {}
+                response = {
+                    "id": "mock-tool-call",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": tool_name,
+                                            "arguments": json.dumps(args),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+                }
+            else:
+                response = {
+                    "id": "mock",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "mock response: " + last_user,
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 4},
+                }
         elif self.path == "/v1/messages":
-            response = {
-                "content": [{"type": "text", "text": "anthropic mock"}],
-                "usage": {"input_tokens": 2, "completion_tokens": 1},
-            }
+            messages = payload.get("messages", [])
+            tool_result = None
+            last_user_text = ""
+            for message in messages:
+                content = message.get("content", "")
+                if isinstance(content, str):
+                    if message.get("role") == "user":
+                        last_user_text = content
+                    continue
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_result":
+                        tool_result = block.get("content", "")
+                    elif block.get("type") == "text" and \
+                            message.get("role") == "user":
+                        last_user_text = block.get("text", "")
+            if tool_result is not None:
+                response = {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "anthropic tool done: " + str(tool_result),
+                        }
+                    ],
+                    "usage": {"input_tokens": 6, "output_tokens": 7},
+                }
+            elif last_user_text.startswith("tool:") and payload.get("tools"):
+                tool_name = last_user_text.split(":", 1)[1] or "bash"
+                command = "printf anth-tool" if tool_name == "bash" else "x"
+                tool_input = {"command": command} if tool_name == "bash" else {}
+                response = {
+                    "content": [
+                        {"type": "text", "text": "calling tool"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": tool_name,
+                            "input": tool_input,
+                        },
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                }
+            else:
+                response = {
+                    "content": [{"type": "text", "text": "anthropic mock"}],
+                    "usage": {"input_tokens": 2, "completion_tokens": 1},
+                }
         else:
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -767,6 +857,160 @@ def main():
                 )
                 if len(requests_seen) != before:
                     failures.append("cross-project explicit session reached the provider")
+
+        # OpenAI-compatible automatic tool-call loop, session persistence, and
+        # protocol restoration on a continued session.
+        with tempfile.TemporaryDirectory(prefix="pith-tool-test-") as tool_dir:
+            tool_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--session-dir", tool_dir,
+            ]
+            before = len(requests_seen)
+            run(
+                tool_args + ["--session-id", "tool_session", "tool:bash"],
+                openai_env, 0, expect_out="tool result: tool-ok",
+            )
+            if len(requests_seen) != before + 2:
+                failures.append("OpenAI tool loop did not make two provider requests")
+            else:
+                first_payload = requests_seen[before][1]
+                second_payload = requests_seen[before + 1][1]
+                tool_names = [
+                    t.get("function", {}).get("name")
+                    for t in first_payload.get("tools", [])
+                ]
+                if tool_names != ["read", "write", "edit", "bash"]:
+                    failures.append("unexpected default OpenAI tools: %r" % tool_names)
+                if first_payload.get("messages", [{}])[0].get("role") != "system":
+                    failures.append("OpenAI tool request lost system prompt")
+                second_messages = second_payload.get("messages", [])
+                roles = [m.get("role") for m in second_messages]
+                if roles != ["system", "user", "assistant", "tool"]:
+                    failures.append("unexpected OpenAI tool-loop roles: %r" % roles)
+                else:
+                    assistant = second_messages[2]
+                    calls = assistant.get("tool_calls", [])
+                    if len(calls) != 1 or calls[0].get("id") != "call_1":
+                        failures.append("assistant tool_calls not sent back: %r" % assistant)
+                    else:
+                        fn = calls[0].get("function", {})
+                        try:
+                            args = json.loads(fn.get("arguments", "{}"))
+                        except Exception:
+                            args = None
+                        if fn.get("name") != "bash" or args != {"command": "printf tool-ok"}:
+                            failures.append("assistant tool call mismatch: %r" % fn)
+                    tool_message = second_messages[3]
+                    if tool_message.get("tool_call_id") != "call_1" or \
+                            tool_message.get("content") != "tool-ok":
+                        failures.append("OpenAI tool result mismatch: %r" % tool_message)
+
+            session_files = list(Path(tool_dir).glob("*.jsonl"))
+            if len(session_files) != 1:
+                failures.append("tool session did not persist exactly one file")
+            else:
+                lines = session_files[0].read_text(encoding="utf-8").splitlines()
+                entries = [json.loads(line) for line in lines]
+                stored = [
+                    entry.get("message") for entry in entries[1:]
+                    if entry.get("type") == "message"
+                ]
+                stored_roles = [m.get("role") for m in stored]
+                if stored_roles != ["user", "assistant", "toolResult", "assistant"]:
+                    failures.append("unexpected stored tool roles: %r" % stored_roles)
+                else:
+                    blocks = stored[1].get("content", [])
+                    call_blocks = [
+                        b for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "toolCall"
+                    ]
+                    if len(call_blocks) != 1 or call_blocks[0].get("id") != "call_1" \
+                            or call_blocks[0].get("name") != "bash" \
+                            or call_blocks[0].get("arguments") != {"command": "printf tool-ok"}:
+                        failures.append("persisted toolCall block mismatch: %r" % blocks)
+                    result = stored[2]
+                    if result.get("toolCallId") != "call_1" or \
+                            result.get("toolName") != "bash" or \
+                            result.get("isError") is not False or \
+                            result.get("content") != [{"type": "text", "text": "tool-ok"}]:
+                        failures.append("persisted toolResult mismatch: %r" % result)
+
+            before = len(requests_seen)
+            run(
+                tool_args + ["--continue", "after tool"],
+                openai_env, 0, expect_out="mock response: after tool",
+            )
+            if len(requests_seen) != before + 1:
+                failures.append("continued tool session did not make one request")
+            else:
+                restored = requests_seen[-1][1].get("messages", [])
+                restored_roles = [m.get("role") for m in restored]
+                if restored_roles != ["system", "user", "assistant", "tool",
+                                      "assistant", "user"]:
+                    failures.append("continued tool session roles mismatch: %r" % restored_roles)
+                else:
+                    if restored[3].get("content") != "tool-ok" or \
+                            restored[3].get("tool_call_id") != "call_1":
+                        failures.append("continued tool result mismatch: %r" % restored[3])
+
+            before = len(requests_seen)
+            run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--no-session", "--no-tools", "tool:bash"],
+                openai_env, 0, expect_out="mock response: tool:bash",
+            )
+            if len(requests_seen) != before + 1:
+                failures.append("--no-tools prompt did not make one request")
+            elif "tools" in requests_seen[-1][1]:
+                failures.append("--no-tools still sent tool definitions")
+
+        # Anthropic tool_use/tool_result conversion and loop.
+        before = len(requests_seen)
+        run(
+            ["--provider", "anthropic", "--model", "claude-test",
+             "--no-session", "tool:bash"],
+            {"ANTHROPIC_API_KEY": "test-key", "PITH_BASE_URL": base_url},
+            0, expect_out="anthropic tool done: anth-tool",
+        )
+        if len(requests_seen) != before + 2:
+            failures.append("Anthropic tool loop did not make two provider requests")
+        else:
+            first_payload = requests_seen[before][1]
+            second_payload = requests_seen[before + 1][1]
+            if not isinstance(first_payload.get("system"), str) or \
+                    not first_payload["system"]:
+                failures.append("Anthropic request did not extract top-level system")
+            tools = first_payload.get("tools", [])
+            if [t.get("name") for t in tools] != ["read", "write", "edit", "bash"]:
+                failures.append("unexpected Anthropic tools: %r" % tools)
+            elif not all(isinstance(t.get("input_schema"), dict)
+                         and t["input_schema"].get("type") == "object"
+                         for t in tools):
+                failures.append("Anthropic tool input_schema invalid: %r" % tools)
+            messages = second_payload.get("messages", [])
+            roles = [m.get("role") for m in messages]
+            if roles != ["user", "assistant", "user"]:
+                failures.append("unexpected Anthropic tool-loop roles: %r" % roles)
+            else:
+                assistant_blocks = messages[1].get("content", [])
+                tool_uses = [
+                    b for b in assistant_blocks
+                    if isinstance(b, dict) and b.get("type") == "tool_use"
+                ]
+                if len(tool_uses) != 1 or tool_uses[0].get("id") != "toolu_1" \
+                        or tool_uses[0].get("name") != "bash" \
+                        or tool_uses[0].get("input") != {"command": "printf anth-tool"}:
+                    failures.append("Anthropic tool_use mismatch: %r" % assistant_blocks)
+                result_blocks = messages[2].get("content", [])
+                tool_results = [
+                    b for b in result_blocks
+                    if isinstance(b, dict) and b.get("type") == "tool_result"
+                ]
+                if len(tool_results) != 1 or \
+                        tool_results[0].get("tool_use_id") != "toolu_1" or \
+                        tool_results[0].get("content") != "anth-tool" or \
+                        tool_results[0].get("is_error") is not False:
+                    failures.append("Anthropic tool_result mismatch: %r" % result_blocks)
 
         # Anthropic-compatible endpoint from the local mock server.
         run(

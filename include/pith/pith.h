@@ -25,6 +25,7 @@ extern "C" {
 
 #include "pith/pith_platform.h"
 #include "pith/pith_provider.h"
+#include "pith/fuzzy.h"
 
 /* ============================================================================
  * Constants
@@ -301,6 +302,19 @@ pith_session_info_t *pith_session_get_info(const pith_session_t *session);
 int pith_session_append(pith_session_t *session, const char *content);
 int pith_session_append_message(pith_session_t *session, const char *role,
                                 const char *content);
+/* Persist an assistant message with text and/or pi-style toolCall blocks. */
+int pith_session_append_assistant_message(
+    pith_session_t *session, const char *text,
+    const pith_provider_tool_call_t *tool_calls, size_t tool_call_count);
+/* Persist a toolResult message linked to its assistant toolCallId. */
+int pith_session_append_tool_result(pith_session_t *session,
+                                    const char *tool_call_id,
+                                    const char *tool_name,
+                                    const char *content, bool is_error);
+/* Full model-context view (user, assistant, toolResult) as pi JSON objects. */
+size_t pith_session_context_message_count(const pith_session_t *session);
+int pith_session_get_context_message(const pith_session_t *session,
+                                     size_t index, pi_json **message);
 size_t pith_session_message_count(const pith_session_t *session);
 int pith_session_get_message(const pith_session_t *session, size_t index,
                              char **role, char **content);
@@ -338,6 +352,12 @@ void pith_agent_set_context_window(pith_agent_t *agent, size_t window_size);
  * pith_agent_run keeps the legacy placeholder response. */
 int pith_agent_set_provider(pith_agent_t *agent,
                             const pith_provider_t *provider);
+
+/* Enable/disable a built-in tool for the provider tool-call loop. All seven
+ * built-in tools are enabled by default; the CLI applies its selection mask. */
+void pith_agent_set_tool_enabled(pith_agent_t *agent,
+                                 pith_tool_type_t tool, bool enabled);
+void pith_agent_set_all_tools_enabled(pith_agent_t *agent, bool enabled);
 
 /* ============================================================================
  * Tool API

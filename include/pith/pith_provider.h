@@ -35,6 +35,39 @@ typedef enum {
 typedef struct pith_provider pith_provider_t;
 
 /**
+ * Tool call returned by a provider. Strings are owned by the containing
+ * pith_provider_response_t. @c arguments is a JSON object encoded as text.
+ */
+typedef struct pith_provider_tool_call {
+    char *id;
+    char *name;
+    char *arguments;
+} pith_provider_tool_call_t;
+
+/**
+ * Tool definition sent to a provider.
+ * @c parameters is a JSON Schema object encoded as text.
+ * All strings are borrowed from the caller.
+ */
+typedef struct pith_provider_tool {
+    const char *name;
+    const char *description;
+    const char *parameters;
+} pith_provider_tool_t;
+
+/**
+ * Full chat-completion result, including text and optional tool calls.
+ */
+typedef struct pith_provider_response {
+    char *content;
+    size_t content_len;
+    pith_provider_tool_call_t *tool_calls;
+    size_t tool_call_count;
+    size_t prompt_tokens;
+    size_t completion_tokens;
+} pith_provider_response_t;
+
+/**
  * @brief Create a provider.
  *
  * @param name    "openai", "anthropic", or any name for a compatible endpoint.
@@ -99,6 +132,46 @@ int pith_provider_chat(const pith_provider_t *provider,
                        char **content, size_t *content_len,
                        size_t *prompt_tokens, size_t *completion_tokens,
                        char *error, size_t error_size);
+
+/**
+ * @brief Initialize/free a full provider response.
+ * pith_provider_response_init zeroes the structure; free releases strings.
+ */
+void pith_provider_response_init(pith_provider_response_t *response);
+void pith_provider_response_free(pith_provider_response_t *response);
+
+/**
+ * @brief Build a request body from pi-style messages and optional tools.
+ *
+ * Messages may use simple string content or pi content-block arrays. Roles are
+ * "system", "user", "assistant" (with optional toolCall blocks) and
+ * "toolResult" (with toolCallId/toolName/isError). They are converted to each
+ * provider's wire format; tool definitions are sent as OpenAI functions or
+ * Anthropic tools.
+ *
+ * @return malloc'd JSON request body, or NULL on failure.
+ */
+char *pith_provider_build_request_with_tools(
+    const pith_provider_t *provider, const pi_json *messages,
+    const pith_provider_tool_t *tools, size_t tool_count);
+
+/**
+ * @brief Parse a provider response including tool calls and usage.
+ */
+int pith_provider_parse_response_full(const pith_provider_t *provider,
+                                      const char *body, size_t body_len,
+                                      pith_provider_response_t *response,
+                                      char *error, size_t error_size);
+
+/**
+ * @brief Build, POST, and parse a chat completion with optional tools.
+ */
+int pith_provider_chat_full(const pith_provider_t *provider,
+                            const pi_json *messages,
+                            const pith_provider_tool_t *tools,
+                            size_t tool_count,
+                            pith_provider_response_t *response,
+                            char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

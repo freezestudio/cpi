@@ -1647,6 +1647,7 @@ static int cli_build_prompt(int argc, char *argv[], int start, char **output) {
 /* Run a positional prompt through a provider-backed agent. The caller owns
  * session, which may be restored from disk or created for this invocation. */
 static int run_agent(const char *prompt, const pith_config_t *config,
+                     const tool_selection_t *selection,
                      int print_json, pith_session_t *session,
                      const char *system_prompt,
                      const char *append_system_prompt, int print_result) {
@@ -1698,6 +1699,10 @@ static int run_agent(const char *prompt, const pith_config_t *config,
                 pith_error_message(ret));
         pith_agent_free(agent);
         return 1;
+    }
+    for (size_t i = 0U; i < BUILTIN_TOOL_COUNT; ++i) {
+        pith_agent_set_tool_enabled(agent, (pith_tool_type_t)i,
+                                    selection != NULL && selection->enabled[i]);
     }
     if (system_prompt != NULL) {
         pith_agent_set_system_prompt(agent, system_prompt);
@@ -2559,7 +2564,7 @@ int cli_main(int argc, char *argv[]) {
     result = 0;
     (void)print_only; /* The C core has no interactive TUI to select. */
     if (prompt != NULL) {
-        result = run_agent(prompt, config, print_json, session,
+        result = run_agent(prompt, config, &selection, print_json, session,
                            system_prompt, append_system_prompt,
                            remaining_messages == 0);
         if (result != 0) {
@@ -2581,8 +2586,8 @@ int cli_main(int argc, char *argv[]) {
                 continue;
             }
             ++remaining_index;
-            result = run_agent(argv[i], config, print_json, session,
-                               system_prompt, append_system_prompt,
+            result = run_agent(argv[i], config, &selection, print_json,
+                               session, system_prompt, append_system_prompt,
                                remaining_index == remaining_messages);
             if (result != 0) {
                 goto cleanup;

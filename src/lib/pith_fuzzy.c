@@ -1,746 +1,466 @@
 /**
  * @file src/lib/pith_fuzzy.c
- * @brief Fuzzy matching utilities implementation.
- *
- * Inspired by @earendil-works/pi packages/tui/src/fuzzy.ts fuzzy matching:
- * - Anchor-based alignment from every occurrence of the query's leading
- *   run of letters or digits.
- * - Try swapped queries (e.g., "55opus" -> "opus55").
- * - Score contiguous occurrences and keep the best alignment.
- * - Reward consecutive matches and word boundary matches.
- * - Slight penalty for later matches.
+ * @brief Fuzzy matching utilities compatible with pi's packages/tui/src/fuzzy.ts.
  */
 
-#define _GNU_SOURCE
-
-#include "pith/pith_util.h"
 #include "pith/fuzzy.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
-#include <stdbool.h>
-#include <stdio.h>
 
-/* ============================================================================
- * Internal helpers
- * ============================================================================ */
+/* Note: pi uses JS toLowerCase(); ASCII lowering is sufficient for the
+ * identifiers/model names this matcher targets. Non-ASCII bytes pass through. */
 
-/**
- * Convert a string to lowercase in-place (or on a copy).
- * The caller is responsible for freeing the returned copy if different from
- * the input, or if the input was already heap-allocated, the caller may pass
- * it directly (it will be treated as read-only).
- *
- * @param s String to lowercase (must not be NULL)
- * @return Heap-allocated lowercased string, or NULL on failure
- */
-static char *lowercase_dup(const char *s) {
-    if (s == NULL) return NULL;
-    size_t len = 0;
-    while (s[len] != '\0') len++;
-    char *result = (char *)malloc(len + 1);
-    if (result == NULL) return NULL;
-    for (size_t i = 0; i < len; i++) {
-        result[i] = (char)tolower((unsigned char)s[i]);
+static char *fuzzy_lower(const char *text) {
+    if (text == NULL) {
+        return NULL;
     }
-    result[len] = '\0';
-    return result;
+    size_t len = strlen(text);
+    char *lower = (char *)malloc(len + 1U);
+    if (lower == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        lower[i] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    lower[len] = '\0';
+    return lower;
 }
 
-/**
- * Score positions of matched characters in the lowercased text.
- * Rewards consecutive matches and word boundary matches.
- * Penalties for gaps and later matches.
- *
- * Inspired by scorePositions in pi's fuzzy.ts.
- *
- * @param text_lower Lowercased text
- * @param positions Array of position indices where matches occurred
- * @param num_positions Number of positions
- * @return Double score (lower is better)
- */
-static double score_positions(const char *text_lower, const int *positions, size_t num_positions) {
-    if (num_positions == 0) return 0.0;
+static bool is_boundary_char(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v' || c == '-' || c == '_' || c == '.' || c == '/' ||
+           c == ':';
+}
 
+static double score_positions(const char *text_lower, const int *positions,
+                              size_t num_positions) {
     double score = 0.0;
-    int last_match_index = -1;
-    int consecutive_matches = 0;
+    int last = -1;
+    int consecutive = 0;
 
-    for (size_t i = 0; i < num_positions; i++) {
-        int pos = positions[i];
-
-        // Reward consecutive matches
-        if (last_match_index == pos - 1) {
-            consecutive_matches++;
-            score -= consecutive_matches * 5.0;
+    for (size_t k = 0U; k < num_positions; ++k) {
+        int pos = positions[k];
+        if (last == pos - 1) {
+            consecutive++;
+            score -= (double)consecutive * 5.0;
         } else {
-            consecutive_matches = 0;
-            // Penalize gaps between matches
-            if (last_match_index >= 0) {
-                int gap = pos - last_match_index - 1;
-                score += gap * 2.0;
+            consecutive = 0;
+            if (last >= 0 && pos > last + 1) {
+                score += (double)(pos - last - 1) * 2.0;
             }
         }
-
-        // Reward word boundary matches
-        // Word boundary: position 0 or preceded by whitespace/hyphen/period/colon/slash
-        if (pos == 0) {
+        if (pos == 0 ||
+            (pos > 0 && is_boundary_char((unsigned char)text_lower[pos - 1]))) {
             score -= 10.0;
-        } else {
-            char prev = text_lower[pos - 1];
-            if (prev == ' ' || prev == '-' || prev == '.' || prev == ':' || prev == '/') {
-                score -= 10.0;
-            }
         }
-
-        // Slight penalty for later matches
-        score += pos * 0.1;
-
-        last_match_index = pos;
+        if (pos >= 0) {
+            score += (double)pos * 0.1;
+        }
+        last = pos;
     }
-
     return score;
 }
 
-/**
- * Extract the "anchor" from a normalized (lowercased) query.
- * The anchor is the leading run of at least two letters or digits.
- * If the query has no such anchor, the whole query is used as the anchor.
- *
- * Inspired by the anchor logic in pi's fuzzy.ts (commit f2fd9fe).
- *
- * @param normalized_query Lowercased query string
- * @param anchor Output buffer for the anchor string (must be at least
- *               normalized_query_len + 1 bytes)
- * @param anchor_len Output: length of the anchor string
- * @param normalized_query_len Length of the normalized query
- * @return true if an anchor was found (at least 2 chars), false otherwise
- */
-static bool extract_anchor(const char *normalized_query,
-                           char *anchor, size_t anchor_len_max,
-                           size_t *anchor_len,
-                           size_t normalized_query_len) {
-    if (normalized_query == NULL || anchor == NULL || anchor_len_max == 0) {
-        return false;
-    }
-
-    size_t i = 0;
-
-    // Match leading run of at least 2 lowercase letters
-    if (i < normalized_query_len && ((unsigned char)normalized_query[i] >= 'a' && (unsigned char)normalized_query[i] <= 'z')) {
-        i++;
-        while (i < normalized_query_len && ((unsigned char)normalized_query[i] >= 'a' && (unsigned char)normalized_query[i] <= 'z')) {
-            i++;
-        }
-        // If we got at least 2 letters, this is our anchor
-        if (i >= 2 && i < normalized_query_len) {
-            size_t copy_len = i < anchor_len_max ? i : anchor_len_max - 1;
-            for (size_t j = 0; j < copy_len; j++) {
-                anchor[j] = normalized_query[j];
-            }
-            anchor[copy_len] = '\0';
-            *anchor_len = copy_len;
-            return true;
-        }
-    }
-
-    // Match leading run of at least 2 digits
-    i = 0;
-    if (i < normalized_query_len && ((unsigned char)normalized_query[i] >= '0' && (unsigned char)normalized_query[i] <= '9')) {
-        i++;
-        while (i < normalized_query_len && ((unsigned char)normalized_query[i] >= '0' && (unsigned char)normalized_query[i] <= '9')) {
-            i++;
-        }
-        // If we got at least 2 digits, this is our anchor
-        if (i >= 2 && i < normalized_query_len) {
-            size_t copy_len = i < anchor_len_max ? i : anchor_len_max - 1;
-            for (size_t j = 0; j < copy_len; j++) {
-                anchor[j] = normalized_query[j];
-            }
-            anchor[copy_len] = '\0';
-            *anchor_len = copy_len;
-            return true;
-        }
-    }
-
-    // No anchor found (either query too short or whole query is the anchor)
-    *anchor_len = 0;
-    return false;
-}
-
-/**
- * Greedy leftmost alignment: find the first occurrence of each query
- * character after the previous one. Returns positions array or NULL on failure.
- *
- * @param normalized_query Lowercased query string
- * @param text_lower Lowercased text string
- * @param positions Output array of position indices (must be freed by caller)
- * @param max_positions Maximum number of positions to store
- * @return Number of positions found, or -1 on failure
- */
-static int greedy_align(const char *normalized_query, const char *text_lower,
-                        int *positions, size_t max_positions) {
-    if (normalized_query == NULL || text_lower == NULL || positions == NULL) {
-        return -1;
-    }
-
-    size_t qlen = strlen(normalized_query);
-    size_t tlen = strlen(text_lower);
-
-    if (qlen == 0 || qlen > tlen) {
-        return 0;
-    }
-
-    int last_index = -1;
-    size_t found = 0;
-
-    for (size_t qi = 0; qi < qlen && found < max_positions; qi++) {
-        char qchar = normalized_query[qi];
-        // Search for this character after last_index
-        int found_at = -1;
-        for (int i = last_index + 1; i < (int)tlen; i++) {
-            if (text_lower[i] == qchar) {
-                found_at = i;
+/* Greedy alignment from start. Fills positions and returns false when a query
+ * character is missing. positions must have room for strlen(query) entries. */
+static bool align_from(const char *query, const char *text, int start,
+                       int *positions) {
+    size_t tlen = strlen(text);
+    int next = start;
+    size_t out = 0U;
+    for (size_t q = 0U; query[q] != '\0'; ++q) {
+        char needle = query[q];
+        int found = -1;
+        for (int i = next; i >= 0 && (size_t)i < tlen; ++i) {
+            if (text[i] == needle) {
+                found = i;
                 break;
             }
         }
-        if (found_at == -1) {
-            // Character not found; greedy alignment fails
-            // Clear positions and return failure
-            found = 0;
-            last_index = -1;
-            return -1;
+        if (found < 0) {
+            return false;
         }
-        positions[found++] = found_at;
-        last_index = found_at;
+        positions[out++] = found;
+        next = found + 1;
     }
-
-    return (int)found;
+    return true;
 }
 
-/**
- * Align from every occurrence of an anchor in the text.
- * The anchor is the query's leading run of at least 2 letters or digits.
- * For each occurrence of the anchor, we attempt to align the full query
- * starting from that position, and keep the best (lowest) score.
- *
- * Inspired by the anchored alignment in pi's fuzzy.ts (commit f2fd9fe).
- *
- * @param normalized_query Lowercased query string
- * @param text_lower Lowercased text string
- * @param positions Output array of position indices (must be freed by caller)
- * @param max_positions Maximum number of positions to store
- * @return Best score found, or -1 on failure
- */
-static double align_from_anchor(const char *normalized_query,
-                                const char *text_lower,
-                                int *positions, size_t max_positions,
-                                size_t *out_pos_count) {
-    if (normalized_query == NULL || text_lower == NULL || positions == NULL) {
-        return -1.0;
+static size_t anchor_length(const char *query) {
+    size_t qlen = strlen(query);
+    if (qlen == 0U) {
+        return 0U;
     }
-
-    size_t qlen = strlen(normalized_query);
-    size_t tlen = strlen(text_lower);
-
-    if (qlen == 0 || qlen > tlen) {
-        return 0.0;
+    unsigned char first = (unsigned char)query[0];
+    bool letters = first >= 'a' && first <= 'z';
+    bool digits = first >= '0' && first <= '9';
+    if (!letters && !digits) {
+        return qlen;
     }
-
-    // Extract the anchor from the query
-    char anchor[64]; // sufficient for most queries
-    size_t anchor_len = 0;
-    bool has_anchor = extract_anchor(normalized_query, anchor, sizeof(anchor), &anchor_len, qlen);
-
-    // Determine the anchor string to search for
-    const char *search_anchor;
-    if (has_anchor) {
-        search_anchor = anchor;
+    size_t i = 1U;
+    if (letters) {
+        while (i < qlen && query[i] >= 'a' && query[i] <= 'z') {
+            ++i;
+        }
     } else {
-        // No anchor; use the whole query as the search term
-        search_anchor = normalized_query;
+        while (i < qlen && query[i] >= '0' && query[i] <= '9') {
+            ++i;
+        }
     }
-
-    double best_score = 1e100; // "infinity"
-    *out_pos_count = 0;
-
-    // Strategy: align from every occurrence of the anchor (or whole query)
-    // Start searching from the beginning
-    size_t start = 0;
-
-    while (start < tlen) {
-        // Find next occurrence of the anchor
-        size_t pos = (size_t)strstr(text_lower + start, search_anchor) - (size_t)text_lower;
-        if (pos == (size_t)-1 || pos >= tlen) {
-            break; // No more occurrences
-        }
-
-        // Attempt to align the full query starting from this anchor position
-        // Reset positions array
-        size_t pos_count = 0;
-
-        // Use greedy alignment starting from this position
-        // We'll manually do the alignment: find each query char after the previous
-        int local_positions[64]; // reasonable max for query length
-        int last_index = (int)pos - 1;
-
-        bool success = true;
-        for (size_t qi = 0; qi < qlen; qi++) {
-            char qchar = normalized_query[qi];
-            // Search for this character after last_index
-            int found_at = -1;
-            for (int i = last_index + 1; i < (int)tlen; i++) {
-                if (text_lower[i] == qchar) {
-                    found_at = i;
-                    break;
-                }
-            }
-            if (found_at == -1) {
-                // This alignment path fails; try next anchor occurrence
-                success = false;
-                break;
-            }
-            local_positions[pos_count++] = found_at;
-            last_index = found_at;
-        }
-
-        if (success && pos_count > 0) {
-            // Score this alignment
-            double score = score_positions(text_lower, local_positions, pos_count);
-            if (score < best_score) {
-                best_score = score;
-                // Copy the best positions
-                *out_pos_count = pos_count;
-                for (size_t i = 0; i < pos_count && i < max_positions; i++) {
-                    positions[i] = local_positions[i];
-                }
-            }
-        }
-
-        // Move past this occurrence to find the next one
-        start = pos + 1;
+    if (i < 2U) {
+        return qlen;
     }
-
-    return best_score;
+    /* The regex in pi is /^(?:[a-z]{2,}|[0-9]{2,})/; if the run reaches the
+     * end of the query, the anchor is the whole query (same as fallback). */
+    return i;
 }
 
-/* ============================================================================
- * Public API: pith_fuzzy_match
- * ============================================================================ */
+static size_t find_substring(const char *haystack, size_t hay_len, size_t from,
+                             const char *needle, size_t needle_len) {
+    if (needle_len == 0U || from > hay_len || needle_len > hay_len - from) {
+        return (size_t)-1;
+    }
+    for (size_t i = from; i + needle_len <= hay_len; ++i) {
+        if (memcmp(haystack + i, needle, needle_len) == 0) {
+            return i;
+        }
+    }
+    return (size_t)-1;
+}
+
+static FuzzyMatch match_query(const char *query, const char *text) {
+    FuzzyMatch result = {false, 0.0};
+    size_t qlen = strlen(query);
+    size_t tlen = strlen(text);
+
+    if (qlen == 0U) {
+        result.matches = true;
+        return result;
+    }
+    if (qlen > tlen) {
+        return result;
+    }
+
+    int *positions = (int *)calloc(qlen, sizeof(int));
+    if (positions == NULL) {
+        return result;
+    }
+
+    if (!align_from(query, text, 0, positions)) {
+        free(positions);
+        return result;
+    }
+
+    double best = score_positions(text, positions, qlen);
+
+    size_t anchor_len = anchor_length(query);
+    size_t start = 0U;
+    /* Search for the anchor starting strictly after positions[0], matching pi:
+     * textLower.indexOf(anchor, positions[0] + 1). */
+    size_t search_from = (size_t)positions[0] + 1U;
+    while ((start = find_substring(text, tlen, search_from, query,
+                                   anchor_len)) != (size_t)-1) {
+        if (!align_from(query, text, (int)start, positions)) {
+            break;
+        }
+        double score = score_positions(text, positions, qlen);
+        if (score < best) {
+            best = score;
+        }
+        search_from = start + 1U;
+    }
+
+    if (strcmp(query, text) == 0) {
+        best -= 100.0;
+    }
+    free(positions);
+    result.matches = true;
+    result.score = best;
+    return result;
+}
 
 FuzzyMatch pith_fuzzy_match(const char *query, const char *text) {
-    FuzzyMatch result = { .matches = false, .score = 0.0 };
-
+    FuzzyMatch no_match = {false, 0.0};
     if (query == NULL || text == NULL) {
-        return result;
+        return no_match;
     }
-
-    // Lowercase both strings
-    char *query_lower = lowercase_dup(query);
-    if (query_lower == NULL) return result;
-
-    char *text_lower = lowercase_dup(text);
-    if (text_lower == NULL) {
+    char *query_lower = fuzzy_lower(query);
+    char *text_lower = fuzzy_lower(text);
+    if (query_lower == NULL || text_lower == NULL) {
         free(query_lower);
-        return result;
+        free(text_lower);
+        return no_match;
     }
 
     size_t qlen = strlen(query_lower);
-    size_t tlen = strlen(text_lower);
+    FuzzyMatch primary = match_query(query_lower, text_lower);
 
-    if (qlen == 0) {
-        result.matches = true;
-        result.score = 0.0;
-        free(query_lower);
-        free(text_lower);
-        return result;
-    }
-
-    if (qlen > tlen) {
-        free(query_lower);
-        free(text_lower);
-        result.matches = false;
-        result.score = 0.0;
-        return result;
-    }
-
-    // Allocate positions array (max query length)
-    int *positions = (int *)malloc(qlen * sizeof(int));
-    if (positions == NULL) {
-        free(query_lower);
-        free(text_lower);
-        result.matches = false;
-        result.score = 0.0;
-        return result;
-    }
-
-    double best_score = 1e100;
-    size_t best_pos_count = 0;
-
-    // --- Strategy 1: Greedy leftmost alignment ---
-    int greedy_count = greedy_align(query_lower, text_lower, positions, qlen);
-    if (greedy_count >= (int)qlen) {
-        // Full greedy match found
-        double score = score_positions(text_lower, positions, (size_t)greedy_count);
-        if (score < best_score) {
-            best_score = score;
-            best_pos_count = (size_t)greedy_count;
+    /* Try swapped alpha-numeric query: ^([a-z]+)([0-9]+)$ or
+     * ^([0-9]+)([a-z]+)$. */
+    size_t split = 0U;
+    bool have_swap = false;
+    if (qlen > 0U) {
+        bool first_alpha = query_lower[0] >= 'a' && query_lower[0] <= 'z';
+        bool first_digit = query_lower[0] >= '0' && query_lower[0] <= '9';
+        if (first_alpha) {
+            while (split < qlen && query_lower[split] >= 'a' &&
+                   query_lower[split] <= 'z') {
+                ++split;
+            }
+            if (split > 0U && split < qlen) {
+                size_t j = split;
+                while (j < qlen && query_lower[j] >= '0' &&
+                       query_lower[j] <= '9') {
+                    ++j;
+                }
+                have_swap = (j == qlen);
+            }
+        } else if (first_digit) {
+            while (split < qlen && query_lower[split] >= '0' &&
+                   query_lower[split] <= '9') {
+                ++split;
+            }
+            if (split > 0U && split < qlen) {
+                size_t j = split;
+                while (j < qlen && query_lower[j] >= 'a' &&
+                       query_lower[j] <= 'z') {
+                    ++j;
+                }
+                have_swap = (j == qlen);
+            }
         }
     }
 
-    // --- Strategy 2: Anchor-based alignment ---
-    // Align from every occurrence of the query's leading anchor
-    {
-        int *anchor_positions = (int *)malloc(qlen * sizeof(int));
-        if (anchor_positions != NULL) {
-            size_t anchor_pos_count = 0;
-            double anchor_score = align_from_anchor(query_lower, text_lower,
-                                                     anchor_positions, qlen, &anchor_pos_count);
-            if (anchor_score >= 0 && anchor_pos_count > 0 && anchor_pos_count <= qlen) {
-                double score = score_positions(text_lower, anchor_positions, anchor_pos_count);
-                if (score < best_score) {
-                    best_score = score;
-                    best_pos_count = anchor_pos_count;
-                    // Positions already copied if anchor_score was best
+    FuzzyMatch chosen = primary;
+    if (have_swap) {
+        /* Swapped = second run followed by first run. */
+        char *swapped = (char *)malloc(qlen + 1U);
+        if (swapped != NULL) {
+            size_t first_len = split;
+            size_t second_len = qlen - split;
+            memcpy(swapped, query_lower + split, second_len);
+            memcpy(swapped + second_len, query_lower, first_len);
+            swapped[qlen] = '\0';
+            FuzzyMatch swapped_match = match_query(swapped, text_lower);
+            if (swapped_match.matches) {
+                double swapped_score = swapped_match.score + 5.0;
+                if (!(primary.matches && primary.score <= swapped_score)) {
+                    chosen.matches = true;
+                    chosen.score = swapped_score;
                 }
             }
-            free(anchor_positions);
+            free(swapped);
         }
-    }
-
-    // --- Strategy 3: Try swapped query (letters/digits reversed) ---
-    // Check if query is of the form: letters followed by digits, or digits followed by letters
-    char letters[64] = {0};
-    char digits[64] = {0};
-    size_t letters_len = 0;
-    size_t digits_len = 0;
-
-    // Try pattern: leading letters then trailing digits
-    {
-        size_t i = 0;
-        while (i < qlen && ((unsigned char)query_lower[i] >= 'a' && (unsigned char)query_lower[i] <= 'z')) {
-            letters[letters_len++] = query_lower[i];
-            i++;
-        }
-        while (i < qlen && ((unsigned char)query_lower[i] >= '0' && (unsigned char)query_lower[i] <= '9')) {
-            digits[digits_len++] = query_lower[i];
-            i++;
-        }
-    }
-
-    // Try pattern: leading digits then trailing letters
-    size_t i = 0;
-    while (i < qlen && ((unsigned char)query_lower[i] >= '0' && (unsigned char)query_lower[i] <= '9')) {
-        digits[digits_len++] = query_lower[i];
-        i++;
-    }
-    while (i < qlen && ((unsigned char)query_lower[i] >= 'a' && (unsigned char)query_lower[i] <= 'z')) {
-        letters[letters_len++] = query_lower[i];
-        i++;
-    }
-
-    if (letters_len > 0 && digits_len > 0) {
-        // We have a valid alpha-numeric split; try the swapped version
-        char swapped[128];
-        size_t swapped_len = 0;
-
-        // Swapped: digits first, then letters
-        for (size_t j = 0; j < digits_len; j++) {
-            swapped[swapped_len++] = digits[j];
-        }
-        for (size_t j = 0; j < letters_len; j++) {
-            swapped[swapped_len++] = letters[j];
-        }
-        swapped[swapped_len] = '\0';
-
-        // Perform fuzzy match on swapped query
-        int *swapped_positions = (int *)malloc(qlen * sizeof(int));
-        if (swapped_positions != NULL) {
-            // Greedy align on swapped query
-            int swapped_count = greedy_align(swapped, text_lower, swapped_positions, qlen);
-            if (swapped_count >= (int)qlen) {
-                double score = score_positions(text_lower, swapped_positions, (size_t)swapped_count);
-                // Swapped match gets a +5 penalty (as in pi's fuzzy.ts)
-                score += 5.0;
-                if (score < best_score) {
-                    best_score = score;
-                    best_pos_count = (size_t)swapped_count;
-                }
-            }
-
-            // Also try anchor-based on swapped query
-            // align_from_anchor already extracts the anchor from the query internally
-            if (true) { // always try anchor-based for swapped query
-                int *swapped_anchor_positions = (int *)malloc(qlen * sizeof(int));
-                if (swapped_anchor_positions != NULL) {
-                    size_t swapped_anchor_pos_count = 0;
-                    double swapped_anchor_score = align_from_anchor(swapped, text_lower,
-                                                                   swapped_anchor_positions, qlen,
-                                                                   &swapped_anchor_pos_count);
-                    if (swapped_anchor_score >= 0 && swapped_anchor_pos_count > 0 &&
-                        swapped_anchor_pos_count <= qlen) {
-                        double score = score_positions(text_lower, swapped_anchor_positions,
-                                                       swapped_anchor_pos_count);
-                        score += 5.0; // swapped penalty
-                        if (score < best_score) {
-                            best_score = score;
-                            best_pos_count = swapped_anchor_pos_count;
-                            for (size_t j = 0; j < swapped_anchor_pos_count && j < qlen; j++) {
-                                positions[j] = swapped_anchor_positions[j];
-                            }
-                        }
-                    }
-                    free(swapped_anchor_positions);
-                }
-            }
-
-            free(swapped_positions);
-        }
-    }
-
-    // --- Finalize result ---
-    if (best_pos_count > 0 && best_pos_count <= qlen) {
-        result.matches = true;
-        result.score = best_score;
-    } else {
-        result.matches = false;
-        result.score = 0.0;
     }
 
     free(query_lower);
     free(text_lower);
-    free(positions);
-
-    return result;
+    return chosen;
 }
 
-/* ============================================================================
- * Public API: pith_fuzzy_filter
- * ========================================================================== */
+static bool is_space_char(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v';
+}
+
+typedef struct {
+    const void *item;
+    double score;
+} fuzzy_candidate_t;
+
+static const void **all_items_copy(const void *items, size_t count) {
+    if (count == 0U) {
+        return NULL;
+    }
+    const void **result = (const void **)malloc(count * sizeof(*result));
+    if (result == NULL) {
+        return NULL;
+    }
+    const void *const *source = (const void *const *)items;
+    for (size_t i = 0U; i < count; ++i) {
+        result[i] = source[i];
+    }
+    return result;
+}
 
 size_t pith_fuzzy_filter(const void *items, size_t item_count,
                          const char *query,
                          const char *(*get_text)(const void *item),
                          const void ***out_items) {
-    if (items == NULL || query == NULL || get_text == NULL || out_items == NULL) {
-        return 0;
-    }
-
-    if (item_count == 0) {
+    if (out_items != NULL) {
         *out_items = NULL;
-        return 0;
+    }
+    if (items == NULL || query == NULL || get_text == NULL ||
+        out_items == NULL) {
+        return 0U;
+    }
+    if (item_count == 0U) {
+        return 0U;
     }
 
-    // Trim whitespace from query
-    char *query_trimmed = strdup(query);
-    if (query_trimmed == NULL) {
-        *out_items = NULL;
-        return 0;
-    }
-
-    // Remove leading/trailing whitespace
-    char *start = query_trimmed;
-    while (*start != '\0' && (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r')) {
-        start++;
+    const char *start = query;
+    while (*start != '\0' && is_space_char(*start)) {
+        ++start;
     }
     if (*start == '\0') {
-        free(query_trimmed);
-        *out_items = NULL;
-        return 0;
+        const void **all = all_items_copy(items, item_count);
+        if (all == NULL) {
+            return 0U;
+        }
+        *out_items = all;
+        return item_count;
     }
 
-    char *end = start + strlen(start) - 1;
-    while (end > start && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) {
-        *end = '\0';
-        end--;
+    size_t trimmed_len = strlen(start);
+    while (trimmed_len > 0U && is_space_char(start[trimmed_len - 1U])) {
+        --trimmed_len;
     }
+    char *trimmed = (char *)malloc(trimmed_len + 1U);
+    if (trimmed == NULL) {
+        return 0U;
+    }
+    memcpy(trimmed, start, trimmed_len);
+    trimmed[trimmed_len] = '\0';
 
-    // Split by whitespace and slashes into tokens
-    // We'll process tokens one at a time
-    size_t token_capacity = 16;
-    size_t token_count = 0;
-    char **tokens = (char **)malloc(token_capacity * sizeof(char *));
+    /* Split on runs of whitespace or '/'. */
+    size_t token_cap = 8U;
+    size_t token_count = 0U;
+    char **tokens = (char **)malloc(token_cap * sizeof(*tokens));
     if (tokens == NULL) {
-        free(query_trimmed);
-        *out_items = NULL;
-        return 0;
+        free(trimmed);
+        return 0U;
     }
-
-    // Parse tokens: split by one or more whitespace or slash characters
-    char *copy = start;
-    char *saveptr = NULL;
-    char *token = strtok_r(copy, " \t\n\r/", &saveptr);
-
-    while (token != NULL) {
-        // Trim any remaining whitespace from token
-        char *t_start = token;
-        while (*t_start == ' ' || *t_start == '\t') t_start++;
-        // Actually strtok already splits, but let's be safe
-
-        if (token_count >= token_capacity) {
-            token_capacity *= 2;
-            tokens = (char **)realloc(tokens, token_capacity * sizeof(char *));
-            if (tokens == NULL) {
-                // Clean up existing tokens
-                for (size_t i = 0; i < token_count; i++) {
-                    free(tokens[i]);
+    size_t pos = 0U;
+    while (pos < trimmed_len) {
+        while (pos < trimmed_len &&
+               (is_space_char(trimmed[pos]) || trimmed[pos] == '/')) {
+            ++pos;
+        }
+        if (pos >= trimmed_len) {
+            break;
+        }
+        size_t begin = pos;
+        while (pos < trimmed_len && !is_space_char(trimmed[pos]) &&
+               trimmed[pos] != '/') {
+            ++pos;
+        }
+        size_t len = pos - begin;
+        if (token_count == token_cap) {
+            size_t new_cap = token_cap * 2U;
+            char **grown = (char **)realloc(tokens, new_cap * sizeof(*tokens));
+            if (grown == NULL) {
+                for (size_t t = 0U; t < token_count; ++t) {
+                    free(tokens[t]);
                 }
                 free(tokens);
-                free(query_trimmed);
-                *out_items = NULL;
-                return 0;
+                free(trimmed);
+                return 0U;
             }
+            tokens = grown;
+            token_cap = new_cap;
         }
-
-        // Skip empty tokens
-        if (strlen(t_start) > 0) {
-            tokens[token_count] = strdup(t_start);
-            if (tokens[token_count] == NULL) {
-                // Clean up
-                for (size_t i = 0; i < token_count; i++) {
-                    free(tokens[i]);
-                }
-                free(tokens);
-                free(query_trimmed);
-                *out_items = NULL;
-                return 0;
+        tokens[token_count] = (char *)malloc(len + 1U);
+        if (tokens[token_count] == NULL) {
+            for (size_t t = 0U; t < token_count; ++t) {
+                free(tokens[t]);
             }
-            token_count++;
+            free(tokens);
+            free(trimmed);
+            return 0U;
         }
+        memcpy(tokens[token_count], trimmed + begin, len);
+        tokens[token_count][len] = '\0';
+        token_count++;
+    }
+    free(trimmed);
 
-        token = strtok_r(NULL, " \t\n\r/", &saveptr);
+    if (token_count == 0U) {
+        free(tokens);
+        const void **all = all_items_copy(items, item_count);
+        if (all == NULL) {
+            return 0U;
+        }
+        *out_items = all;
+        return item_count;
     }
 
-    free(query_trimmed);
-
-    if (token_count == 0) {
-        *out_items = NULL;
-        return 0;
-    }
-
-    // For each item, compute total fuzzy match score
-    // We'll collect matching items and their scores
-    size_t match_capacity = item_count;
-    size_t match_count = 0;
-    double *scores = (double *)malloc(match_capacity * sizeof(double));
-    const void **match_items = (const void **)malloc(match_capacity * sizeof(const void *));
-
-    if (scores == NULL || match_items == NULL) {
-        for (size_t i = 0; i < token_count; i++) {
-            free(tokens[i]);
+    fuzzy_candidate_t *matches = (fuzzy_candidate_t *)malloc(
+        item_count * sizeof(*matches));
+    if (matches == NULL) {
+        for (size_t t = 0U; t < token_count; ++t) {
+            free(tokens[t]);
         }
         free(tokens);
-        free(scores);
-        free(match_items);
-        *out_items = NULL;
-        return 0;
+        return 0U;
     }
 
-    for (size_t item_idx = 0; item_idx < item_count; item_idx++) {
-        const void *item = (const char *)items + item_idx * sizeof(const void *);
-        // Actually, items is void*, let's handle it properly
-        // The items array is just a generic array; get_text gives us the search text
+    const void *const *source = (const void *const *)items;
+    size_t match_count = 0U;
+    for (size_t i = 0U; i < item_count; ++i) {
+        const void *item = source[i];
         const char *text = get_text(item);
         if (text == NULL) {
-            scores[item_idx] = 1e100; // high score = no match
             continue;
         }
-
-        // Lowercase the text for matching
-        char *text_lower = lowercase_dup(text);
-        if (text_lower == NULL) {
-            scores[item_idx] = 1e100;
-            continue;
-        }
-
-        double total_score = 0.0;
+        double total = 0.0;
         bool all_match = true;
-
-        for (size_t t = 0; t < token_count; t++) {
-            const char *tok = tokens[t];
-            if (tok == NULL) continue;
-
-            // Fuzzy match token against text
-            FuzzyMatch match = pith_fuzzy_match(tok, text_lower);
-            if (!match.matches) {
+        for (size_t t = 0U; t < token_count; ++t) {
+            FuzzyMatch m = pith_fuzzy_match(tokens[t], text);
+            if (!m.matches) {
                 all_match = false;
                 break;
             }
-            total_score += match.score;
+            total += m.score;
         }
-
-        free(text_lower);
-
         if (all_match) {
-            scores[item_idx] = total_score;
-            match_items[match_count] = item;
+            matches[match_count].item = item;
+            matches[match_count].score = total;
             match_count++;
-
-            if (match_count >= match_capacity) {
-                match_capacity *= 2;
-                scores = (double *)realloc(scores, match_capacity * sizeof(double));
-                match_items = (const void **)realloc(match_items, match_capacity * sizeof(const void *));
-                if (scores == NULL || match_items == NULL) {
-                    // Clean up and return what we have
-                    break;
-                }
-            }
-        } else {
-            scores[item_idx] = 1e100; // high score = filtered out
         }
     }
 
-    // Sort matching items by score (lower = better)
-    // Simple insertion sort for small arrays
-    for (size_t i = 1; i < match_count; i++) {
-        double key_score = scores[i];
-        const void *key_item = match_items[i];
-        size_t j = i - 1;
-        while (j > 0 && scores[j] > key_score) {
-            scores[j + 1] = scores[j];
-            match_items[j + 1] = match_items[j];
-            j--;
-        }
-        scores[j + 1] = key_score;
-        match_items[j + 1] = key_item;
-    }
-
-    // Clean up tokens
-    for (size_t i = 0; i < token_count; i++) {
-        free(tokens[i]);
+    for (size_t t = 0U; t < token_count; ++t) {
+        free(tokens[t]);
     }
     free(tokens);
 
-    // Set output
-    *out_items = match_items;
+    /* Stable insertion sort ascending by score (equal scores keep input order). */
+    for (size_t i = 1U; i < match_count; ++i) {
+        fuzzy_candidate_t key = matches[i];
+        size_t j = i;
+        while (j > 0U && matches[j - 1U].score > key.score) {
+            matches[j] = matches[j - 1U];
+            --j;
+        }
+        matches[j] = key;
+    }
 
-    // Return count of matching items
-    // But we also need to return the count somehow... let's just return match_count
-    // and set *out_items to the sorted array.
-    // Actually, the function signature has out_items as const void ***, which points
-    // to where we should write the array. The caller is responsible for freeing.
-    // We also need to return the count... let's use a different approach.
-    // Since we can't easily return both the count and the array through the
-    // current signature, let's just set *out_items and return match_count.
+    if (match_count == 0U) {
+        free(matches);
+        return 0U;
+    }
 
-    // Actually looking at the signature more carefully:
-    // size_t pith_fuzzy_filter(const void *items, size_t item_count,
-    //                          const char *query,
-    //                          const char *(*get_text)(const void *item),
-    //                          const void ***out_items)
-    // The out_items returns the array of matching items, and we return the count.
-
+    const void **result = (const void **)malloc(match_count * sizeof(*result));
+    if (result == NULL) {
+        free(matches);
+        return 0U;
+    }
+    for (size_t i = 0U; i < match_count; ++i) {
+        result[i] = matches[i].item;
+    }
+    free(matches);
+    *out_items = result;
     return match_count;
 }
 
-/* ============================================================================
- * Public API: pith_fuzzy_score_positions
- * ========================================================================== */
-
-double pith_fuzzy_score_positions(const char *text_lower, const int *positions, size_t num_positions) {
+double pith_fuzzy_score_positions(const char *text_lower,
+                                  const int *positions,
+                                  size_t num_positions) {
     if (text_lower == NULL || positions == NULL) {
-        return 1e100; // high score for invalid input
+        return 1e100;
     }
     return score_positions(text_lower, positions, num_positions);
 }

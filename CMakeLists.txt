@@ -96,6 +96,7 @@ if(CPI_BUILD_PITH_C)
     src/lib/pith_plugin.c
     src/lib/pith_provider.c
     src/lib/pith_util.c
+    src/lib/pith_fuzzy.c
   )
   target_include_directories(pith-core
     PUBLIC
@@ -145,6 +146,10 @@ if(BUILD_TESTING AND PITH_BUILD_TESTS)
     add_executable(test-tool tests/test_tool.c)
     target_link_libraries(test-tool PRIVATE pith-core)
     add_test(NAME tool COMMAND test-tool)
+
+    add_executable(test-fuzzy tests/test_fuzzy.c)
+    target_link_libraries(test-fuzzy PRIVATE pith-core)
+    add_test(NAME fuzzy COMMAND test-fuzzy)
 
     add_executable(test-mcp tests/test_mcp.c)
     target_link_libraries(test-mcp PRIVATE pith-core)

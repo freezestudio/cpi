@@ -1,6 +1,6 @@
 # Pith-C CLI reference
 
-The root build produces `pith`. The C core supports direct built-in tool execution, configuration/tool-selection options, provider-backed agent execution for positional prompts, and Pi-style JSONL v3 session persistence. MCP command execution, streaming tool calls, and the interactive TUI remain placeholders. A positional prompt without a configured provider exits with a configuration diagnostic; the public C API and the no-argument placeholder REPL retain their legacy behavior.
+The root build produces `pith`. The C core supports direct built-in tool execution, configuration/tool-selection options, provider-backed agent execution for positional prompts (including a non-streaming tool-call loop), and Pi-style JSONL v3 session persistence. MCP command execution, streaming responses, and the interactive TUI remain placeholders. A positional prompt without a configured provider exits with a configuration diagnostic; the public C API and the no-argument placeholder REPL retain their legacy behavior.
 
 ## Usage
 
@@ -63,13 +63,13 @@ Session-option constraints match the Pi CLI: `--fork` cannot be combined with `-
 
 ## Sessions and Pi compatibility
 
-Sessions are append-only JSONL files with a v3 session header and `id`/`parentId` entry links. The active branch is reconstructed from the stored leaf; messages are stored as typed user/assistant entries, and assistant/tool-result content is represented by text blocks. Session files default to `~/.pi/agent/sessions/--<cwd-path>--/`, using Pi's path sanitization and `<timestamp>_<session-id>.jsonl` names.
+Sessions are append-only JSONL files with a v3 session header and `id`/`parentId` entry links. The active branch is reconstructed from the stored leaf; messages are stored as typed user/assistant/toolResult entries, assistant tool calls use `toolCall` content blocks, and tool results store `toolCallId`, `toolName`, `isError`, and text blocks. Session files default to `~/.pi/agent/sessions/--<cwd-path>--/`, using Pi's path sanitization and `<timestamp>_<session-id>.jsonl` names.
 
 The CLI supports positional prompts, `--print`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--name`, `--session-dir`, and `--no-session`. New sessions are saved after agent turns; continued sessions restore the active conversation before the next request. Forking copies every stored non-header entry in file order and records `parentSession` in the fork header. The first ordinary positional argument is combined with file/stdin content as the initial prompt; each later ordinary argument is run as a separate prompt, with only the final response printed in text print mode.
 
 Working-directory behavior follows Pi's session rules: `--continue` selects the newest matching session by file mtime, filtering custom session directories by the target cwd's header entry; `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. Exact session IDs take priority over prefix matches. `--session` and `--fork` search local sessions first and then, for default storage, immediate project directories under the agent directory's `sessions` directory. A missing ID is an error; a nonexistent explicit path is opened as a new session at that path, and a nonempty malformed explicit file is rejected without modification. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the selected working directory. Redirected stdin is trimmed; trimmed stdin, text `@file` content, and the first ordinary prompt are concatenated without an inserted newline or other delimiter. `--no-session` does not create the selected session directory. The interactive resume picker and cross-project fork confirmation are not implemented.
 
-This is not yet a complete Pi implementation: there is no interactive TUI/session picker, streaming tool-call loop, compaction/context-edit projection, full MCP transport, or Pi RPC/event protocol. The remaining differences are listed in [Pi alignment](pi-alignment.md).
+This is not yet a complete Pi implementation: there is no interactive TUI/session picker, streaming event loop, compaction/context-edit projection, full MCP transport, or Pi RPC/event protocol. The remaining differences are listed in [Pi alignment](pi-alignment.md).
 
 ## Provider-backed agent execution
 
@@ -84,7 +84,7 @@ PITH_BASE_URL=http://127.0.0.1:8080/v1 pith --provider myapi --model mymodel "he
 pith --provider openai --model test-model --print-json "hello"
 ```
 
-API keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`. `PITH_BASE_URL` overrides the default endpoint. The agent sends the default system prompt plus the conversation turns, and the response and token usage come from the provider. Without an API key the command fails with a diagnostic instead of silently using the placeholder response.
+API keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`. `PITH_BASE_URL` overrides the default endpoint. The agent sends the default system prompt, conversation turns, and enabled built-in tool definitions, executes returned tool calls (persisting `toolCall`/`toolResult` session messages), and repeats until a final text response. Responses are non-streaming. Without an API key the command fails with a diagnostic instead of silently using the placeholder response.
 
 ## Tool selection
 

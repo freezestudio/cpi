@@ -306,6 +306,293 @@ static void test_parse_response(void) {
     }
 }
 
+static void test_build_request_with_tools(void) {
+    set_env("OPENAI_API_KEY", "test-key");
+    set_env("ANTHROPIC_API_KEY", "test-key");
+    const char *messages_text =
+        "[{\"role\":\"system\",\"content\":\"sys\"},"
+        "{\"role\":\"user\",\"content\":\"hi\"},"
+        "{\"role\":\"assistant\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"let me check\"},"
+        "{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\","
+        "\"arguments\":{\"path\":\"a.txt\"}}]},"
+        "{\"role\":\"toolResult\",\"toolCallId\":\"c1\","
+        "\"toolName\":\"read\",\"content\":[{\"type\":\"text\","
+        "\"text\":\"alpha\"}],\"isError\":false}]";
+    pi_json *messages = pi_json_parse(messages_text, strlen(messages_text), NULL);
+    CHECK(messages != NULL, "parse tool messages fixture");
+    pith_provider_tool_t tools[1];
+    tools[0].name = "read";
+    tools[0].description = "Read file";
+    tools[0].parameters =
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}";
+
+    pith_provider_t *openai =
+        pith_provider_create("openai", "test-model", NULL, NULL);
+    CHECK(openai != NULL, "openai provider for tool request");
+    if (openai != NULL && messages != NULL) {
+        char *request =
+            pith_provider_build_request_with_tools(openai, messages, tools, 1U);
+        CHECK(request != NULL, "build openai tool request");
+        if (request != NULL) {
+            pi_json *root = pi_json_parse(request, strlen(request), NULL);
+            CHECK(root != NULL, "parse openai tool request");
+            if (root != NULL) {
+                pi_json *sent_tools = pi_json_object_get(root, "tools");
+                CHECK(sent_tools != NULL && sent_tools->type == PI_JSON_ARRAY &&
+                          sent_tools->u.array.count == 1U,
+                      "openai tools array");
+                if (sent_tools != NULL && sent_tools->type == PI_JSON_ARRAY &&
+                    sent_tools->u.array.count == 1U) {
+                    pi_json *fn = pi_json_object_get(
+                        pi_json_object_get(sent_tools->u.array.items[0],
+                                           "function"),
+                        "name");
+                    const char *name = NULL;
+                    size_t name_len = 0U;
+                    CHECK(fn != NULL && fn->type == PI_JSON_STRING &&
+                              pi_json_get_string(
+                                  pi_json_object_get(
+                                      sent_tools->u.array.items[0], "function"),
+                                  "name", &name, &name_len) &&
+                              name_len == 4U && memcmp(name, "read", 4U) == 0,
+                          "openai tool function name");
+                }
+                pi_json *sent_messages = pi_json_object_get(root, "messages");
+                CHECK(sent_messages != NULL &&
+                          sent_messages->type == PI_JSON_ARRAY &&
+                          sent_messages->u.array.count == 4U,
+                      "openai converted messages count");
+                if (sent_messages != NULL &&
+                    sent_messages->type == PI_JSON_ARRAY &&
+                    sent_messages->u.array.count == 4U) {
+                    pi_json *assistant = sent_messages->u.array.items[2];
+                    pi_json *calls = pi_json_object_get(assistant, "tool_calls");
+                    CHECK(calls != NULL && calls->type == PI_JSON_ARRAY &&
+                              calls->u.array.count == 1U,
+                          "openai assistant tool_calls");
+                    if (calls != NULL && calls->type == PI_JSON_ARRAY &&
+                        calls->u.array.count == 1U) {
+                        pi_json *call = calls->u.array.items[0];
+                        pi_json *fn = pi_json_object_get(call, "function");
+                        const char *args = NULL;
+                        size_t args_len = 0U;
+                        CHECK(pi_json_get_string(call, "id", &args, &args_len) &&
+                                  args_len == 2U &&
+                                  memcmp(args, "c1", 2U) == 0,
+                              "openai tool call id");
+                        CHECK(fn != NULL &&
+                                  pi_json_get_string(fn, "arguments", &args,
+                                                     &args_len) &&
+                                  strstr(args, "a.txt") != NULL,
+                              "openai tool arguments JSON string");
+                    }
+                    pi_json *tool = sent_messages->u.array.items[3];
+                    const char *role = NULL;
+                    const char *content = NULL;
+                    size_t len = 0U;
+                    CHECK(pi_json_get_string(tool, "role", &role, &len) &&
+                              len == 4U && memcmp(role, "tool", 4U) == 0,
+                          "openai toolResult becomes role tool");
+                    CHECK(pi_json_get_string(tool, "tool_call_id", &role,
+                                             &len) && len == 2U &&
+                              memcmp(role, "c1", 2U) == 0,
+                          "openai tool_call_id");
+                    CHECK(pi_json_get_string(tool, "content", &content,
+                                             &len) && len == 5U &&
+                              memcmp(content, "alpha", 5U) == 0,
+                          "openai tool content");
+                }
+            }
+            pi_json_free(root);
+            free(request);
+        }
+        pith_provider_free(openai);
+    }
+
+    pith_provider_t *anthropic =
+        pith_provider_create("anthropic", "claude-test", NULL, NULL);
+    CHECK(anthropic != NULL, "anthropic provider for tool request");
+    if (anthropic != NULL && messages != NULL) {
+        char *request = pith_provider_build_request_with_tools(
+            anthropic, messages, tools, 1U);
+        CHECK(request != NULL, "build anthropic tool request");
+        if (request != NULL) {
+            pi_json *root = pi_json_parse(request, strlen(request), NULL);
+            CHECK(root != NULL, "parse anthropic tool request");
+            if (root != NULL) {
+                const char *system = NULL;
+                size_t system_len = 0U;
+                CHECK(pi_json_get_string(root, "system", &system,
+                                         &system_len) &&
+                          system_len == 3U && memcmp(system, "sys", 3U) == 0,
+                      "anthropic top-level system");
+                CHECK(pi_json_value_int(root, "max_tokens", -1) == 4096LL,
+                      "anthropic max_tokens with tools");
+                pi_json *sent_tools = pi_json_object_get(root, "tools");
+                CHECK(sent_tools != NULL && sent_tools->type == PI_JSON_ARRAY &&
+                          sent_tools->u.array.count == 1U,
+                      "anthropic tools array");
+                if (sent_tools != NULL && sent_tools->type == PI_JSON_ARRAY &&
+                    sent_tools->u.array.count == 1U) {
+                    pi_json *tool = sent_tools->u.array.items[0];
+                    pi_json *schema = pi_json_object_get(tool, "input_schema");
+                    CHECK(schema != NULL && schema->type == PI_JSON_OBJECT,
+                          "anthropic input_schema object");
+                }
+                pi_json *sent_messages = pi_json_object_get(root, "messages");
+                CHECK(sent_messages != NULL &&
+                          sent_messages->type == PI_JSON_ARRAY &&
+                          sent_messages->u.array.count == 3U,
+                      "anthropic converted messages count");
+                if (sent_messages != NULL &&
+                    sent_messages->type == PI_JSON_ARRAY &&
+                    sent_messages->u.array.count == 3U) {
+                    pi_json *assistant = sent_messages->u.array.items[1];
+                    pi_json *blocks = pi_json_object_get(assistant, "content");
+                    bool saw_tool_use = false;
+                    if (blocks != NULL && blocks->type == PI_JSON_ARRAY) {
+                        for (size_t i = 0U; i < blocks->u.array.count; ++i) {
+                            pi_json *block = blocks->u.array.items[i];
+                            const char *type = NULL;
+                            size_t type_len = 0U;
+                            if (block != NULL &&
+                                pi_json_get_string(block, "type", &type,
+                                                   &type_len) &&
+                                type_len == 8U &&
+                                memcmp(type, "tool_use", 8U) == 0) {
+                                saw_tool_use = true;
+                                pi_json *input =
+                                    pi_json_object_get(block, "input");
+                                const char *path = NULL;
+                                size_t path_len = 0U;
+                                CHECK(input != NULL &&
+                                          pi_json_get_string(input, "path",
+                                                             &path, &path_len) &&
+                                          path_len == 5U &&
+                                          memcmp(path, "a.txt", 5U) == 0,
+                                      "anthropic tool_use input");
+                            }
+                        }
+                    }
+                    CHECK(saw_tool_use, "anthropic assistant tool_use block");
+                    pi_json *user = sent_messages->u.array.items[2];
+                    pi_json *user_blocks =
+                        pi_json_object_get(user, "content");
+                    bool saw_tool_result = false;
+                    if (user_blocks != NULL &&
+                        user_blocks->type == PI_JSON_ARRAY) {
+                        for (size_t i = 0U; i < user_blocks->u.array.count;
+                             ++i) {
+                            pi_json *block = user_blocks->u.array.items[i];
+                            const char *type = NULL;
+                            size_t type_len = 0U;
+                            if (block != NULL &&
+                                pi_json_get_string(block, "type", &type,
+                                                   &type_len) &&
+                                type_len == 11U &&
+                                memcmp(type, "tool_result", 11U) == 0) {
+                                saw_tool_result = true;
+                                const char *id = NULL;
+                                size_t id_len = 0U;
+                                CHECK(pi_json_get_string(
+                                          block, "tool_use_id", &id, &id_len) &&
+                                          id_len == 2U &&
+                                          memcmp(id, "c1", 2U) == 0,
+                                      "anthropic tool_result tool_use_id");
+                            }
+                        }
+                    }
+                    CHECK(saw_tool_result,
+                          "anthropic user tool_result block");
+                }
+            }
+            pi_json_free(root);
+            free(request);
+        }
+        pith_provider_free(anthropic);
+    }
+    pi_json_free(messages);
+}
+
+static void test_parse_tool_responses(void) {
+    set_env("OPENAI_API_KEY", "test-key");
+    set_env("ANTHROPIC_API_KEY", "test-key");
+    pith_provider_t *openai =
+        pith_provider_create("openai", "test-model", NULL, NULL);
+    CHECK(openai != NULL, "openai provider for tool parse");
+    if (openai != NULL) {
+        const char *body =
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\","
+            "\"content\":null,\"tool_calls\":[{\"id\":\"c1\","
+            "\"type\":\"function\",\"function\":{\"name\":\"read\","
+            "\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}],"
+            "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}";
+        pith_provider_response_t response;
+        char error[256];
+        int ret = pith_provider_parse_response_full(
+            openai, body, strlen(body), &response, error, sizeof(error));
+        CHECK(ret == PITH_OK, "parse openai tool response");
+        CHECK(response.content != NULL && response.content_len == 0U,
+              "openai null content normalized to empty");
+        CHECK(response.tool_call_count == 1U, "openai tool call count");
+        if (response.tool_call_count == 1U) {
+            CHECK(strcmp(response.tool_calls[0].id, "c1") == 0,
+                  "openai parsed tool id");
+            CHECK(strcmp(response.tool_calls[0].name, "read") == 0,
+                  "openai parsed tool name");
+            pi_json *args = pi_json_parse(response.tool_calls[0].arguments,
+                                          strlen(response.tool_calls[0].arguments),
+                                          NULL);
+            const char *path = NULL;
+            size_t path_len = 0U;
+            CHECK(args != NULL &&
+                      pi_json_get_string(args, "path", &path, &path_len) &&
+                      path_len == 1U && memcmp(path, "a", 1U) == 0,
+                  "openai parsed tool arguments");
+            pi_json_free(args);
+        }
+        CHECK(response.prompt_tokens == 11U &&
+                  response.completion_tokens == 2U,
+              "openai tool response usage");
+        pith_provider_response_free(&response);
+        pith_provider_free(openai);
+    }
+
+    pith_provider_t *anthropic =
+        pith_provider_create("anthropic", "claude-test", NULL, NULL);
+    CHECK(anthropic != NULL, "anthropic provider for tool parse");
+    if (anthropic != NULL) {
+        const char *body =
+            "{\"content\":[{\"type\":\"text\",\"text\":\"calling\"},"
+            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\","
+            "\"input\":{\"command\":\"echo hi\"}}],"
+            "\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}";
+        pith_provider_response_t response;
+        char error[256];
+        int ret = pith_provider_parse_response_full(
+            anthropic, body, strlen(body), &response, error, sizeof(error));
+        CHECK(ret == PITH_OK, "parse anthropic tool response");
+        CHECK(response.content != NULL &&
+                  strcmp(response.content, "calling") == 0,
+              "anthropic mixed text content");
+        CHECK(response.tool_call_count == 1U, "anthropic tool call count");
+        if (response.tool_call_count == 1U) {
+            CHECK(strcmp(response.tool_calls[0].id, "t1") == 0,
+                  "anthropic parsed tool id");
+            CHECK(strcmp(response.tool_calls[0].name, "bash") == 0,
+                  "anthropic parsed tool name");
+            CHECK(strstr(response.tool_calls[0].arguments, "echo hi") != NULL,
+                  "anthropic parsed tool input");
+        }
+        CHECK(response.prompt_tokens == 9U &&
+                  response.completion_tokens == 4U,
+              "anthropic output_tokens usage");
+        pith_provider_response_free(&response);
+        pith_provider_free(anthropic);
+    }
+}
+
 static void test_missing_api_key(void) {
     unset_env("OPENAI_API_KEY");
     unset_env("ANTHROPIC_API_KEY");
@@ -341,6 +628,8 @@ int main(void) {
     test_create();
     test_build_request();
     test_parse_response();
+    test_build_request_with_tools();
+    test_parse_tool_responses();
     test_missing_api_key();
 
     pith_shutdown();

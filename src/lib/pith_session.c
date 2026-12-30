@@ -602,6 +602,167 @@ int pith_session_append_message(pith_session_t *session, const char *role,
     return session_append_content(session, content);
 }
 
+/* Store a fully constructed message object. Takes ownership of message. */
+static int session_store_message(pith_session_t *session, pi_json *message,
+                                 const char *aggregate_text) {
+    if (session == NULL || message == NULL ||
+        message->type != PI_JSON_OBJECT) {
+        pi_json_free(message);
+        return PITH_ERR_INVALID_ARGS;
+    }
+    if (!pi_json_has(message, "timestamp") &&
+        !session_json_set(message, "timestamp",
+                          pi_json_new_uint(pith_get_timestamp_ms()))) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    pi_json *entry = session_new_entry(session, "message");
+    if (entry == NULL) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    if (!session_json_set(entry, "message", message)) {
+        pi_json_free(entry);
+        return PITH_ERR_NO_MEMORY;
+    }
+    int ret = session_add_entry(session, entry);
+    if (ret != PITH_OK) {
+        return ret;
+    }
+    if (aggregate_text != NULL) {
+        return session_append_content(session, aggregate_text);
+    }
+    return PITH_OK;
+}
+
+static pi_json *session_make_text_block(const char *text) {
+    pi_json *block = pi_json_new_object();
+    if (block == NULL ||
+        !session_json_set(block, "type", session_json_string("text")) ||
+        !session_json_set(block, "text",
+                          session_json_string(text != NULL ? text : ""))) {
+        pi_json_free(block);
+        return NULL;
+    }
+    return block;
+}
+
+int pith_session_append_assistant_message(
+    pith_session_t *session, const char *text,
+    const pith_provider_tool_call_t *tool_calls, size_t tool_call_count) {
+    if (session == NULL ||
+        (tool_call_count > 0U && tool_calls == NULL)) {
+        return PITH_ERR_INVALID_ARGS;
+    }
+    const char *response_text = text != NULL ? text : "";
+    if (tool_call_count == 0U) {
+        return pith_session_append_message(session, "assistant", response_text);
+    }
+
+    pi_json *message = pi_json_new_object();
+    if (message == NULL ||
+        !session_json_set(message, "role", session_json_string("assistant"))) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    pi_json *content = pi_json_new_array();
+    if (content == NULL) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    if (response_text[0] != '\0') {
+        pi_json *block = session_make_text_block(response_text);
+        if (block == NULL || !pi_json_array_push(content, block)) {
+            pi_json_free(block);
+            pi_json_free(content);
+            pi_json_free(message);
+            return PITH_ERR_NO_MEMORY;
+        }
+    }
+    for (size_t i = 0U; i < tool_call_count; ++i) {
+        const pith_provider_tool_call_t *call = &tool_calls[i];
+        pi_json *block = pi_json_new_object();
+        if (block == NULL ||
+            !session_json_set(block, "type",
+                              session_json_string("toolCall")) ||
+            !session_json_set(block, "id",
+                session_json_string(call->id != NULL ? call->id : "")) ||
+            !session_json_set(block, "name",
+                session_json_string(call->name != NULL ? call->name : ""))) {
+            pi_json_free(block);
+            pi_json_free(content);
+            pi_json_free(message);
+            return PITH_ERR_NO_MEMORY;
+        }
+        pi_json *arguments = NULL;
+        if (call->arguments != NULL) {
+            char *parse_error = NULL;
+            arguments = pi_json_parse(call->arguments,
+                                      strlen(call->arguments), &parse_error);
+            free(parse_error);
+        }
+        if (arguments == NULL) {
+            const char *raw = call->arguments != NULL ? call->arguments : "";
+            arguments = pi_json_new_string(raw, strlen(raw));
+        }
+        if (arguments == NULL ||
+            !session_json_set(block, "arguments", arguments)) {
+            /* session_json_set frees arguments on failure. */
+            pi_json_free(block);
+            pi_json_free(content);
+            pi_json_free(message);
+            return PITH_ERR_NO_MEMORY;
+        }
+        if (!pi_json_array_push(content, block)) {
+            pi_json_free(block);
+            pi_json_free(content);
+            pi_json_free(message);
+            return PITH_ERR_NO_MEMORY;
+        }
+    }
+    if (!session_json_set(message, "content", content)) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    return session_store_message(session, message, response_text);
+}
+
+int pith_session_append_tool_result(pith_session_t *session,
+                                    const char *tool_call_id,
+                                    const char *tool_name,
+                                    const char *content, bool is_error) {
+    if (session == NULL) {
+        return PITH_ERR_INVALID_ARGS;
+    }
+    pi_json *message = pi_json_new_object();
+    if (message == NULL ||
+        !session_json_set(message, "role", session_json_string("toolResult")) ||
+        !session_json_set(message, "toolCallId",
+            session_json_string(tool_call_id != NULL ? tool_call_id : "")) ||
+        !session_json_set(message, "toolName",
+            session_json_string(tool_name != NULL ? tool_name : ""))) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    pi_json *body = pi_json_new_array();
+    pi_json *block = session_make_text_block(content != NULL ? content : "");
+    if (body == NULL || block == NULL || !pi_json_array_push(body, block)) {
+        pi_json_free(block);
+        pi_json_free(body);
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    if (!session_json_set(message, "content", body) ||
+        !session_json_set(message, "isError",
+                          pi_json_new_bool(is_error ? 1 : 0))) {
+        pi_json_free(message);
+        return PITH_ERR_NO_MEMORY;
+    }
+    /* Tool results are persisted for context replay but not appended to the
+     * session's flattened display content/token counter. */
+    return session_store_message(session, message, NULL);
+}
+
 int pith_session_append(pith_session_t *session, const char *content) {
     /* The old API appended raw text. Treat it as a user message while keeping
      * the same concatenated content visible through pith_session_get_info. */
@@ -712,6 +873,91 @@ int pith_session_get_message(const pith_session_t *session, size_t index,
             role_copy[role_len] = '\0';
             *role = role_copy;
             *content = text;
+            ret = PITH_OK;
+        }
+        break;
+    }
+    free(path);
+    return ret;
+}
+
+static bool session_role_in_context(const char *role, size_t role_len) {
+    return (role_len == 4U && memcmp(role, "user", 4U) == 0) ||
+           (role_len == 9U && memcmp(role, "assistant", 9U) == 0) ||
+           (role_len == 10U && memcmp(role, "toolResult", 10U) == 0);
+}
+
+size_t pith_session_context_message_count(const pith_session_t *session) {
+    if (session == NULL) {
+        return 0U;
+    }
+    size_t path_count = 0U;
+    pi_json **path = session_active_path(session, &path_count);
+    if (path == NULL) {
+        return 0U;
+    }
+    size_t count = 0U;
+    for (size_t i = 0U; i < path_count; ++i) {
+        const char *type = NULL;
+        size_t type_len = 0U;
+        if (!pi_json_get_string(path[i], "type", &type, &type_len) ||
+            type_len != 7U || memcmp(type, "message", 7U) != 0) {
+            continue;
+        }
+        pi_json *message = pi_json_object_get(path[i], "message");
+        const char *role = NULL;
+        size_t role_len = 0U;
+        if (message != NULL &&
+            pi_json_get_string(message, "role", &role, &role_len) &&
+            session_role_in_context(role, role_len)) {
+            ++count;
+        }
+    }
+    free(path);
+    return count;
+}
+
+int pith_session_get_context_message(const pith_session_t *session,
+                                     size_t index, pi_json **message) {
+    if (message != NULL) {
+        *message = NULL;
+    }
+    if (session == NULL || message == NULL) {
+        return PITH_ERR_INVALID_ARGS;
+    }
+    if (session->entry_count == 0U) {
+        return PITH_ERR_SESSION_NOT_FOUND;
+    }
+    size_t path_count = 0U;
+    pi_json **path = session_active_path(session, &path_count);
+    if (path == NULL) {
+        return PITH_ERR_NO_MEMORY;
+    }
+    size_t current = 0U;
+    int ret = PITH_ERR_SESSION_NOT_FOUND;
+    for (size_t i = 0U; i < path_count; ++i) {
+        const char *type = NULL;
+        size_t type_len = 0U;
+        if (!pi_json_get_string(path[i], "type", &type, &type_len) ||
+            type_len != 7U || memcmp(type, "message", 7U) != 0) {
+            continue;
+        }
+        pi_json *entry_message = pi_json_object_get(path[i], "message");
+        const char *role = NULL;
+        size_t role_len = 0U;
+        if (entry_message == NULL ||
+            !pi_json_get_string(entry_message, "role", &role, &role_len) ||
+            !session_role_in_context(role, role_len)) {
+            continue;
+        }
+        if (current++ != index) {
+            continue;
+        }
+        pi_json *copy = pi_json_copy(entry_message);
+        if (copy == NULL) {
+            ret = PITH_ERR_NO_MEMORY;
+        } else {
+            *message = copy;
             ret = PITH_OK;
         }
         break;

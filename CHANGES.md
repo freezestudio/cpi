@@ -2,6 +2,42 @@
 
 This document tracks changes made during the C port of pith.
 
+## v0.4.0 (Provider tool-call loop and fuzzy matching alignment)
+
+### New Features
+
+- **Automatic tool-call loop**: Provider responses can return tool calls.
+  OpenAI-compatible responses (`choices[0].message.tool_calls`) and Anthropic
+  `tool_use` blocks are parsed (including mixed text + tool calls and token
+  usage), enabled built-in tools are executed, and `role: "tool"` or
+  `tool_result` results are sent back until the model returns a final text
+  response.
+- **Provider tool definitions**: Requests send the selected built-in tools as
+  OpenAI functions or Anthropic tools (`input_schema`). Anthropic system
+  messages are converted to the top-level `system` field. Pi-style
+  assistant/toolResult messages are converted to each provider's wire format.
+- **Tool-call session persistence**: Assistant `toolCall` blocks and
+  `toolResult` entries (`toolCallId`, `toolName`, `content`, `isError`) are
+  persisted as JSONL v3 messages, included in forks, and restored into provider
+  conversations on `--continue`/`--resume`/`--session`.
+- **CLI tool selection in agent mode**: The existing `--tools`,
+  `--exclude-tools`, `--no-tools`, settings, and permission masks now restrict
+  which tools are advertised and executable by the provider loop.
+- **Fuzzy matching**: Rewrote the fuzzy matcher to match pi's `fuzzy.ts`
+  behavior exactly: greedy and anchor-based alignment, swapped alpha-numeric
+  queries with the +5 penalty, exact-match bonus, word-boundary scoring, and
+  tokenized filtering with stable score ordering.
+
+### Testing
+
+- Added `test_fuzzy` ported from pi's fuzzy matcher tests.
+- Added offline provider tests for OpenAI/Anthropic tool request conversion,
+  tool-call parsing, mixed content, and usage.
+- Extended the local mock-server end-to-end test with OpenAI and Anthropic
+  tool-call loops, session persistence/restoration, and `--no-tools`.
+- All 10 tests pass in Release, Debug with ASan/UBSan, and warnings-as-errors
+  builds.
+
 ## v0.3.0 (Pi CLI and JSONL v3 alignment)
 
 ### New Features

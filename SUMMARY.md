@@ -43,7 +43,8 @@ Pith-C is a pure C implementation of the pi agent harness, with the [earendil-wo
 │       ├── pith_platform.c      # Platform layer
 │       ├── pith_mcp.c           # MCP support
 │       ├── pith_plugin.c        # Plugin system
-│       └── pith_provider.c      # Provider HTTP + chat completions
+│       ├── pith_provider.c      # Provider HTTP + chat completions/tools
+│       └── pith_fuzzy.c         # Fuzzy matching
 │
 ├── tests/                       # Unit and CLI tests
 │   ├── test_json.c
@@ -53,6 +54,7 @@ Pith-C is a pure C implementation of the pi agent harness, with the [earendil-wo
 │   ├── test_mcp.c
 │   ├── test_provider.c          # Offline provider unit tests
 │   ├── test_provider_e2e.py     # Local mock server end-to-end test
+│   ├── test_fuzzy.c
 │   ├── test_config.c
 │   └── test_cli.cmake
 │
@@ -76,10 +78,11 @@ Pith-C is a pure C implementation of the pi agent harness, with the [earendil-wo
 ### 3. Core Functionality
 - Built-in tool execution (read, write, edit, bash, grep, find, ls)
 - Bash captures at most 16 MiB and displays a bounded tail (2000 lines/50 KiB)
-- Provider-backed agent execution supports OpenAI-compatible and Anthropic chat completions via the `curl` command (POSIX); API keys come from the environment
+- Provider-backed agent execution supports OpenAI-compatible and Anthropic chat completions via the `curl` command (POSIX), including a non-streaming automatic tool-call loop with selected built-in tools; API keys come from the environment
 - Session management (append-only JSONL v3 trees, active-branch restore, forks)
 - Pi-style CLI options (`--print`, `--continue`, `--session`, `--fork`, and related flags)
-- Agent loop with state management and restored conversation turns
+- Agent loop with state management, restored conversation turns, and toolCall/toolResult persistence
+- Fuzzy matching and filtering aligned with pi's `fuzzy.ts`
 - MCP support (stdio; HTTP requires libcurl)
 - Plugin system with signature verification
 - Configuration management
@@ -213,7 +216,7 @@ int pith_mcp_server_add_tool(pith_mcp_server_t *server, const char *name, const 
 This is a partial port focused on demonstrating C porting principles:
 
 1. **TUI**: Not implemented
-2. **Providers**: Basic chat completions only; streaming, tool calling, and the provider-driven TUI loop are not implemented. HTTP uses the `curl` CLI on POSIX (Windows transport reports an error).
+2. **Providers**: Non-streaming chat completions with tool calling are implemented for OpenAI-compatible and Anthropic endpoints. Streaming, extended thinking/reasoning replay, and the provider-driven TUI loop are not implemented. HTTP uses the `curl` CLI on POSIX (Windows transport reports an error).
 3. **Sandboxing**: Not implemented
 4. **Image processing**: Not implemented
 5. **Full MCP**: Transport implementations are placeholders
@@ -230,7 +233,8 @@ This is a partial port focused on demonstrating C porting principles:
 
 ### Phase 2: Advanced Features
 - [x] Basic provider integration (OpenAI-compatible, Anthropic, custom endpoints)
-- [ ] Full provider integration (streaming, tool calling)
+- [x] Non-streaming tool calling and automatic tool-call loop
+- [ ] Full provider integration (streaming)
 - [ ] Image processing
 - [ ] Complete sandbox implementation
 - [ ] Advanced tool capabilities

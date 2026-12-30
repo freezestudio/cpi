@@ -55,6 +55,18 @@ size_t pith_session_message_count(const pith_session_t *session);
 int pith_session_get_message(const pith_session_t *session, size_t index,
                              char **role, char **content);
 
+/* Tool-call persistence and full context (user/assistant/toolResult) */
+int pith_session_append_assistant_message(
+    pith_session_t *session, const char *text,
+    const pith_provider_tool_call_t *tool_calls, size_t tool_call_count);
+int pith_session_append_tool_result(pith_session_t *session,
+                                    const char *tool_call_id,
+                                    const char *tool_name,
+                                    const char *content, bool is_error);
+size_t pith_session_context_message_count(const pith_session_t *session);
+int pith_session_get_context_message(const pith_session_t *session,
+                                     size_t index, pi_json **message);
+
 /* Session metadata and persistence */
 const char *pith_session_get_id(const pith_session_t *session);
 const char *pith_session_get_title(const pith_session_t *session);
@@ -108,8 +120,14 @@ int pith_agent_set_provider(pith_agent_t *agent,
 void pith_agent_set_system_prompt(pith_agent_t *agent, const char *prompt);
 void pith_agent_append_system_prompt(pith_agent_t *agent, const char *prompt);
 
-/* Restore messages from the session's active JSONL branch */
+/* Restore messages (including tool calls/results) from the active branch */
 int pith_agent_restore(pith_agent_t *agent);
+
+/* Restrict the built-in tools advertised/executed by the provider loop.
+ * All seven built-in tools are enabled by default. */
+void pith_agent_set_tool_enabled(pith_agent_t *agent,
+                                 pith_tool_type_t tool, bool enabled);
+void pith_agent_set_all_tools_enabled(pith_agent_t *agent, bool enabled);
 ```
 
 ### Provider
@@ -153,7 +171,64 @@ int pith_provider_chat(const pith_provider_t *provider,
                        char **content, size_t *content_len,
                        size_t *prompt_tokens, size_t *completion_tokens,
                        char *error, size_t error_size);
+
+/* Tool-aware provider API */
+typedef struct {
+    char *id;
+    char *name;
+    char *arguments;   /* JSON object encoded as text */
+} pith_provider_tool_call_t;
+
+typedef struct {
+    const char *name;
+    const char *description;
+    const char *parameters; /* JSON Schema encoded as text */
+} pith_provider_tool_t;
+
+typedef struct {
+    char *content;
+    size_t content_len;
+    pith_provider_tool_call_t *tool_calls;
+    size_t tool_call_count;
+    size_t prompt_tokens;
+    size_t completion_tokens;
+} pith_provider_response_t;
+
+void pith_provider_response_init(pith_provider_response_t *response);
+void pith_provider_response_free(pith_provider_response_t *response);
+char *pith_provider_build_request_with_tools(
+    const pith_provider_t *provider, const pi_json *messages,
+    const pith_provider_tool_t *tools, size_t tool_count);
+int pith_provider_parse_response_full(const pith_provider_t *provider,
+                                      const char *body, size_t body_len,
+                                      pith_provider_response_t *response,
+                                      char *error, size_t error_size);
+int pith_provider_chat_full(const pith_provider_t *provider,
+                            const pi_json *messages,
+                            const pith_provider_tool_t *tools,
+                            size_t tool_count,
+                            pith_provider_response_t *response,
+                            char *error, size_t error_size);
 ```
+
+The tool-aware API accepts pi-style messages: simple string content, assistant
+`toolCall` blocks, and `toolResult` messages (`toolCallId`, `toolName`,
+`isError`). It converts them to OpenAI functions/tool calls or Anthropic
+tools/`tool_use`/`tool_result` wire formats.
+
+### Fuzzy matching
+
+```c
+typedef struct { bool matches; double score; } FuzzyMatch;
+FuzzyMatch pith_fuzzy_match(const char *query, const char *text);
+size_t pith_fuzzy_filter(const void *items, size_t item_count,
+                         const char *query,
+                         const char *(*get_text)(const void *item),
+                         const void ***out_items);
+```
+
+`pith_fuzzy_filter` expects an array of element pointers and returns a malloc'd
+array of matching element pointers that the caller frees.
 
 API keys resolve from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`;
 `PITH_BASE_URL` can override the endpoint (also usable for local mocks).

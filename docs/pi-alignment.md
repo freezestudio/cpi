@@ -3,10 +3,11 @@
 The reference used for this comparison is Pi **1.12.0** (the local installation under
 `@earendil-works/pi-coding-agent`) and its `docs/cli.md`, `docs/session-format.md`,
 and session-manager source. The C project intentionally retains its public C API
-and direct `tool` command. The first CLI alignment phase covers positional-prompt
-provider execution, `mode` parsing, session-option validation, and working-directory
-selection. Full streaming tool calls, complete JSON/RPC protocols, context projection,
-MCP/plugins, and the TUI remain outside this phase.
+and direct `tool` command. The implemented alignment covers positional-prompt
+provider execution, `mode` parsing, session-option validation, working-directory
+selection, fuzzy matching, and a non-streaming provider tool-call loop. Complete
+streaming events, JSON/RPC protocols, context projection, MCP/plugins, and the TUI
+remain outside this scope.
 
 ## Implemented alignment
 
@@ -22,6 +23,9 @@ MCP/plugins, and the TUI remain outside this phase.
 | Storage | Append-only JSONL v3 entries linked by `id`/`parentId` | Implemented with active-branch reconstruction, escaped JSON strings, session headers, and `session_info` entries |
 | Agent context | Typed user/assistant messages and system prompts | Implemented for persisted sessions and restored turns |
 | Tool invocation | Direct built-in tools with selection and permission restrictions | Existing behavior preserved; CLI selection cannot bypass disabled config permissions |
+| Provider tool loop | OpenAI `tool_calls` / Anthropic `tool_use` execute tools and feed `tool` / `tool_result` messages back until a final text response | Implemented non-streaming; enabled tools are sent as OpenAI functions / Anthropic tools, selected by the same CLI/config/permission mask as direct tools |
+| Tool-call persistence | Assistant toolCall blocks and toolResult entries are stored in JSONL v3 and restored into later turns | Implemented for save/load, continue/resume/session restore, and fork |
+| Fuzzy matching | TUI model/session fuzzy search scores anchors, swapped alpha-numeric tokens, word boundaries, and token filters | Implemented in `pith_fuzzy_*` with tests ported from Pi's `fuzzy.ts` |
 
 The default session directory follows Pi's `--<cwd-path>--` naming convention and
 session files use `<timestamp>_<session-id>.jsonl`. The implementation uses ordered
@@ -30,7 +34,9 @@ JSON objects rather than parsing JSON with substring searches.
 ## Remaining differences
 
 - No interactive Pi TUI, session picker, or tree navigation.
-- No streaming provider responses or automatic tool-call loop.
+- Provider responses are non-streaming; there is no incremental text/tool-call event stream.
+- Tool calls execute sequentially; Pi's parallel tool execution and extension pre/post hooks are not implemented.
+- Extended thinking/reasoning blocks and image tool results are not replayed to providers.
 - No compaction, context edits, branch summaries, or complete Pi context projection.
 - MCP/plugin behavior is only partial; `--mode json` is accepted but is not Pi's
   complete RPC/event protocol, and `--mode rpc` is unavailable.

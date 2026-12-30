@@ -1,24 +1,31 @@
 /**
  * @file pith/fuzzy.h
- * @brief Fuzzy matching utilities for terminal UI search.
- * Matches if all query characters appear in order (not necessarily consecutive).
- * Lower score = better match.
+ * @brief Fuzzy matching utilities compatible with pi's fuzzy matcher.
  *
- * Alignment strategy inspired by @earendil-works/pi fuzzy matching:
- * - Anchor-based: align from every occurrence of the query's leading
- *   run of letters or digits (the "anchor").
- * - Try swapped queries (e.g., "55opus" -> "opus55").
- * - Score contiguous occurrences and keep the best alignment.
+ * Matches if all query characters appear in order (not necessarily
+ * consecutive). Lower score is better.
+ *
+ * Alignment strategy mirrors packages/tui/src/fuzzy.ts from
+ * @earendil-works/pi:
+ * - Greedy leftmost alignment.
+ * - Anchor-based alignment from every occurrence of the query's leading run
+ *   of at least two letters or digits.
+ * - Swapped alpha-numeric queries (e.g. "55opus" -> "opus55") with a +5
+ *   score penalty.
  */
 
 #ifndef PITH_FUZZY_H
 #define PITH_FUZZY_H
 
 #include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
- * Result of a fuzzy match.
- * Lower score is better. matches == true means a match was found.
+ * Result of a fuzzy match. Lower score is better.
  */
 typedef struct {
     bool matches;
@@ -26,32 +33,32 @@ typedef struct {
 } FuzzyMatch;
 
 /**
- * Perform fuzzy matching of a query string against text.
- * Characters of the query must appear in order within the text,
- * but not necessarily consecutively.
+ * @brief Perform fuzzy matching of a query string against text.
  *
- * The matching follows the pi repository's strategy:
- * 1. Greedy leftmost alignment (each query char at first occurrence after previous)
- * 2. Anchor-based: align from every occurrence of the query's leading
- *    run of 2+ letters or digits (the "anchor"), keeping the best score
- * 3. Try swapped query (letters/digits reversed), keep if better score
+ * Characters of the query must appear in order within the text, but not
+ * necessarily consecutively. Matching is ASCII case-insensitive.
  *
- * @param query The search query string
- * @param text The text to search within (lowercased internally)
- * @return FuzzyMatch result with matches flag and score
+ * @param query Search query.
+ * @param text  Text to search within.
+ * @return Match flag and score (0 when there is no match).
  */
 FuzzyMatch pith_fuzzy_match(const char *query, const char *text);
 
 /**
- * Filter and sort items by fuzzy match quality (best matches first).
- * Supports whitespace- and slash-separated tokens: all tokens must match.
+ * @brief Filter and sort items by fuzzy match quality (best matches first).
  *
- * @param items Array of items to filter
- * @param item_count Number of items in the array
- * @param query The search query string
- * @param get_text Callback that returns the searchable text for each item
- * @param out_count Output: number of matching items returned
- * @return Array of matching items (caller does not own, points to internal data)
+ * The query is trimmed and split on whitespace and `/`; every token must
+ * match the item text. An empty/whitespace-only query returns all items in
+ * their original order.
+ *
+ * @param items      Array of `const void *` element pointers.
+ * @param item_count Number of pointers in @p items.
+ * @param query      Search query.
+ * @param get_text   Callback returning the searchable text for an element.
+ * @param out_items  Receives a malloc'd array of matching element pointers.
+ *                   The caller owns the array (but not the elements) and frees
+ *                   it with free(). On failure or no matches it is set to NULL.
+ * @return Number of matching items.
  */
 size_t pith_fuzzy_filter(const void *items, size_t item_count,
                          const char *query,
@@ -59,14 +66,17 @@ size_t pith_fuzzy_filter(const void *items, size_t item_count,
                          const void ***out_items);
 
 /**
- * Score positions of matched characters in the text.
- * Used internally by the fuzzy matching algorithm.
+ * @brief Score matched character positions in already-lowercased text.
  *
- * @param text_lower Lowercased text to score against
- * @param positions Array of position indices where matches occurred
- * @param num_positions Number of positions in the array
- * @return Lower score = better match
+ * Exposed primarily for testing and reuse. Rewards consecutive matches and
+ * word boundaries, penalizes gaps and later matches.
  */
-double pith_fuzzy_score_positions(const char *text_lower, const int *positions, size_t num_positions);
+double pith_fuzzy_score_positions(const char *text_lower,
+                                  const int *positions,
+                                  size_t num_positions);
 
-#endif // PITH_FUZZY_H
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PITH_FUZZY_H */
