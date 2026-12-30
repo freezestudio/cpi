@@ -1,9 +1,9 @@
 /**
- * @file src/lib/pith_fuzzy.c
+ * @file src/lib/pi_fuzzy.c
  * @brief Fuzzy matching utilities compatible with pi's packages/tui/src/fuzzy.ts.
  */
 
-#include "pith/fuzzy.h"
+#include "pi/tui/pi_fuzzy.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -182,7 +182,7 @@ static FuzzyMatch match_query(const char *query, const char *text) {
     return result;
 }
 
-FuzzyMatch pith_fuzzy_match(const char *query, const char *text) {
+FuzzyMatch pi_fuzzy_match(const char *query, const char *text) {
     FuzzyMatch no_match = {false, 0.0};
     if (query == NULL || text == NULL) {
         return no_match;
@@ -286,7 +286,7 @@ static const void **all_items_copy(const void *items, size_t count) {
     return result;
 }
 
-size_t pith_fuzzy_filter(const void *items, size_t item_count,
+size_t pi_fuzzy_filter(const void *items, size_t item_count,
                          const char *query,
                          const char *(*get_text)(const void *item),
                          const void ***out_items) {
@@ -408,7 +408,7 @@ size_t pith_fuzzy_filter(const void *items, size_t item_count,
         double total = 0.0;
         bool all_match = true;
         for (size_t t = 0U; t < token_count; ++t) {
-            FuzzyMatch m = pith_fuzzy_match(tokens[t], text);
+            FuzzyMatch m = pi_fuzzy_match(tokens[t], text);
             if (!m.matches) {
                 all_match = false;
                 break;
@@ -456,7 +456,7 @@ size_t pith_fuzzy_filter(const void *items, size_t item_count,
     return match_count;
 }
 
-double pith_fuzzy_score_positions(const char *text_lower,
+double pi_fuzzy_score_positions(const char *text_lower,
                                   const int *positions,
                                   size_t num_positions) {
     if (text_lower == NULL || positions == NULL) {

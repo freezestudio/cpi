@@ -1,0 +1,623 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "pi/agent/pi_agent.h"
+#include "pi/base/pi_util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct pi_agent {
+    pi_ai_model_t *model;
+    pi_agent_options_t options;
+    char *system_prompt;
+    char *thinking_level;
+    pi_json *messages;
+    pi_json *tools;
+    pi_json *steering;
+    pi_json *follow_up;
+    char *steering_mode;
+    char *follow_up_mode;
+    char *last_assistant_text;
+    pi_json *last_assistant_message;
+    pi_ai_usage_t last_usage;
+    bool streaming;
+    bool aborted;
+    bool force_abort;
+};
+
+static void emit_event(pi_agent_t *agent, const char *type, pi_json *event) {
+    if (agent->options.on_event == NULL) return;
+    if (event == NULL) event = pi_json_new_object();
+    pi_json_object_set_cstr(event, "type", type);
+    agent->options.on_event(type, event, agent->options.user_data);
+    pi_json_free(event);
+}
+
+static pi_json *make_usage_json(const pi_ai_usage_t *usage) {
+    return pi_ai_usage_to_json(usage);
+}
+
+static int find_tool(const pi_agent_t *agent, const char *name) {
+    if (agent->tools == NULL) return -1;
+    for (size_t i = 0; i < agent->tools->u.array.count; ++i) {
+        const pi_json *tool = agent->tools->u.array.items[i];
+        const char *tname = pi_json_value_string(tool, "name", "");
+        if (strcmp(tname, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+pi_agent_t *pi_agent_new(const pi_ai_model_t *model, const pi_agent_options_t *options) {
+    pi_agent_t *agent = pi_malloc(sizeof(*agent));
+    memset(agent, 0, sizeof(*agent));
+    if (options != NULL) agent->options = *options;
+    agent->options.max_turns = options != NULL && options->max_turns > 0 ? options->max_turns : 64;
+    agent->model = pi_ai_model_copy(model);
+    agent->messages = pi_json_new_array();
+    agent->tools = pi_json_new_array();
+    agent->steering = pi_json_new_array();
+    agent->follow_up = pi_json_new_array();
+    agent->steering_mode = pi_strdup("one-at-a-time");
+    agent->follow_up_mode = pi_strdup("one-at-a-time");
+    agent->thinking_level = pi_strdup(options != NULL && options->thinking_level != NULL ? options->thinking_level : "off");
+    return agent;
+}
+
+void pi_agent_free(pi_agent_t *agent) {
+    if (agent == NULL) return;
+    pi_ai_model_free(agent->model);
+    free(agent->system_prompt);
+    free(agent->thinking_level);
+    pi_json_free(agent->messages);
+    pi_json_free(agent->tools);
+    pi_json_free(agent->steering);
+    pi_json_free(agent->follow_up);
+    free(agent->steering_mode);
+    free(agent->follow_up_mode);
+    free(agent->last_assistant_text);
+    pi_json_free(agent->last_assistant_message);
+    free(agent);
+}
+
+void pi_agent_set_model(pi_agent_t *agent, const pi_ai_model_t *model) {
+    pi_ai_model_free(agent->model);
+    agent->model = pi_ai_model_copy(model);
+}
+
+const pi_ai_model_t *pi_agent_get_model(const pi_agent_t *agent) {
+    return agent->model;
+}
+
+void pi_agent_set_thinking_level(pi_agent_t *agent, const char *level) {
+    free(agent->thinking_level);
+    agent->thinking_level = pi_strdup(level != NULL ? level : "off");
+}
+
+const char *pi_agent_get_thinking_level(const pi_agent_t *agent) {
+    return agent->thinking_level;
+}
+
+void pi_agent_set_system_prompt(pi_agent_t *agent, const char *prompt) {
+    free(agent->system_prompt);
+    agent->system_prompt = prompt != NULL ? pi_strdup(prompt) : NULL;
+}
+
+void pi_agent_append_system_prompt(pi_agent_t *agent, const char *prompt) {
+    if (prompt == NULL || prompt[0] == '\0') return;
+    if (agent->system_prompt == NULL) {
+        agent->system_prompt = pi_strdup(prompt);
+    } else {
+        char *joined = pi_asprintf("%s\n\n%s", agent->system_prompt, prompt);
+        free(agent->system_prompt);
+        agent->system_prompt = joined;
+    }
+}
+
+const char *pi_agent_get_system_prompt(const pi_agent_t *agent) {
+    return agent->system_prompt != NULL ? agent->system_prompt : "";
+}
+
+int pi_agent_set_tool(pi_agent_t *agent, const char *name, const char *description,
+                      const pi_json *parameters) {
+    if (name == NULL || name[0] == '\0') return -1;
+    pi_json *entry = pi_json_new_object();
+    pi_json_object_set_cstr(entry, "name", name);
+    pi_json_object_set_cstr(entry, "description", description != NULL ? description : "");
+    pi_json_object_set(entry, "parameters", parameters != NULL ? pi_json_copy(parameters) : pi_json_new_object());
+    int existing = find_tool(agent, name);
+    if (existing >= 0) {
+        pi_json_free(agent->tools->u.array.items[existing]);
+        agent->tools->u.array.items[existing] = entry;
+    } else {
+        pi_json_array_push(agent->tools, entry);
+    }
+    return 0;
+}
+
+int pi_agent_remove_tool(pi_agent_t *agent, const char *name) {
+    int index = find_tool(agent, name);
+    if (index < 0) return -1;
+    pi_json_free(agent->tools->u.array.items[index]);
+    for (size_t i = (size_t)index + 1; i < agent->tools->u.array.count; ++i) {
+        agent->tools->u.array.items[i - 1] = agent->tools->u.array.items[i];
+    }
+    agent->tools->u.array.count--;
+    return 0;
+}
+
+bool pi_agent_has_tool(const pi_agent_t *agent, const char *name) {
+    return find_tool(agent, name) >= 0;
+}
+
+pi_json *pi_agent_get_tools(const pi_agent_t *agent) {
+    return pi_json_copy(agent->tools);
+}
+
+void pi_agent_clear_tools(pi_agent_t *agent) {
+    pi_json_free(agent->tools);
+    agent->tools = pi_json_new_array();
+}
+
+void pi_agent_set_messages(pi_agent_t *agent, const pi_json *messages) {
+    pi_json_free(agent->messages);
+    agent->messages = messages != NULL ? pi_json_copy(messages) : pi_json_new_array();
+}
+
+const pi_json *pi_agent_get_messages(const pi_agent_t *agent) {
+    return agent->messages;
+}
+
+void pi_agent_add_message(pi_agent_t *agent, const pi_json *message) {
+    if (message != NULL) pi_json_array_push(agent->messages, pi_json_copy(message));
+}
+
+int pi_agent_message_count(const pi_agent_t *agent) {
+    return (int)agent->messages->u.array.count;
+}
+
+static pi_json *make_user_message(const char *text) {
+    pi_json *msg = pi_json_new_object();
+    pi_json_object_set_cstr(msg, "role", "user");
+    pi_json_object_set_cstr(msg, "content", text != NULL ? text : "");
+    pi_json_object_set_int(msg, "timestamp", (long long)pi_now_ms());
+    return msg;
+}
+
+static pi_json *make_user_message_content(const pi_json *content) {
+    pi_json *msg = pi_json_new_object();
+    pi_json_object_set_cstr(msg, "role", "user");
+    pi_json_object_set(msg, "content", content != NULL ? pi_json_copy(content) : pi_json_new_cstr(""));
+    pi_json_object_set_int(msg, "timestamp", (long long)pi_now_ms());
+    return msg;
+}
+
+static void emit_message(pi_agent_t *agent, const char *type, const pi_json *message) {
+    pi_json *event = pi_json_new_object();
+    pi_json_object_set(event, "message", pi_json_copy(message));
+    emit_event(agent, type, event);
+}
+
+static void append_and_emit_message(pi_agent_t *agent, pi_json *message) {
+    pi_json_array_push(agent->messages, message);
+    emit_message(agent, "message_start", message);
+    emit_message(agent, "message_end", message);
+}
+
+static int ai_event_bridge(const char *event_type, const pi_json *event, void *user_data) {
+    pi_agent_t *agent = user_data;
+    if (agent->aborted) return 1;
+    pi_json *wrapper = pi_json_new_object();
+    pi_json_object_set(wrapper, "usage", make_usage_json(&agent->last_usage));
+    pi_json_object_set(wrapper, "assistantMessageEvent", pi_json_copy(event));
+    (void)event_type;
+    emit_event(agent, "message_update", wrapper);
+    return 0;
+}
+
+static bool is_retryable_error(const char *message) {
+    if (message == NULL) return false;
+    if (strstr(message, "429") != NULL || strstr(message, "overloaded") != NULL ||
+        strstr(message, "rate limit") != NULL || strstr(message, "500") != NULL ||
+        strstr(message, "502") != NULL || strstr(message, "503") != NULL ||
+        strstr(message, "529") != NULL || strstr(message, "timeout") != NULL ||
+        strstr(message, "temporarily") != NULL) return true;
+    return false;
+}
+
+static void pop_queued(pi_agent_t *agent, pi_json *queue, bool all, pi_json *out_messages) {
+    (void)agent;
+    while (queue->u.array.count > 0) {
+        pi_json *item = queue->u.array.items[0];
+        for (size_t i = 1; i < queue->u.array.count; ++i) queue->u.array.items[i - 1] = queue->u.array.items[i];
+        queue->u.array.count--;
+        pi_json_array_push(out_messages, item);
+        if (!all) break;
+    }
+}
+
+static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
+    agent->streaming = true;
+    agent->aborted = false;
+    pi_json *run_messages = pi_json_new_array();
+    emit_event(agent, "agent_start", NULL);
+    int result = 0;
+    bool finished = false;
+    for (int turn = 0; turn < max_turns && !finished; ++turn) {
+        if (agent->aborted) break;
+        emit_event(agent, "turn_start", NULL);
+        if (turn == 0 && initial_user != NULL) {
+            emit_message(agent, "message_start", initial_user);
+            emit_message(agent, "message_end", initial_user);
+            pi_json_array_push(run_messages, pi_json_copy(initial_user));
+        }
+
+        pi_json *request_messages = pi_json_new_array();
+        bool has_system = false;
+        if (agent->system_prompt != NULL && agent->system_prompt[0] != '\0') {
+            pi_json *sys = pi_json_new_object();
+            pi_json_object_set_cstr(sys, "role", "system");
+            pi_json_object_set_cstr(sys, "content", agent->system_prompt);
+            pi_json_object_set_int(sys, "timestamp", (long long)pi_now_ms());
+            pi_json_array_push(request_messages, sys);
+            has_system = true;
+        }
+        for (size_t i = 0; i < agent->messages->u.array.count; ++i) {
+            const pi_json *msg = agent->messages->u.array.items[i];
+            const char *role = pi_json_value_string(msg, "role", "");
+            if (has_system && strcmp(role, "system") == 0) continue;
+            if (!has_system && strcmp(role, "system") == 0) has_system = true;
+            pi_json_array_push(request_messages, pi_json_copy(msg));
+        }
+
+        pi_json *pending = pi_json_new_object();
+        pi_json_object_set_cstr(pending, "role", "assistant");
+        pi_json_object_set(pending, "content", pi_json_new_array());
+        pi_json_object_set_cstr(pending, "api", agent->model->api != NULL ? agent->model->api : "");
+        pi_json_object_set_cstr(pending, "provider", agent->model->provider != NULL ? agent->model->provider : "");
+        pi_json_object_set_cstr(pending, "model", agent->model->id != NULL ? agent->model->id : "");
+        pi_json_object_set_cstr(pending, "stopReason", "pending");
+        pi_json_object_set_int(pending, "timestamp", (long long)pi_now_ms());
+        emit_message(agent, "message_start", pending);
+        pi_json_free(pending);
+
+        pi_ai_response_t response;
+        memset(&response, 0, sizeof(response));
+        int attempts = 0;
+        int max_retries = agent->options.retry_enabled ? agent->options.max_retries : 0;
+        bool ok = false;
+        for (;;) {
+            pi_ai_request_t request;
+            memset(&request, 0, sizeof(request));
+            request.api_key = agent->options.api_key;
+            request.base_url = agent->options.base_url;
+            request.messages = request_messages;
+            request.tools = agent->tools;
+            request.thinking_level = agent->thinking_level;
+            request.max_tokens = agent->options.max_tokens;
+            request.stream = agent->options.stream;
+            request.timeout_ms = agent->options.timeout_ms;
+            request.on_event = ai_event_bridge;
+            request.user_data = agent;
+            int rc = pi_ai_complete(agent->model, &request, &response);
+            if (rc == 0 && response.error_message == NULL) {
+                ok = true;
+                break;
+            }
+            if (rc == 0) ok = true;
+            if (!ok && attempts < max_retries && is_retryable_error(response.error_message) && !agent->aborted) {
+                int delay = agent->options.base_delay_ms > 0 ? agent->options.base_delay_ms : 1000;
+                delay *= (attempts + 1);
+                pi_json *retry_start = pi_json_new_object();
+                pi_json_object_set_int(retry_start, "attempt", attempts + 1);
+                pi_json_object_set_int(retry_start, "maxAttempts", max_retries);
+                pi_json_object_set_int(retry_start, "delayMs", delay);
+                pi_json_object_set_cstr(retry_start, "errorMessage", response.error_message != NULL ? response.error_message : "");
+                emit_event(agent, "auto_retry_start", retry_start);
+                pi_sleep_ms((uint64_t)delay);
+                attempts++;
+                pi_ai_response_free(&response);
+                memset(&response, 0, sizeof(response));
+                continue;
+            }
+            break;
+        }
+        pi_json_free(request_messages);
+
+        if (agent->aborted) {
+            free(response.stop_reason);
+            response.stop_reason = pi_strdup("aborted");
+        }
+        pi_json *assistant = pi_json_new_object();
+        pi_json_object_set_cstr(assistant, "role", "assistant");
+        pi_json_object_set(assistant, "content", response.content != NULL ? response.content : pi_json_new_array());
+        response.content = NULL;
+        pi_json_object_set_cstr(assistant, "api", response.api != NULL ? response.api : (agent->model->api != NULL ? agent->model->api : ""));
+        pi_json_object_set_cstr(assistant, "provider", response.provider != NULL ? response.provider : (agent->model->provider != NULL ? agent->model->provider : ""));
+        pi_json_object_set_cstr(assistant, "model", response.model != NULL ? response.model : (agent->model->id != NULL ? agent->model->id : ""));
+        if (response.response_model != NULL) pi_json_object_set_cstr(assistant, "responseModel", response.response_model);
+        if (response.response_id != NULL) pi_json_object_set_cstr(assistant, "responseId", response.response_id);
+        pi_json_object_set(assistant, "usage", pi_ai_usage_to_json(&response.usage));
+        pi_json_object_set_cstr(assistant, "stopReason", response.stop_reason != NULL ? response.stop_reason : "stop");
+        if (response.raw_stop_reason != NULL) pi_json_object_set_cstr(assistant, "rawStopReason", response.raw_stop_reason);
+        if (response.error_message != NULL) pi_json_object_set_cstr(assistant, "errorMessage", response.error_message);
+        if (agent->thinking_level != NULL && strcmp(agent->thinking_level, "off") != 0) {
+            pi_json_object_set_cstr(assistant, "thinkingLevel", agent->thinking_level);
+        }
+        pi_json_object_set_int(assistant, "timestamp", (long long)pi_now_ms());
+        agent->last_usage = response.usage;
+        char stop_reason_buf[64];
+        snprintf(stop_reason_buf, sizeof(stop_reason_buf), "%s",
+                 pi_json_value_string(assistant, "stopReason", "stop"));
+        const char *stop_reason = stop_reason_buf;
+        emit_message(agent, "message_end", assistant);
+        pi_json_array_push(agent->messages, pi_json_copy(assistant));
+        pi_json_array_push(run_messages, pi_json_copy(assistant));
+        pi_json_free(agent->last_assistant_message);
+        agent->last_assistant_message = pi_json_copy(assistant);
+        free(agent->last_assistant_text);
+        agent->last_assistant_text = pi_ai_content_text_alloc(pi_json_object_get(assistant, "content"));
+
+        if (attempts > 0 && ok) {
+            pi_json *retry_end = pi_json_new_object();
+            pi_json_object_set_bool(retry_end, "success", 1);
+            pi_json_object_set_int(retry_end, "attempt", attempts);
+            emit_event(agent, "auto_retry_end", retry_end);
+        }
+
+        pi_json *tool_results = pi_json_new_array();
+        bool had_error = strcmp(stop_reason, "error") == 0 || strcmp(stop_reason, "aborted") == 0;
+        if (strcmp(stop_reason, "toolUse") == 0) {
+            const pi_json *content = pi_json_object_get(assistant, "content");
+            if (content != NULL && content->type == PI_JSON_ARRAY) {
+                for (size_t i = 0; i < content->u.array.count; ++i) {
+                    const pi_json *block = content->u.array.items[i];
+                    if (block == NULL || block->type != PI_JSON_OBJECT) continue;
+                    const char *btype = pi_json_value_string(block, "type", "");
+                    if (strcmp(btype, "toolCall") != 0) continue;
+                    const char *call_id = pi_json_value_string(block, "id", "");
+                    const char *call_name = pi_json_value_string(block, "name", "");
+                    pi_json *args = pi_json_object_get(block, "arguments");
+                    pi_json *start_event = pi_json_new_object();
+                    pi_json_object_set_cstr(start_event, "toolCallId", call_id);
+                    pi_json_object_set_cstr(start_event, "toolName", call_name);
+                    pi_json_object_set(start_event, "args", args != NULL ? pi_json_copy(args) : pi_json_new_object());
+                    emit_event(agent, "tool_execution_start", start_event);
+
+                    uint64_t start_time = pi_monotonic_ms();
+                    pi_json *result_content = NULL;
+                    pi_json *result_details = NULL;
+                    bool is_error = false;
+                    if (agent->aborted) {
+                        is_error = true;
+                        result_content = pi_json_new_array();
+                        pi_json *text_block = pi_json_new_object();
+                        pi_json_object_set_cstr(text_block, "type", "text");
+                        pi_json_object_set_cstr(text_block, "text", "Aborted");
+                        pi_json_array_push(result_content, text_block);
+                    } else if (find_tool(agent, call_name) < 0) {
+                        is_error = true;
+                        result_content = pi_json_new_array();
+                        pi_json *text_block = pi_json_new_object();
+                        pi_json_object_set_cstr(text_block, "type", "text");
+                        char *msg = pi_asprintf("Tool not found: %s", call_name);
+                        pi_json_object_set_cstr(text_block, "text", msg);
+                        free(msg);
+                        pi_json_array_push(result_content, text_block);
+                    } else if (agent->options.on_tool != NULL) {
+                        pi_json *tool_args = args != NULL ? args : pi_json_new_object();
+                        int trc = agent->options.on_tool(call_name, tool_args, &result_content, &result_details,
+                                                         &is_error, agent->options.tool_user_data);
+                        if (trc != 0 && result_content == NULL) is_error = true;
+                    } else {
+                        is_error = true;
+                        result_content = pi_json_new_array();
+                    }
+                    if (result_content == NULL) {
+                        result_content = pi_json_new_array();
+                        pi_json *text_block = pi_json_new_object();
+                        pi_json_object_set_cstr(text_block, "type", "text");
+                        pi_json_object_set_cstr(text_block, "text", "");
+                        pi_json_array_push(result_content, text_block);
+                    }
+                    pi_json *result_object = pi_json_new_object();
+                    pi_json_object_set(result_object, "content", pi_json_copy(result_content));
+                    if (result_details != NULL) pi_json_object_set(result_object, "details", pi_json_copy(result_details));
+                    pi_json *end_event = pi_json_new_object();
+                    pi_json_object_set_cstr(end_event, "toolCallId", call_id);
+                    pi_json_object_set_cstr(end_event, "toolName", call_name);
+                    pi_json_object_set(end_event, "result", result_object);
+                    pi_json_object_set_bool(end_event, "isError", is_error);
+                    pi_json_object_set_int(end_event, "durationMs", (long long)(pi_monotonic_ms() - start_time));
+                    emit_event(agent, "tool_execution_end", end_event);
+
+                    pi_json *tool_msg = pi_json_new_object();
+                    pi_json_object_set_cstr(tool_msg, "role", "toolResult");
+                    pi_json_object_set_cstr(tool_msg, "toolCallId", call_id);
+                    pi_json_object_set_cstr(tool_msg, "toolName", call_name);
+                    pi_json_object_set(tool_msg, "content", result_content);
+                    if (result_details != NULL) pi_json_object_set(tool_msg, "details", result_details);
+                    pi_json_object_set_bool(tool_msg, "isError", is_error);
+                    pi_json_object_set_int(tool_msg, "timestamp", (long long)pi_now_ms());
+                    pi_json_array_push(tool_results, pi_json_copy(tool_msg));
+                    append_and_emit_message(agent, tool_msg);
+                    pi_json_array_push(run_messages, pi_json_copy(tool_results->u.array.items[tool_results->u.array.count - 1]));
+                }
+            }
+        }
+
+        pi_json *turn_end = pi_json_new_object();
+        pi_json_object_set(turn_end, "message", pi_json_copy(assistant));
+        pi_json_object_set(turn_end, "toolResults", pi_json_copy(tool_results));
+        emit_event(agent, "turn_end", turn_end);
+        pi_json_free(assistant);
+
+        if (had_error) {
+            result = -1;
+            pi_json_free(tool_results);
+            finished = true;
+        } else if (strcmp(stop_reason, "toolUse") == 0) {
+            pi_json *queued = pi_json_new_array();
+            bool all = agent->steering_mode != NULL && strcmp(agent->steering_mode, "all") == 0;
+            pop_queued(agent, agent->steering, all, queued);
+            for (size_t i = 0; i < queued->u.array.count; ++i) {
+                pi_json *msg = queued->u.array.items[i];
+                pi_json_array_push(agent->messages, pi_json_copy(msg));
+                emit_message(agent, "message_start", msg);
+                emit_message(agent, "message_end", msg);
+                pi_json_array_push(run_messages, pi_json_copy(msg));
+            }
+            pi_json_free(queued);
+            pi_json_free(tool_results);
+        } else {
+            if (agent->steering->u.array.count > 0) {
+                pi_json *queued = pi_json_new_array();
+                bool all = agent->steering_mode != NULL && strcmp(agent->steering_mode, "all") == 0;
+                pop_queued(agent, agent->steering, all, queued);
+                for (size_t i = 0; i < queued->u.array.count; ++i) {
+                    pi_json *msg = queued->u.array.items[i];
+                    pi_json_array_push(agent->messages, pi_json_copy(msg));
+                    emit_message(agent, "message_start", msg);
+                    emit_message(agent, "message_end", msg);
+                    pi_json_array_push(run_messages, pi_json_copy(msg));
+                }
+                pi_json_free(queued);
+                pi_json_free(tool_results);
+            } else if (agent->follow_up->u.array.count > 0) {
+                pi_json *queued = pi_json_new_array();
+                bool all = agent->follow_up_mode != NULL && strcmp(agent->follow_up_mode, "all") == 0;
+                pop_queued(agent, agent->follow_up, all, queued);
+                for (size_t i = 0; i < queued->u.array.count; ++i) {
+                    pi_json *msg = queued->u.array.items[i];
+                    pi_json_array_push(agent->messages, pi_json_copy(msg));
+                    emit_message(agent, "message_start", msg);
+                    emit_message(agent, "message_end", msg);
+                    pi_json_array_push(run_messages, pi_json_copy(msg));
+                }
+                pi_json_free(queued);
+                pi_json_free(tool_results);
+            } else {
+                pi_json_free(tool_results);
+                finished = true;
+            }
+        }
+        pi_ai_response_free(&response);
+    }
+    if (agent->aborted) {
+        pi_json *end = pi_json_new_object();
+        pi_json_object_set(end, "messages", pi_json_copy(run_messages));
+        pi_json_object_set_bool(end, "willRetry", 0);
+        emit_event(agent, "agent_end", end);
+        pi_json *settled = pi_json_new_object();
+        pi_json_object_set_bool(settled, "aborted", 1);
+        emit_event(agent, "agent_settled", settled);
+    } else {
+        pi_json *end = pi_json_new_object();
+        pi_json_object_set(end, "messages", pi_json_copy(run_messages));
+        pi_json_object_set_bool(end, "willRetry", 0);
+        emit_event(agent, "agent_end", end);
+        pi_json *settled = pi_json_new_object();
+        pi_json_object_set_bool(settled, "aborted", 0);
+        emit_event(agent, "agent_settled", settled);
+    }
+    pi_json_free(run_messages);
+    agent->streaming = false;
+    return result;
+}
+
+static int prompt_internal(pi_agent_t *agent, pi_json *user_message) {
+    if (agent->streaming) {
+        pi_json_free(user_message);
+        return -1;
+    }
+    pi_json_array_push(agent->messages, user_message);
+    int rc = run_loop(agent, agent->options.max_turns > 0 ? agent->options.max_turns : 64, user_message);
+    return rc;
+}
+
+int pi_agent_prompt(pi_agent_t *agent, const char *text) {
+    return prompt_internal(agent, make_user_message(text));
+}
+
+int pi_agent_prompt_content(pi_agent_t *agent, const pi_json *content) {
+    return prompt_internal(agent, make_user_message_content(content));
+}
+
+int pi_agent_continue(pi_agent_t *agent) {
+    return run_loop(agent, agent->options.max_turns > 0 ? agent->options.max_turns : 64, NULL);
+}
+
+void pi_agent_abort(pi_agent_t *agent) {
+    agent->aborted = true;
+}
+
+bool pi_agent_is_streaming(const pi_agent_t *agent) {
+    return agent->streaming;
+}
+
+static void queue_text(pi_json *queue, const char *text) {
+    pi_json_array_push(queue, make_user_message(text));
+}
+
+void pi_agent_steer(pi_agent_t *agent, const char *text) {
+    queue_text(agent->steering, text);
+}
+
+void pi_agent_follow_up(pi_agent_t *agent, const char *text) {
+    queue_text(agent->follow_up, text);
+}
+
+static pi_json *queue_texts_json(const pi_json *queue) {
+    pi_json *array = pi_json_new_array();
+    for (size_t i = 0; i < queue->u.array.count; ++i) {
+        const pi_json *msg = queue->u.array.items[i];
+        const pi_json *content = pi_json_object_get(msg, "content");
+        char *text = pi_ai_content_text_alloc(content);
+        pi_json_array_push_cstr(array, text);
+        free(text);
+    }
+    return array;
+}
+
+pi_json *pi_agent_clear_queue(pi_agent_t *agent) {
+    pi_json *result = pi_json_new_object();
+    pi_json_object_set(result, "steering", queue_texts_json(agent->steering));
+    pi_json_object_set(result, "followUp", queue_texts_json(agent->follow_up));
+    pi_json_free(agent->steering);
+    pi_json_free(agent->follow_up);
+    agent->steering = pi_json_new_array();
+    agent->follow_up = pi_json_new_array();
+    return result;
+}
+
+size_t pi_agent_pending_count(const pi_agent_t *agent) {
+    return agent->steering->u.array.count + agent->follow_up->u.array.count;
+}
+
+int pi_agent_set_queue_modes(pi_agent_t *agent, const char *steering, const char *follow_up) {
+    if (steering != NULL) {
+        if (strcmp(steering, "all") != 0 && strcmp(steering, "one-at-a-time") != 0) return -1;
+        free(agent->steering_mode);
+        agent->steering_mode = pi_strdup(steering);
+    }
+    if (follow_up != NULL) {
+        if (strcmp(follow_up, "all") != 0 && strcmp(follow_up, "one-at-a-time") != 0) return -1;
+        free(agent->follow_up_mode);
+        agent->follow_up_mode = pi_strdup(follow_up);
+    }
+    return 0;
+}
+
+const char *pi_agent_get_last_assistant_text(const pi_agent_t *agent) {
+    return agent->last_assistant_text != NULL ? agent->last_assistant_text : "";
+}
+
+pi_ai_usage_t pi_agent_get_last_usage(const pi_agent_t *agent) {
+    return agent->last_usage;
+}
+
+pi_json *pi_agent_get_last_assistant_message(const pi_agent_t *agent) {
+    return agent->last_assistant_message != NULL ? pi_json_copy(agent->last_assistant_message) : NULL;
+}

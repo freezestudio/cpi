@@ -1,5 +1,5 @@
 /**
- * @file pith/fuzzy.h
+ * @file pi/tui/pi_fuzzy.h
  * @brief Fuzzy matching utilities compatible with pi's fuzzy matcher.
  *
  * Matches if all query characters appear in order (not necessarily
@@ -14,8 +14,8 @@
  *   score penalty.
  */
 
-#ifndef PITH_FUZZY_H
-#define PITH_FUZZY_H
+#ifndef PI_FUZZY_H
+#define PI_FUZZY_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -42,7 +42,7 @@ typedef struct {
  * @param text  Text to search within.
  * @return Match flag and score (0 when there is no match).
  */
-FuzzyMatch pith_fuzzy_match(const char *query, const char *text);
+FuzzyMatch pi_fuzzy_match(const char *query, const char *text);
 
 /**
  * @brief Filter and sort items by fuzzy match quality (best matches first).
@@ -60,7 +60,7 @@ FuzzyMatch pith_fuzzy_match(const char *query, const char *text);
  *                   it with free(). On failure or no matches it is set to NULL.
  * @return Number of matching items.
  */
-size_t pith_fuzzy_filter(const void *items, size_t item_count,
+size_t pi_fuzzy_filter(const void *items, size_t item_count,
                          const char *query,
                          const char *(*get_text)(const void *item),
                          const void ***out_items);
@@ -71,7 +71,7 @@ size_t pith_fuzzy_filter(const void *items, size_t item_count,
  * Exposed primarily for testing and reuse. Rewards consecutive matches and
  * word boundaries, penalizes gaps and later matches.
  */
-double pith_fuzzy_score_positions(const char *text_lower,
+double pi_fuzzy_score_positions(const char *text_lower,
                                   const int *positions,
                                   size_t num_positions);
 
@@ -79,4 +79,4 @@ double pith_fuzzy_score_positions(const char *text_lower,
 }
 #endif
 
-#endif /* PITH_FUZZY_H */
+#endif /* PI_FUZZY_H */

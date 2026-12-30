@@ -656,6 +656,7 @@ char *pi_shell_quote(const char *text) {
 }
 
 size_t pi_token_estimate(const char *text, size_t len) {
+    (void)text;
     return (len + 3) / 4;
 }
 

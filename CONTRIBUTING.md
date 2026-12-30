@@ -1,222 +1,36 @@
-# Contributing to Pith-C
+# Contributing
 
-Thank you for your interest in contributing to Pith-C! This document outlines the contribution process and guidelines.
+## Guidelines
 
-## Getting Started
+- Use C11 and keep code warning-free under the configured CMake flags.
+- Keep comments minimal and in English; code should explain itself.
+- Keep public headers under `include/pi/<package>/` and implementations under
+  `packages/<package>/src/`.
+- Respect ownership conventions: public functions document ownership by name
+  (`_new`, `_free`, `_copy`, `_get`), and callers free owned results.
+- Add unit tests for new package behavior and extend the Python CLI/provider
+  tests for user-visible changes.
+- Avoid introducing external C dependencies. Provider HTTP uses the `curl`
+  executable.
 
-### Development Environment
-
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/freezestudio/cpi.git
-   cd <project-directory>
-   ```
-
-2. **Set up your environment**
-   ```bash
-   # Install dependencies
-   # Ubuntu/Debian
-   sudo apt-get install cmake gcc libcurl4-openssl-dev pkg-config
-
-   # macOS
-   brew install cmake curl openssl pkg-config
-   ```
-
-3. **Create a development build**
-   ```bash
-   cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-   cmake --build build -j
-   ```
-
-## Code Style
-
-### C Coding Standards
-
-- **Standard**: C11 (use C23 when available)
-- **Style**: [clang-format](https://clang.llvm.org/docs/ClangFormat.html)
-- **Documentation**: Doxygen-style comments
-
-### Comment Style
-
-Use Doxygen-style comments for all public APIs:
-
-```c
-/**
- * @brief Function description
- *
- * @param param1 Description of parameter 1
- * @param param2 Description of parameter 2
- * @return return_type Description of return value
- * @retval 0 Description of success
- * @retval -1 Description of error
- */
-int my_function(int param1, const char *param2) {
-    // Implementation
-}
-```
-
-## Testing
-
-### Running Tests
+## Development workflow
 
 ```bash
-# Build tests
-cmake -S . -B build -DPITH_BUILD_TESTS=ON
-cmake --build build
-
-# Run all tests
-ctest --test-dir build
-
-# Run specific test
-ctest --test-dir build -R test_agent
-
-# Run with verbose output
-ctest --test-dir build -V
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DPI_ENABLE_SANITIZERS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-### Test Requirements
-
-- All tests must pass
-- New features should include tests
-- Tests should be deterministic
-- Use `pith_init()` and `pith_shutdown()` in tests
-
-### Test Structure
-
-```c
-/**
- * @test Test function name
- */
-static int test_function_name(void) {
-    /* Setup */
-    /* Execute */
-    /* Verify */
-    /* Cleanup */
-    
-    return 0;
-}
-
-/**
- * @brief Test runner
- */
-static int run_tests(void) {
-    int failures = 0;
-    failures += test_function_name();
-    return failures;
-}
-```
-
-## Making Changes
-
-### Bug Fixes
-
-1. Create an issue describing the bug
-2. Fork the repository
-3. Create a branch: `git checkout -b fix/issue-123`
-4. Make your changes
-5. Add/update tests
-6. Ensure all tests pass
-7. Submit a pull request
-
-### New Features
-
-1. Create an issue describing the feature
-2. Discuss implementation approach
-3. Create a branch: `git checkout -b feature/new-feature`
-4. Implement the feature
-5. Add tests
-6. Update documentation
-7. Ensure all tests pass
-8. Submit a pull request
-
-### Performance Improvements
-
-1. Profile first to identify bottlenecks
-2. Make targeted changes
-3. Add benchmarks if applicable
-4. Document performance characteristics
-
-## Code Review
-
-### Review Checklist
-
-- [ ] All tests pass
-- [ ] Code follows style guidelines
-- [ ] Comments are clear and accurate
-- [ ] No unnecessary dependencies
-- [ ] Error handling is complete
-- [ ] Memory management is correct
-- [ ] Platform compatibility maintained
-- [ ] Documentation is updated
-
-### Review Process
-
-1. Submit pull request
-2. Automatic CI runs (build, test)
-3. Maintainer review
-4. Discussion and feedback
-5. Final merge
-
-## Documentation
-
-### Updating API Documentation
-
-```markdown
-# Function Name
-
-@brief Short description
-
-@param parameter Description
-@return Return value description
-```
-
-### Updating Examples
-
-Add examples in the README.md for major features:
+Run an individual test:
 
 ```bash
-# Example command
-pith --option "prompt"
+ctest --test-dir build -R cli --output-on-failure
+python3 tests/test_provider_e2e.py ./build/pi
 ```
 
-### Adding New Commands
+## Submitting changes
 
-1. Update CLI reference
-2. Add example usage
-3. Document error conditions
-
-## Platform Compatibility
-
-### Cross-Platform Considerations
-
-- Use `pith_platform_*` functions for platform-specific operations
-- Test on at least one platform per category:
-  - Linux (GCC/Clang)
-  - macOS (Clang)
-  - Windows (MSVC)
-
-### Platform Detection
-
-```c
-#ifdef _WIN32
-    /* Windows-specific code */
-#else
-    /* POSIX-specific code */
-#endif
-```
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the MIT License.
-
-## Code of Conduct
-
-- Be respectful and constructive
-- Focus on technical discussions
-- Help others learn
-- Accept constructive criticism
-
-## Questions?
-
-- Open an issue for bugs or feature requests
-- Join the discussion on GitHub
+- Keep changes scoped and consistent with existing naming (`pi_*`).
+- Update `docs/cli.md`, `docs/api.md`, or `docs/pi-alignment.md` when behavior
+  or alignment notes change.
+- Verify Release, sanitizer, and warnings-as-errors builds before submitting.

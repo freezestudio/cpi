@@ -1,214 +1,38 @@
-# Pith-C: Pure C Implementation of Pith
+# Pi in C — Summary
 
-## Overview
+This repository is a pure C11 reimplementation of the
+[earendil-works/pi](https://github.com/earendil-works/pi) monorepo packages
+(excluding the separate `pi-chat` repository), aligned with Pi 1.12.0.
 
-Pith-C is a pure C implementation of the pi agent harness, with the [earendil-works/pi](https://github.com/earendil-works/pi) CLI/session behavior used as a compatibility reference. This project demonstrates how to port a complex application to pure C while maintaining functionality and portability.
+## Structure
 
-## Project Structure
+- `include/pi/` — public headers grouped by package
+- `packages/base` — ordered JSON, buffers, paths, processes, HTTP, utilities
+- `packages/schema` — JSON Schema validation
+- `packages/telemetry` — spans, traces, metrics, rendering
+- `packages/ai` — unified LLM API, model catalog, auth, providers, streaming
+- `packages/agent` — agent loop, tool calls, queues, retries, events
+- `packages/mcp` — MCP client, transports, tools/resources/prompts, config
+- `packages/tui` — terminal control, differential rendering, components, fuzzy search
+- `packages/codemode` — JavaScript script sandbox for tool orchestration
+- `packages/durable` — durable conversations, tasks, submissions, documents
+- `packages/env` — remote environment protocol, daemon, local/remote clients
+- `packages/chord` — document store, transactions, object host, facets
+- `packages/evals` — eval suite runner and JSON reports
+- `packages/coding-agent` — `pi` CLI, sessions, tools, resources, modes, subcommands
+- `tests/` — C unit tests, CLI tests, end-to-end mock provider tests
+- `docs/` — CLI, API, package, and alignment documentation
 
-```
-.
-├── README.md                    # Project documentation
-├── BUILDING.md                  # Build instructions
-├── CONTRIBUTING.md              # Contribution guidelines
-├── CHANGES.md                   # Change log
-├── NOTICE                       # License information
-├── CMakeLists.txt               # Build configuration
-├── .gitignore                   # Git ignore file
-│
-├── docs/                        # Documentation
-│   ├── api.md                   # API reference
-│   └── cli.md                   # CLI reference
-│
-├── include/pith/                # Public headers
-│   ├── base/json.h              # Ordered JSON API
-│   ├── pith.h                   # Main header
-│   ├── pith_error.h             # Error handling
-│   ├── pith_tool.h              # Tool system
-│   ├── pith_mcp.h               # MCP support
-│   ├── pith_provider.h          # LLM provider integration
-│   ├── pith_platform.h          # Platform abstraction
-│   └── pith_config.h            # Public configuration API
-│
-├── src/                         # Source code
-│   ├── base/json.c              # Ordered JSON implementation
-│   ├── main.c                   # Entry point
-│   ├── cli/main.c               # CLI commands
-│   └── lib/                     # Core library
-│       ├── pith.c               # Core implementation
-│       ├── pith_session.c       # Session management
-│       ├── pith_agent.c         # Agent loop
-│       ├── pith_tool.c          # Tool system
-│       ├── pith_config.c        # Configuration
-│       ├── pith_platform.c      # Platform layer
-│       ├── pith_mcp.c           # MCP support
-│       ├── pith_plugin.c        # Plugin system
-│       ├── pith_provider.c      # Provider HTTP + chat completions/tools
-│       └── pith_fuzzy.c         # Fuzzy matching
-│
-├── tests/                       # Unit and CLI tests
-│   ├── test_json.c
-│   ├── test_session.c
-│   ├── test_agent.c
-│   ├── test_tool.c
-│   ├── test_mcp.c
-│   ├── test_provider.c          # Offline provider unit tests
-│   ├── test_provider_e2e.py     # Local mock server end-to-end test
-│   ├── test_fuzzy.c
-│   ├── test_config.c
-│   └── test_cli.cmake
-│
-└── scripts/                     # Build and test scripts
-    ├── build.sh                 # Build script
-    └── test.sh                  # Test script
-```
+## Highlights
 
-## Key Features
-
-### 1. Pure C Implementation
-- C11 standard compliance
-- No C++ dependencies
-- Portable across platforms
-
-### 2. Cross-Platform Support
-- Linux (GCC 7+, Clang 3.3+)
-- macOS (Clang 3.3+)
-- Windows (MSVC 2017+)
-
-### 3. Core Functionality
-- Built-in tool execution (read, write, edit, bash, grep, find, ls)
-- Bash captures at most 16 MiB and displays a bounded tail (2000 lines/50 KiB)
-- Provider-backed agent execution supports OpenAI-compatible and Anthropic chat completions via the `curl` command (POSIX), including a non-streaming automatic tool-call loop with selected built-in tools; API keys come from the environment
-- Session management (append-only JSONL v3 trees, active-branch restore, forks)
-- Pi-style CLI options (`--print`, `--continue`, `--session`, `--fork`, and related flags)
-- Agent loop with state management, restored conversation turns, and toolCall/toolResult persistence
-- Fuzzy matching and filtering aligned with pi's `fuzzy.ts`
-- MCP support (stdio; HTTP requires libcurl)
-- Plugin system with signature verification
-- Configuration management
-
-### 4. Error Handling
-- Comprehensive error codes
-- Error context with file and line information
-- Thread-safe operations
-
-### 5. Testing
-- Unit tests for all modules
-- CI/CD integration support
-- Debug and release builds
-
-## Building
-
-### Quick Build
-
-```bash
-# Configure
-cmake -S . -B build
-
-# Build
-cmake --build build -j
-
-# Test
-ctest --test-dir build
-
-# Run
-./build/pith --version
-```
-
-### Platform-Specific
-
-**Linux:**
-```bash
-sudo apt-get install cmake gcc libcurl4-openssl-dev pkg-config
-cmake -S . -B build
-cmake --build build
-```
-
-**macOS:**
-```bash
-brew install cmake curl openssl pkg-config
-cmake -S . -B build
-cmake --build build
-```
-
-**Windows:**
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
-```
-
-## API Overview
-
-### Core Types
-
-```c
-typedef struct pith_session pith_session_t;
-typedef struct pith_agent pith_agent_t;
-typedef struct pith_tool_result pith_tool_result_t;
-typedef struct pith_mcp_server pith_mcp_server_t;
-typedef struct pith_config pith_config_t;
-```
-
-### Key Functions
-
-```c
-// Initialize
-int pith_init(void);
-void pith_shutdown(void);
-
-// Session
-pith_session_t *pith_session_new(const char *id, const char *title);
-void pith_session_free(pith_session_t *session);
-int pith_session_append(pith_session_t *session, const char *content);
-
-// Agent
-pith_agent_t *pith_agent_new(pith_session_t *session);
-int pith_agent_run(pith_agent_t *agent, const char *prompt);
-int pith_agent_get_response(const pith_agent_t *agent, char *output, size_t output_size, size_t *token_count);
-
-// Tools
-pith_tool_result_t *pith_tool_execute(pith_tool_type_t tool_type, const char *args);
-
-// MCP
-pith_mcp_server_t *pith_mcp_server_create(void);
-int pith_mcp_server_add_tool(pith_mcp_server_t *server, const char *name, const char *description, const char *parameters);
-```
-
-## Design Principles
-
-### 1. Simplicity
-- Minimal dependencies
-- Clear, readable code
-- Well-documented API
-
-### 2. Portability
-- Abstract platform-specific code
-- Standard C library functions
-- Portable file and string operations
-
-### 3. Extensibility
-- Plugin system for extensions
-- MCP for external integrations
-- Modular architecture
-
-### 4. Safety
-- Error checking on all operations
-- Memory management helpers
-- Thread-safe primitives
-
-## Resources
-
-- [Original pith repository](https://github.com/freezestudio/pith)
-- [C11 Standard](https://en.cppreference.com/w/c/standard)
-- [CMake Guide](https://cmake.org/documentation/)
-- [libcurl Documentation](https://curl.se/libcurl/)
-
-## License
-
-MIT License. See [NOTICE](NOTICE) for original pith MIT declaration.
-
----
-
-**Created**: 2024
-**Author**: Freezestudio
-**Version**: 0.1.0
+- Ordered JSON with deep copy/equality and JSON file helpers.
+- JSONL v3 sessions with tree entries, compaction, context edits, branch
+  summaries, fork/clone, migration, discovery, and HTML export.
+- OpenAI-compatible completions, OpenAI Responses, Anthropic Messages, and
+  Google Generative AI provider support with SSE parsing and tool calls.
+- Built-in tools: read, write, edit, bash, powershell, grep, find, ls,
+  codemode, tool_search with Pi-compatible limits and selection rules.
+- Print, JSON event-stream, RPC JSONL, and interactive terminal modes.
+- MCP stdio/HTTP client integrated as `mcp__server__tool` tools.
+- Package, auth, and MCP subcommands plus direct tool execution.
+- All documentation and source comments are in English.

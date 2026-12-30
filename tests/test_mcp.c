@@ -1,176 +1,55 @@
-/**
- * @file test_mcp.c
- * @brief MCP tests
- */
-
-#include "pith/pith_mcp.h"
-
+#include "pi/mcp/pi_mcp.h"
+#include "pi/base/pi_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ============================================================================
- * Test Functions
- * ============================================================================ */
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
-static int test_mcp_server_create(void) {
-    pith_mcp_server_t *server = pith_mcp_server_create();
-    
-    if (server == NULL) {
-        fprintf(stderr, "FAIL: Failed to create MCP server\n");
-        return 1;
-    }
-    
-    printf("PASS: MCP server created successfully\n");
-    
-    pith_mcp_server_free(server);
+int main(void) {
+    char temp[] = "/tmp/opencode/pi-mcp-XXXXXX";
+    if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
+    char *path = pi_path_join(temp, "mcp.json");
+    pi_json *config = pi_mcp_config_load(path);
+    pi_json *args = pi_json_new_array();
+    pi_json_array_push_cstr(args, MCP_SERVER_SCRIPT);
+    pi_json *env = pi_json_new_object();
+    CHECK(pi_mcp_config_add_stdio(config, "demo", "python3", args, env, NULL) == 0, "add server");
+    pi_json_free(args);
+    pi_json_free(env);
+    CHECK(pi_mcp_config_save(path, config) == 0, "save config");
+    pi_json_free(config);
+    pi_json *reloaded = pi_mcp_config_load(path);
+    pi_json *servers = pi_json_object_get(reloaded, "mcpServers");
+    CHECK(servers != NULL && pi_json_has(servers, "demo"), "reloaded config");
+    pi_mcp_config_remove(reloaded, "demo");
+    pi_json_free(reloaded);
+    free(path);
+    args = pi_json_new_array();
+    pi_json_array_push_cstr(args, MCP_SERVER_SCRIPT);
+    pi_mcp_client_t *client = pi_mcp_client_new_stdio("demo", "python3", args, NULL, NULL);
+    pi_json_free(args);
+    char *error = NULL;
+    CHECK(pi_mcp_client_initialize(client, &error) == 0, "initialize");
+    pi_json *tools = NULL;
+    CHECK(pi_mcp_client_list_tools(client, &tools, &error) == 0 && pi_json_array_count(tools) == 1, "list tools");
+    const pi_json *tool = pi_json_array_get(tools, 0);
+    CHECK(strcmp(pi_json_value_string(tool, "name", ""), "echo") == 0, "tool name");
+    pi_json *call_args = pi_json_new_object();
+    pi_json_object_set_cstr(call_args, "text", "hello");
+    pi_json *result = NULL;
+    CHECK(pi_mcp_client_call_tool(client, "echo", call_args, &result, &error) == 0, "call tool");
+    pi_json *content = pi_json_object_get(result, "content");
+    CHECK(content != NULL && pi_json_array_count(content) == 1 && strstr(pi_json_value_string(pi_json_array_get(content, 0), "text", ""), "ECHO:hello") != NULL, "tool result");
+    pi_json_free(call_args);
+    pi_json_free(result);
+    pi_json_free(tools);
+    pi_mcp_client_free(client);
+    free(error);
+    char *full = pi_mcp_tool_full_name("demo", "echo");
+    CHECK(strcmp(full, "mcp__demo__echo") == 0, "tool full name");
+    free(full);
+    pi_remove_tree(temp);
+    printf("mcp tests passed\n");
     return 0;
-}
-
-static int test_mcp_server_add_tool(void) {
-    pith_mcp_server_t *server = pith_mcp_server_create();
-    
-    if (server == NULL) {
-        fprintf(stderr, "FAIL: Failed to create MCP server\n");
-        return 1;
-    }
-    
-    int ret = pith_mcp_server_add_tool(
-        server,
-        "test_tool",
-        "A test tool",
-        "{\"arg1\": \"string\"}");
-    
-    if (ret != PITH_OK) {
-        fprintf(stderr, "FAIL: Failed to add tool\n");
-        pith_mcp_server_free(server);
-        return 1;
-    }
-    
-    printf("PASS: Tool added successfully\n");
-    
-    pith_mcp_server_free(server);
-    return 0;
-}
-
-static int test_mcp_server_list_tools(void) {
-    pith_mcp_server_t *server = pith_mcp_server_create();
-    
-    if (server == NULL) {
-        fprintf(stderr, "FAIL: Failed to create MCP server\n");
-        return 1;
-    }
-    
-    /* Add some tools */
-    pith_mcp_server_add_tool(server, "tool1", "Tool 1", "{}");
-    pith_mcp_server_add_tool(server, "tool2", "Tool 2", "{}");
-    pith_mcp_server_add_tool(server, "tool3", "Tool 3", "{}");
-    
-    char names[1024];
-    size_t count = 0;
-    
-    int ret = pith_mcp_server_list_tools(server, names, sizeof(names), &count);
-    
-    if (ret != PITH_OK) {
-        fprintf(stderr, "FAIL: Failed to list tools\n");
-        pith_mcp_server_free(server);
-        return 1;
-    }
-    
-    printf("PASS: Listed %zu tools\n", count);
-    
-    pith_mcp_server_free(server);
-    return 0;
-}
-
-static int test_mcp_server_add_resource(void) {
-    pith_mcp_server_t *server = pith_mcp_server_create();
-    
-    if (server == NULL) {
-        fprintf(stderr, "FAIL: Failed to create MCP server\n");
-        return 1;
-    }
-    
-    int ret = pith_mcp_server_add_resource(
-        server,
-        "file:///test.txt",
-        "test.txt",
-        "A test file");
-    
-    if (ret != PITH_OK) {
-        fprintf(stderr, "FAIL: Failed to add resource\n");
-        pith_mcp_server_free(server);
-        return 1;
-    }
-    
-    printf("PASS: Resource added successfully\n");
-    
-    pith_mcp_server_free(server);
-    return 0;
-}
-
-static int test_mcp_server_add_prompt(void) {
-    pith_mcp_server_t *server = pith_mcp_server_create();
-    
-    if (server == NULL) {
-        fprintf(stderr, "FAIL: Failed to create MCP server\n");
-        return 1;
-    }
-    
-    int ret = pith_mcp_server_add_prompt(
-        server,
-        "test_prompt",
-        "A test prompt");
-    
-    if (ret != PITH_OK) {
-        fprintf(stderr, "FAIL: Failed to add prompt\n");
-        pith_mcp_server_free(server);
-        return 1;
-    }
-    
-    printf("PASS: Prompt added successfully\n");
-    
-    pith_mcp_server_free(server);
-    return 0;
-}
-
-/* ============================================================================
- * Test Runner
- * ============================================================================ */
-
-static int run_tests(void) {
-    int failures = 0;
-    
-    printf("Running MCP tests...\n\n");
-    
-    failures += test_mcp_server_create();
-    failures += test_mcp_server_add_tool();
-    failures += test_mcp_server_list_tools();
-    failures += test_mcp_server_add_resource();
-    failures += test_mcp_server_add_prompt();
-    
-    printf("\n");
-    if (failures == 0) {
-        printf("All MCP tests passed!\n");
-    } else {
-        printf("%d MCP test(s) failed!\n", failures);
-    }
-    
-    return failures;
-}
-
-/* ============================================================================
- * Main
- * ============================================================================ */
-
-int main(int argc, char *argv[]) {
-    (void)argc;
-    (void)argv;
-    
-    pith_init();
-    
-    int ret = run_tests();
-    
-    pith_shutdown();
-    return ret;
 }

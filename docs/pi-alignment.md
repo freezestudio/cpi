@@ -1,32 +1,64 @@
-# Pi alignment
+# Pi Alignment Notes
 
-The reference used for this comparison is Pi **1.12.0** (the local installation under
-`@earendil-works/pi-coding-agent`) and its `docs/cli.md`, `docs/session-format.md`,
-and session-manager source. The C project intentionally retains its public C API
-and direct `tool` command. The implemented alignment covers positional-prompt
-provider execution, `mode` parsing, session-option validation, working-directory
-selection, fuzzy matching, and a non-streaming provider tool-call loop. Complete
-streaming events, JSON/RPC protocols, context projection, MCP/plugins, and the TUI
-remain outside this scope.
+Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
+`earendil-works/pi-chat` is intentionally excluded).
 
-## Implemented alignment
+## Package coverage
 
-| Area | Pi behavior | C implementation |
-| --- | --- | --- |
-| Prompt arguments | The first positional message is combined with `@file` and trimmed redirected stdin; later positional messages are separate print-mode prompts | Implemented with raw text `@file` content and join-only initial text; later messages run sequentially and only the final response is printed. Image inputs and Pi's `<file name="...">` wrapping are not implemented |
-| One-shot output | `--print` runs non-interactive agent mode | Implemented; a positional prompt without a provider exits with a configuration error. The public C API retains its legacy placeholder for compatibility |
-| Output modes | `--mode text`, `--mode json`, and `--mode rpc` are parsed by Pi | `text` and `json` are accepted with the C CLI's simplified output; `rpc` reports that it is unavailable |
-| Directory resolution | Relative agent/session directories are anchored to the invocation cwd; `~`, `~/`, and dot segments are normalized | Resolved before `--cwd` or a restored session changes cwd |
-| Session continuation | `--continue` resumes the newest session for the current directory | Implemented; selects by descending file mtime, filters custom directories by header cwd, creates a session if none exists, and keeps the target directory |
-| Session selection | `--resume`, `--session`, `--session-id`, `--name` | `--resume` falls back to newest-session continuation because the picker is unavailable; restored sessions use their recorded `cwd`. ID lookup searches local sessions first, then default-storage project directories globally; missing IDs and malformed explicit files are errors, while a missing explicit path creates a session at that path |
-| Forking | `--fork` copies all stored non-header entries into the target directory | Implemented in stored order, including abandoned branches, with `parentSession` metadata and target-`cwd` handling |
-| Storage | Append-only JSONL v3 entries linked by `id`/`parentId` | Implemented with active-branch reconstruction, escaped JSON strings, session headers, and `session_info` entries |
-| Agent context | Typed user/assistant messages and system prompts | Implemented for persisted sessions and restored turns |
-| Tool invocation | Direct built-in tools with selection and permission restrictions | Existing behavior preserved; CLI selection cannot bypass disabled config permissions |
-| Provider tool loop | OpenAI `tool_calls` / Anthropic `tool_use` execute tools and feed `tool` / `tool_result` messages back until a final text response | Implemented non-streaming; enabled tools are sent as OpenAI functions / Anthropic tools, selected by the same CLI/config/permission mask as direct tools |
-| Tool-call persistence | Assistant toolCall blocks and toolResult entries are stored in JSONL v3 and restored into later turns | Implemented for save/load, continue/resume/session restore, and fork |
-| Fuzzy matching | TUI model/session fuzzy search scores anchors, swapped alpha-numeric tokens, word boundaries, and token filters | Implemented in `pith_fuzzy_*` with tests ported from Pi's `fuzzy.ts` |
+| Pi package | Status in this repository |
+| --- | --- |
+| `@earendil-works/pi-schema` | JSON Schema validator with drafts 7/2020-12 keywords, `$ref`, formats, and JSON Pointer errors |
+| `@earendil-works/pi-telemetry` | Spans/traces/events/links/metrics store, query helpers, renderer |
+| `@earendil-works/pi-ai` | Built-in model catalog + `models.json`, auth resolution, OpenAI completions/responses, Anthropic messages, Google generative AI, streaming SSE and JSON parsing, tool calls, reasoning/thinking, images, cost calculation |
+| `@earendil-works/pi-agent-core` | Agent loop, streaming deltas, tool execution, steering/follow-up queues, queue modes, retries, abort, finalized messages |
+| `@earendil-works/pi-mcp` | JSON-RPC MCP client over stdio and streamable HTTP, initialize/list/call tools, resources, prompts, config editing |
+| `@earendil-works/pi-tui` | Raw terminal, alternate screen, differential screen flush, key parsing, input/editor/select/scroll/loader components, themes, markdown, syntax highlighting, fuzzy matcher |
+| `@earendil-works/pi-codemode` | JavaScript subset sandbox with injected `tools`, text/image/console output, `store`/`load`, `Promise.allSettled`, discovery helpers, output/time limits |
+| `@earendil-works/pi-durable` | Append-only JSONL commits, conversations/forks, entries, submissions with request IDs, tasks with checkpoints/attempts, documents, usage totals, compaction, observers |
+| `@earendil-works/pi-env` | Framed protocol, `pi-env` daemon, sync line, local and remote environments, file operations, listFiles, exec streaming, SSH connection helper |
+| `@earendil-works/chord` | JSON document store with pointer operations, transactions/conflicts/watchers, typed object host with factories/methods/refs, facets/reload |
+| `@earendil-works/pi-evals` | Suite runner with cases/variants/repetitions, scoring, lift, JSON report |
+| `@earendil-works/pi-coding-agent` | CLI, settings/trust, sessions JSONL v3, context/resources/skills/templates, tools, providers, print/JSON/RPC/interactive modes, MCP integration, package/auth/MCP subcommands |
 
-The default session directory follows Pi's `--<cwd-path>--` naming convention and
-session files use `<timestamp>_<session-id>.jsonl`. The implementation uses ordered
-JSON objects rather than parsing JSON with substring searches.
+## CLI alignment highlights
+
+- Argument parsing covers Pi 1.12 options, short aliases (`-nt`, `-nbt`,
+  `-xt`, `-ne`, `-ns`, `-np`, `-nc`, `-na`, etc.), validation rules, and
+  session-option conflicts.
+- `@file` text/image processing, trimmed piped stdin, first-message
+  concatenation, and additional print-mode messages are implemented.
+- Model selection supports `provider/id`, fuzzy matching, `:thinking` suffixes,
+  `--thinking`, custom `models.json`, `PITH_BASE_URL`, and auth resolution from
+  environment, `auth.json`, and `models.json`.
+- Session files are JSONL v3 with complete entry types, tree reconstruction,
+  compaction-aware context building, context edits, branch summaries, custom
+  messages, labels, model/thinking changes, usage entries, migration of v1/v2,
+  forking/cloning, discovery by path/ID/prefix, and HTML export.
+- JSON mode emits session headers and complete agent/tool/compaction events.
+- RPC mode implements the documented command set, JSONL framing, response
+  correlation, parse errors, and streaming session events.
+- Built-in tools implement Pi's truncation limits (2000 lines / 50KB), tail
+  truncation for bash with temp-file saving, exact unique edit replacements
+  against original content, `.gitignore`-aware grep/find, ls formatting, image
+  reads, codemode, and `tool_search`.
+- MCP servers configured in `mcp.json` are connected at startup and exposed as
+  `mcp__server__tool` with selection/exclusion filtering.
+- Interactive mode provides a minimal fullscreen terminal view with editor,
+  transcript, status, slash commands, and prompt execution.
+
+## Known differences
+
+- The codemode runtime is a compact C JavaScript subset interpreter, not
+  QuickJS/WASM; advanced JavaScript features and the external `models.*` APIs
+  are limited.
+- Microsoft Bedrock, Google Vertex, Azure-native, and Mistral-native wire APIs
+  are not separately implemented; cloud payloads can target supported APIs
+  through `models.json`.
+- In-process TypeScript extension loading is not supported; built-in extension
+  flags and resource discovery are tracked, while custom extensions are
+  recorded rather than executed as JavaScript modules.
+- RPC prompt handling is synchronous: commands are processed sequentially after
+  each prompt finishes rather than concurrently with an active stream.
+- The interactive session picker and cross-project fork prompts are simplified.
+- TUI markdown/syntax highlighting and chord HTTP/plugin surfaces are compact
+  implementations focused on core behavior.

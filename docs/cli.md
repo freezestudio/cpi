@@ -1,116 +1,220 @@
-# Pith-C CLI reference
+# Pi C CLI Reference
 
-The root build produces `cpi`. The C core supports direct built-in tool execution, configuration/tool-selection options, provider-backed agent execution for positional prompts (including a non-streaming tool-call loop), and Pi-style JSONL v3 session persistence. MCP command execution, streaming responses, and the interactive TUI remain placeholders. A positional prompt without a configured provider exits with a configuration diagnostic; the public C API and the no-argument placeholder REPL retain their legacy behavior.
+The build produces `pi` (and its compatibility alias `pith`), plus `pi-env` for
+the remote environment daemon. The CLI follows the Pi 1.12 command-line
+interface, with a pure C implementation and a direct `tool` compatibility
+command.
 
 ## Usage
 
 ```text
-cpi [options] [prompt]
-cpi [options] tool NAME [JSON_ARGS]
+pi [options] [--] [@files...] [messages...]
+pi install <source> [--local]
+pi remove <source> [--local]
+pi uninstall <source> [--local]
+pi update [target] [options]
+pi list [--local]
+pi config [--local]
+pi auth <login|logout|check|print-api-key|print-bearer-token> [options]
+pi mcp <add|remove|list|login|logout> [options]
+pi tool <name> [JSON_ARGS]
 ```
 
-`tool` accepts `read`, `write`, `edit`, `bash`, `grep`, `find`, and `ls`, subject to the active tool selection. Arguments are normally a JSON object, for example:
+When stdin or stdout is not a terminal, or `--print` is supplied, Pi runs in
+print mode. On a terminal, Pi starts the interactive terminal view unless
+`--mode json` or `--mode rpc` is selected. `--mode text` keeps interactive
+behavior on terminals and uses text output when redirected.
 
-```sh
-cpi tool read '{"path":"README.md"}'
-cpi tool bash '{"command":"printf hello","timeout":5}'
-cpi --cwd /tmp tool ls '{}'
-```
+## Input and output options
 
-Legacy raw-string arguments remain available for applicable tools. Direct tool commands return `0` on success, `1` on an error/disabled tool, and `2` on timeout. `--print-json` emits a JSON object containing `status`, `output`, `error`, and `duration_ms`.
-
-## Options
-
-| Option | Meaning |
+| Option | Behavior |
 | --- | --- |
+| `-p`, `--print` | Run supplied prompts, print the final assistant text, and exit |
+| `--mode text` | Select text output |
+| `--mode json` | Emit a session header followed by JSONL agent events and exit |
+| `--mode rpc` | Read JSONL commands on stdin and write responses and events on stdout |
+| `--export <input> [output]` | Export a session JSONL file to HTML and exit |
+| `--list-models [search]` | List available models, optionally filtered by fuzzy search |
 | `-h`, `--help` | Show help |
-| `-v`, `-V`, `--version` | Show `pith-c version 1.0.0` |
-| `-p`, `--print` | Run the supplied positional prompt once and print the provider response; without a provider, report the missing configuration |
-| `-m NAME`, `--model NAME` | Set the configuration model |
-| `-P NAME`, `--provider NAME` | Set the configuration provider; when supplied on the CLI, `--model` is required |
-| `-a` | Approval compatibility option; currently a no-op |
-| `--agent-dir DIR` | Set the configuration agent directory |
-| `--cwd DIR` | Change the working directory for this invocation |
-| `-t LIST`, `--tools LIST` | Select tools; see the selection rules below |
-| `-e LIST`, `-xt LIST`, `--exclude-tools LIST` | Exclude tools/patterns |
-| `-n NAME`, `--name NAME` | Set the session name |
-| `-nt`, `--no-tools` | Disable all built-in tools |
-| `-nbt`, `--no-builtin-tools` | Disable built-in tools; MCP is unaffected |
-| `-j`, `--print-json` | Use JSON output for supported results |
-| `-d`, `--debug` | Enable debug logging |
-| `-C PATH`, `--config PATH` | Load a specified configuration file |
-| `-F PATH`, `--config-file PATH` | Alias for `--config` |
-| `-c`, `--continue` | Resume the newest session for the current directory; create one if none exists |
-| `-r`, `--resume` | Resume a session in its recorded working directory; the interactive picker is unavailable, so this C CLI falls back to the newest session |
-| `--session PATH_OR_ID` | Load a session by path or ID and use its recorded working directory; path-like arguments, including bare `.jsonl` names, resolve against the invocation cwd. Missing IDs are errors; a missing explicit path creates a new session there |
-| `--session-id ID` | Open the current directory's existing session with this ID, or create it otherwise; IDs start/end with an alphanumeric character and may contain letters, numbers, `.`, `_`, and `-` |
-| `--fork SOURCE` | Copy all stored non-header entries, including abandoned branches, into a new session in the target working directory |
-| `--session-dir DIR` | Select the session storage directory |
-| `--api-key KEY` | Set the provider API key for this invocation |
-| `--no-session` | Keep the conversation only in memory and do not create a session directory |
-| `--system-prompt TEXT` | Set the agent system prompt |
-| `--append-system-prompt TEXT` | Append a system-prompt section |
-| `--mode text` | Accept Pi's text mode; the interactive TUI is still unavailable |
-| `--mode json` | Emit the C CLI's JSON result, not Pi's complete JSONL event stream |
-| `--mode rpc` | Rejected because the C core does not implement RPC |
-| `--no-mcp`, `--no-context-files`, `--approve`, `--no-approve`, `--offline` | Accepted for CLI compatibility; the corresponding features are not fully implemented |
+| `-v`, `-V`, `--version` | Show the version |
 
-The multi-character aliases `-nt`, `-nbt`, and `-xt` are normalized to their long options. `-xt` still requires a list argument. The old short `-c` cwd spelling is not retained because Pi assigns it to `--continue`; use `--cwd` for that setting.
+`@path` arguments attach text files as `<file name="...">...</file>` or images
+as image content blocks. Piped stdin is trimmed and prepended to the first
+prompt. The first ordinary message is combined with stdin and `@file` content
+without an inserted separator; later messages run as additional print-mode
+prompts and only the final answer is printed in text mode. In RPC mode `@file`
+arguments are rejected.
 
-Relative `--agent-dir` and `--session-dir` values, including values from the environment or settings file, are resolved against the invocation cwd before `--cwd` or a restored session changes the process cwd. `~`, `~/`, and `.`/`..` path segments are normalized without requiring the target to exist. The settings file supports `agent_dir`, `cwd`, and `session_dir` string fields; `session_dir` is preserved by config load/save round trips.
+## Model options
 
-Session-option constraints match the Pi CLI: `--fork` cannot be combined with `--session`, `--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined with `--session`, `--continue`, or `--resume`. An explicit `--session` takes precedence over `--continue` and `--resume`, matching Pi. These checks happen before provider execution. Direct `tool` commands remain separate from positional-prompt provider execution.
+| Option | Behavior |
+| --- | --- |
+| `--provider <name>` | Restrict lookup to one provider; requires `--model` |
+| `--model <pattern>` | Model ID or fuzzy pattern, with optional `:thinking` suffix |
+| `--api-key <key>` | Per-process API key override; requires `--model` or `--models` |
+| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `--models <patterns>` | Comma-separated model scope for provider selection |
+| `--list-models [search]` | List models from built-ins and `models.json` |
 
-## Sessions and Pi compatibility
+Model lookup checks `models.json` additions and overrides under the agent
+directory. `provider/id` syntax is accepted. Unknown providers or models can be
+used with a custom `baseUrl` and `api` in `models.json`, or through
+`PITH_BASE_URL` with a compatible endpoint. `PITH_BASE_URL` overrides the base
+URL of a selected model.
 
-Sessions are append-only JSONL files with a v3 session header and `id`/`parentId` entry links. The active branch is reconstructed from the stored leaf; messages are stored as typed user/assistant/toolResult entries, assistant tool calls use `toolCall` content blocks, and tool results store `toolCallId`, `toolName`, `isError`, and text blocks. Session files default to `~/.pi/agent/sessions/--<cwd-path>--/`, using Pi's path sanitization and `<timestamp>_<session-id>.jsonl` names.
+## Session options
 
-The CLI supports positional prompts, `--print`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--name`, `--session-dir`, and `--no-session`. New sessions are saved after agent turns; continued sessions restore the active conversation before the next request. Forking copies every stored non-header entry in file order and records `parentSession` in the fork header. The first ordinary positional argument is combined with file/stdin content as the initial prompt; each later ordinary argument is run as a separate prompt, with only the final response printed in text print mode.
+| Option | Behavior |
+| --- | --- |
+| `-c`, `--continue` | Resume the newest session for the current directory |
+| `-r`, `--resume` | Resume the newest session (no interactive picker in this build) |
+| `--session <path\|id>` | Open a session by path or full/partial ID; path-like values resolve against the invocation cwd |
+| `--session-id <id>` | Open the current directory's session with this ID or create it; IDs use letters, digits, `.`, `_`, and `-` |
+| `--fork <path\|id>` | Copy all stored non-header entries into a new session in the target cwd |
+| `--session-dir <dir>` | Override session storage directory |
+| `--agent-dir <dir>` | Override agent config directory (default `~/.pi/agent`) |
+| `--no-session` | Use an in-memory session without creating files |
+| `-n`, `--name <name>` | Set the session display name |
 
-Working-directory behavior follows Pi's session rules: `--continue` selects the newest matching session by file mtime, filtering custom session directories by the target cwd's header entry; `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. Exact session IDs take priority over prefix matches. `--session` and `--fork` search local sessions first and then, for default storage, immediate project directories under the agent directory's `sessions` directory. A missing ID is an error; a nonexistent explicit path is opened as a new session at that path, and a nonempty malformed explicit file is rejected without modification. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the selected working directory. Redirected stdin is trimmed; trimmed stdin, text `@file` content, and the first ordinary prompt are concatenated without an inserted newline or other delimiter. `--no-session` does not create the selected session directory. The interactive resume picker and cross-project fork confirmation are not implemented.
+Constraints match Pi: `--fork` cannot be combined with `--session`,
+`--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined
+with `--session`, `--continue`, or `--resume`. An explicit `--session` takes
+precedence over continuation and resume flags.
 
-This is not yet a complete Pi implementation: there is no interactive TUI/session picker, streaming event loop, compaction/context-edit projection, full MCP transport, or Pi RPC/event protocol. The remaining differences are listed in [Pi alignment](pi-alignment.md).
+Session files are append-only JSONL v3 files stored by default at
+`~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl`. They
+contain a session header followed by tree entries with `id`/`parentId`. The
+active branch is reconstructed from the leaf; compaction, context edits, branch
+summaries, custom messages, labels, model changes, thinking level changes,
+session names, and usage are supported.
 
-## Provider-backed agent execution
+## Tool options
 
-A positional prompt is always a model request in this CLI. It is sent to the configured provider when `provider` and `model` are set (via `--provider`/`--model` or a settings file). With `--print`, the provider response is printed once and the process exits. Without a configured provider, the command exits with `No provider configured; use --provider NAME` instead of printing a local placeholder or echoing the prompt. Direct `tool` commands do not use this provider path.
+| Option | Behavior |
+| --- | --- |
+| `-t`, `--tools <list>` | Replace selection with plain names/patterns, or modify defaults with only `+name`/`-name` entries |
+| `-xt`, `--exclude-tools <list>` | Disable matching tools/patterns after all other selection |
+| `-nbt`, `--no-builtin-tools` | Disable built-in tools |
+| `-nt`, `--no-tools` | Disable all tools, including MCP |
+| `--no-mcp` | Disable built-in MCP support for this run |
 
-```sh
-export OPENAI_API_KEY=...
-cpi --provider openai --model gpt-4o "hello"
-cpi --provider anthropic --model claude-sonnet-4-5 "hello"
-# OpenAI-compatible endpoint or local mock:
-PITH_BASE_URL=http://127.0.0.1:8080/v1 cpi --provider myapi --model mymodel "hello"
-cpi --provider openai --model test-model --print-json "hello"
+Default enabled tools are `read`, `bash`, `edit`, and `write`. `grep`, `find`,
+`ls`, `powershell`, `codemode`, and `tool_search` are available by selection.
+Plain `--tools` names reset the selection; mixing plain names with `+`/`-`
+entries is an error. Settings `defaultTools` supports plain replacement lists
+and signed modifications inherited from user settings.
+
+## Resource options
+
+| Option | Behavior |
+| --- | --- |
+| `-e`, `--extension <path>` | Load an extension file/directory or `builtin:<name>` (repeatable) |
+| `-ne`, `--no-extensions` | Disable discovered, configured, and built-in extensions; explicit `-e` paths still load |
+| `--skill <path>` | Load a skill file/directory (repeatable) |
+| `-ns`, `--no-skills` | Disable discovered/configured skills; explicit `--skill` still loads |
+| `--prompt-template <path>` | Load a prompt template file/directory (repeatable) |
+| `-np`, `--no-prompt-templates` | Disable discovered templates; explicit paths still load |
+| `--theme <path>` | Load a theme path |
+| `--use-theme <name[/name]>` | Select an initial theme |
+| `--no-themes` | Disable discovered/configured themes |
+| `-nc`, `--no-context-files` | Disable `AGENTS.md`/`CLAUDE.md` discovery |
+
+Built-in extensions are `builtin:mcp`, `builtin:codemode`, and
+`builtin:tool-search`. Settings entries can disable them with `-builtin:<name>`.
+
+## Prompt and process options
+
+| Option | Behavior |
+| --- | --- |
+| `--system-prompt <text\|path>` | Replace the default system prompt |
+| `--append-system-prompt <text\|path>` | Append to the system prompt (repeatable) |
+| `--tui-mode <fullscreen\|regular>` | Select terminal UI mode |
+| `--verbose` | Show startup diagnostics |
+| `-a`, `--approve` | Trust project-local configuration and resources for this process |
+| `-na`, `--no-approve` | Ignore project-local configuration and resources |
+| `--offline` | Disable automatic network activity (`PI_OFFLINE=1`) |
+| `-d`, `--debug` | Enable debug diagnostics |
+| `--cwd <dir>` | Set the working directory for this invocation |
+| `-C`, `--config <path>` | Load an explicit settings file |
+| `-F`, `--config-file <path>` | Alias for `--config` |
+
+## Output modes
+
+**JSON mode** emits one compact JSON object per line. The first record is the
+session header. Subsequent records include `agent_start`, `turn_start`,
+`message_start`, `message_update`, `message_end`, `tool_execution_start`,
+`tool_execution_end`, `turn_end`, `agent_end`, `agent_settled`,
+`auto_retry_start`, `auto_retry_end`, `compaction_start`, and `compaction_end`.
+`message_update` records carry `usage` and `assistantMessageEvent` deltas.
+
+**RPC mode** reads one JSON command per line and returns `response` records
+correlated by optional `id`, while streaming session events on stdout. Supported
+commands include:
+
+- Prompting: `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`
+- Session: `new_session`, `switch_session`, `clone`, `fork`,
+  `get_fork_messages`, `get_entries`, `get_tree`, `set_session_name`,
+  `get_state`, `get_messages`, `get_session_stats`, `get_last_assistant_text`,
+  `get_commands`
+- Models and reasoning: `set_model`, `cycle_model`,
+  `get_available_models`, `set_thinking_level`, `cycle_thinking_level`,
+  `get_available_thinking_levels`
+- Queue and compaction: `set_steering_mode`, `set_follow_up_mode`,
+  `compact`, `set_auto_compaction`, `set_retry`, `abort_retry`
+- Shell: `bash`, `abort_bash`
+- Export: `export_html`
+
+Malformed JSON produces a `parse` error response. Unknown commands return a
+failed response with an error message.
+
+## Subcommands
+
+Package management:
+
+```bash
+pi install npm:@scope/package
+pi install ./local-package --local
+pi remove <source> [--local]
+pi list [--local]
+pi config [--local]
+pi update [--extensions|--models|--all]
 ```
 
-API keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`. `PITH_BASE_URL` overrides the default endpoint. The agent sends the default system prompt, conversation turns, and enabled built-in tool definitions, executes returned tool calls (persisting `toolCall`/`toolResult` session messages), and repeats until a final text response. Responses are non-streaming. Without an API key the command fails with a diagnostic instead of silently using the placeholder response.
+Credential management:
 
-## Tool selection
-
-The built-in defaults are `read`, `write`, `edit`, and `bash`. Selection is applied in this order: settings-file `defaultTools`, CLI `--tools`, CLI exclusions, configuration permission masks, and finally `--no-tools`/`--no-builtin-tools`.
-
-- A plain CLI list such as `--tools read,grep` replaces the selection.
-- `*` wildcards are supported in plain CLI names and exclusion patterns.
-- A signed-only CLI list such as `--tools +grep,-bash` modifies the inherited selection. Signed entries require exact built-in names.
-- Plain and signed entries cannot be mixed in one CLI `--tools` list.
-- An empty `--tools` value clears the selection. Unknown signed names are ignored.
-- Exclusion lists use names/patterns, not signed operations.
-
-The configuration permission fields (`tool_execution`, `read_only_mode`, `allow_write`, `allow_edit`, `allow_bash`, `allow_grep`, `allow_find`, and `allow_ls`) can only restrict tools; CLI selections cannot bypass them.
-
-### `defaultTools` in the settings file
-
-`defaultTools` uses upstream-style exact names rather than CLI wildcard matching:
-
-```json
-{
-  "defaultTools": ["read", "+grep"]
-}
+```bash
+pi auth login openai --api-key
+pi auth logout openai
+pi auth check --provider openai [--json] [--credentials]
+pi auth print-api-key --provider openai
+pi auth print-bearer-token --provider openai [--min-expiry 30m]
 ```
 
-Plain entries replace the defaults; signed-only entries modify the inherited selection. An empty array or a non-array value produces an empty selection. Non-string array entries and unknown signed names are ignored. Settings files may mix plain and signed entries.
+`auth check` prints `ready`, `not_ready`, or `invalid` with exit status `0`,
+`1`, or `2`. Credentials are stored in `<agent-dir>/auth.json` with mode 0600.
 
-## Dependencies and limitations
+MCP management:
 
-`grep` requires `rg` on `PATH`; `find` requires `fd` on `PATH`. They are runtime dependencies, not portable guarantees. Bash uses `/bin/bash`, then `bash` on `PATH`, then `sh` on POSIX systems. Provider HTTP POSTs use the `curl` command line tool on POSIX systems (arguments are passed via `exec`, not a shell); the Windows transport currently reports an error. libcurl/OpenSSL headers are not required for provider requests.
+```bash
+pi mcp add demo -- python3 server.py
+pi mcp add remote --url https://example.com/mcp --header "Authorization: Bearer x"
+pi mcp list [--json]
+pi mcp remove demo
+pi mcp login|logout demo
+```
+
+Server definitions are stored in `<agent-dir>/mcp.json`, or `.pi/mcp.json` with
+`--local`. During agent runs, enabled stdio and HTTP servers are initialized at
+startup and their tools are exposed as `mcp__<server>__<tool>` subject to tool
+selection and exclusion rules.
+
+Direct tool compatibility:
+
+```bash
+pi tool read '{"path":"README.md"}'
+pi tool bash '{"command":"printf hello","timeout":5}'
+pi tool write '{"path":"out.txt","content":"hello"}'
+```
+
+`tool` accepts JSON objects or legacy raw strings for applicable tools. It
+returns exit code `0` on success and `1` on error or disabled tools.

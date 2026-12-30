@@ -1,50 +1,83 @@
-# CPI / Pith-C
+# Pi in C
 
-Pure C implementation of the pi agent harness, together with an ordered JSON library. 
+A pure C11 implementation of the Pi agent toolkit, aligned with
+[earendil-works/pi](https://github.com/earendil-works/pi) **1.12.0**. The project
+reorganizes Pi's packages into a flat set of independent C libraries with a
+shared build and one command-line executable.
 
-## Components
+The external `earendil-works/pi-chat` repository is intentionally out of scope.
+Every other package in the Pi monorepo is represented under `packages/`.
 
-- `pith_base_json`: ordered JSON parsing, serialization, and object/array operations (`include/pith/base/json.h`, `src/base/json.c`).
-- `pith-core`: Agent, JSONL v3 session, configuration, tool, platform, MCP, plugin, LLM provider (including non-streaming tool-call loop), and fuzzy matching modules (`src/lib/`).
-- `pith`: command-line executable (`src/main.c`, `src/cli/main.c`).
+## Packages
 
-Both components are built by the same top-level CMake project.
+| Directory | Pi package | Contents |
+| --- | --- | --- |
+| `packages/base` | shared foundation | Ordered JSON, dynamic strings, paths, filesystem, process execution, HTTP (through the `curl` executable), base64, UUID, time |
+| `packages/schema` | `@earendil-works/pi-schema` | JSON Schema 2020-12 / draft-7 validation with JSON Pointer error paths and format checks |
+| `packages/telemetry` | `@earendil-works/pi-telemetry` | Spans, events, links, trace queries, metrics, and trace rendering |
+| `packages/ai` | `@earendil-works/pi-ai` | Model catalog, auth resolution, OpenAI-compatible completions, OpenAI Responses, Anthropic Messages, Google Generative AI, SSE and JSON parsing, tool calls, usage and cost |
+| `packages/agent` | `@earendil-works/pi-agent-core` | Agent loop, streaming events, tool execution, steering and follow-up queues, retries |
+| `packages/mcp` | `@earendil-works/pi-mcp` | Model Context Protocol JSON-RPC client over stdio and streamable HTTP, tools/resources/prompts, configuration |
+| `packages/tui` | `@earendil-works/pi-tui` | Terminal control, differential screen rendering, key parsing, fuzzy matching, input/editor/select/scroll components, themes, markdown and syntax highlighting |
+| `packages/codemode` | `@earendil-works/pi-codemode` | Sandboxed-style JavaScript subset runtime with `tools.*`, `Promise.allSettled`, `console`, `text`, `image`, `store`/`load`, output limits |
+| `packages/durable` | `@earendil-works/pi-durable` | Durable JSONL sessions: conversations, forks, entries, submissions, tasks, documents, compaction, usage totals, observers |
+| `packages/env` | `@earendil-works/pi-env` | Framed remote execution protocol, daemon (`pi-env serve`), local and remote execution environments (stat, files, listFiles, exec) |
+| `packages/chord` | `@earendil-works/chord` | JSON document store with transactions and watchers, pointer operations, typed object host, facets, reloads, methods and references |
+| `packages/evals` | `@earendil-works/pi-evals` | Case/variant eval runner with repetition, scoring, lift and JSON reports |
+| `packages/coding-agent` | `@earendil-works/pi-coding-agent` | `pi` CLI: settings, resources, JSONL v3 sessions, tools, print/JSON/RPC/interactive modes, providers, MCP tools, subcommands |
+
+## Architecture
+
+```text
+.
+├── CMakeLists.txt
+├── include/pi/
+│   ├── base/            # json.h, pi_util.h, pi_http.h, pi_process.h
+│   ├── schema/          # pi_schema.h
+│   ├── telemetry/       # pi_telemetry.h
+│   ├── ai/              # pi_ai.h
+│   ├── agent/           # pi_agent.h
+│   ├── mcp/             # pi_mcp.h
+│   ├── tui/             # pi_tui.h, pi_fuzzy.h
+│   ├── codemode/        # pi_codemode.h
+│   ├── durable/         # pi_durable.h
+│   ├── env/             # pi_env.h
+│   ├── chord/           # pi_chord.h
+│   ├── evals/           # pi_evals.h
+│   └── coding_agent/    # public-facing CLI integration
+├── packages/
+│   ├── base/src/
+│   ├── schema/src/
+│   ├── telemetry/src/
+│   ├── ai/src/
+│   ├── agent/src/
+│   ├── mcp/src/
+│   ├── tui/src/
+│   ├── codemode/src/
+│   ├── durable/src/
+│   ├── env/src/
+│   ├── chord/src/
+│   ├── evals/src/
+│   └── coding-agent/src/
+├── tests/               # C unit tests and Python CLI/provider tests
+└── docs/                # CLI, API, package and Pi alignment documentation
+```
+
+Each package compiles to its own `pi_<name>` static library. `pi_coding_agent`
+links the libraries and is consumed by the `pi` and `pith` executables. The
+`pi-env` executable implements the remote environment daemon and path helper.
 
 ## Build and test
 
-Requirements: CMake 3.16+ and a C11 compiler.
+Requirements: CMake 3.16+, a C11 compiler, and `curl` on `PATH` for provider
+HTTP requests. Python 3 is only needed for the optional CLI and provider
+end-to-end tests.
 
 ```bash
 cmake -S . -B build
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-./build/pith --version
-```
-
-Provider-backed agent execution (positional prompt) uses the `curl` command and
-environment API keys; no libcurl headers are required. Enabled built-in tools
-are advertised to OpenAI-compatible and Anthropic endpoints, tool calls are
-executed automatically, and assistant `toolCall` / `toolResult` messages are
-persisted in JSONL v3 sessions. A positional prompt without
-a configured provider reports the missing configuration instead of using the legacy
-local placeholder. The CLI supports Pi-style
-`--print`, `--continue`, `--resume`, `--session`, `--fork`, and JSONL v3
-session persistence:
-
-```bash
-export OPENAI_API_KEY=...
-./build/pith --provider openai --model gpt-4o "hello"
-# OpenAI-compatible endpoint or a local mock server:
-PITH_BASE_URL=http://127.0.0.1:8080/v1 \
-  ./build/pith --provider myapi --model mymodel "hello"
-```
-
-Build only the JSON component:
-
-```bash
-cmake -S . -B build-json -DCPI_BUILD_PITH_C=OFF
-cmake --build build-json --parallel
-ctest --test-dir build-json --output-on-failure
+./build/pi --version
 ```
 
 Debug build with AddressSanitizer and UndefinedBehaviorSanitizer:
@@ -52,17 +85,52 @@ Debug build with AddressSanitizer and UndefinedBehaviorSanitizer:
 ```bash
 cmake -S . -B build-debug \
   -DCMAKE_BUILD_TYPE=Debug \
-  -DPITH_ENABLE_SANITIZERS=ON
+  -DPI_ENABLE_SANITIZERS=ON
 cmake --build build-debug --parallel
 ctest --test-dir build-debug --output-on-failure
+```
+
+## Quick examples
+
+```bash
+# One-shot prompt with an API key in the environment
+export OPENAI_API_KEY=...
+./build/pi -p --model gpt-4o "Summarize this repository"
+
+# OpenAI-compatible mock or local endpoint
+PITH_BASE_URL=http://127.0.0.1:8080/v1 \
+  ./build/pi --provider myapi --model mymodel "hello"
+
+# Structured event stream
+./build/pi --mode json "Inspect this repository"
+
+# Long-lived RPC process
+./build/pi --mode rpc --no-session
+
+# Direct built-in tool execution
+./build/pi tool read '{"path":"README.md"}'
+./build/pi tool bash '{"command":"printf hello"}'
+
+# Sessions
+./build/pi --continue
+./build/pi --session <path-or-id>
+./build/pi --fork <path-or-id>
+
+# Subcommands
+./build/pi --list-models sonnet
+./build/pi install npm:@scope/package
+./build/pi auth check --provider openai --json
+./build/pi mcp add demo -- python3 mcp_server.py
+./build/pi --export session.jsonl session.html
 ```
 
 ## Documentation
 
 - [Build guide](BUILDING.md)
-- [API reference](docs/api.md)
 - [CLI reference](docs/cli.md)
-- [Pi alignment and remaining differences](docs/pi-alignment.md)
+- [Package guide](docs/packages.md)
+- [C API reference](docs/api.md)
+- [Pi alignment notes](docs/pi-alignment.md)
 - [Contributing guide](CONTRIBUTING.md)
 
 See [NOTICE](NOTICE) for license information.

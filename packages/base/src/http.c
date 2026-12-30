@@ -200,8 +200,13 @@ static int run_curl(pi_strlist_t *args, pi_http_chunk_cb callback, void *user_da
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) break;
     }
-    response->body = pi_buf_steal(&body_buf);
-    response->body_len = strlen(response->body);
+    char *captured_body = pi_buf_steal(&body_buf);
+    if (callback != NULL) {
+        free(captured_body);
+    } else {
+        response->body = captured_body;
+        response->body_len = strlen(captured_body);
+    }
     if (err_buf.len > 0) response->error = pi_strdup(pi_buf_cstr(&err_buf));
     pi_buf_free(&err_buf);
     if (WIFEXITED(status)) response->exit_code = WEXITSTATUS(status);
@@ -246,6 +251,8 @@ static int http_common(const char *method, const char *url,
     build_curl_args(&args, method, url, headers, body_path, header_path, timeout_ms, callback != NULL);
     int rc = run_curl(&args, callback, user_data, response, callback == NULL);
     if (callback != NULL) {
+        pi_json_free(NULL);
+        free(response->body);
         response->body = NULL;
         response->body_len = 0;
     }

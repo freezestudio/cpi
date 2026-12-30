@@ -1,430 +1,306 @@
-# Pith-C API Reference
+# Pi C API Reference
 
-This document describes the C API for pith-C.
+Public headers live under `include/pi/<package>/`. Each package is an
+independent C11 static library linked through CMake targets `pi_<package>`.
 
-## Quick Start
+## Base utilities (`pi_base`)
 
-```c
-#include "pith/pith.h"
+Headers: `pi/base/json.h`, `pi/base/pi_util.h`, `pi/base/pi_http.h`,
+`pi/base/pi_process.h`.
 
-int main(void) {
-    pith_init();
-    
-    /* Create session */
-    pith_session_t *session = pith_session_new(NULL, "My Session");
-    
-    /* Create agent */
-    pith_agent_t *agent = pith_agent_new(session);
-    
-    /* Run agent */
-    pith_agent_run(agent, "Hello, pith!");
-    
-    /* Get response */
-    char response[4096];
-    pith_agent_get_response(agent, response, sizeof(response), NULL);
-    
-    /* Cleanup */
-    pith_agent_free(agent);
-    pith_session_free(session);
-    pith_shutdown();
-    
-    return 0;
-}
-```
-
-## Core Types
-
-### Session
+### Ordered JSON
 
 ```c
-typedef struct pith_session pith_session_t;
+#include "pi/base/json.h"
 
-/* Create a new session */
-pith_session_t *pith_session_new(const char *id, const char *title);
-
-/* Free session */
-void pith_session_free(pith_session_t *session);
-
-/* Append a legacy user message (retained for API compatibility) */
-int pith_session_append(pith_session_t *session, const char *content);
-
-/* Append a typed user/assistant message and inspect the active branch */
-int pith_session_append_message(pith_session_t *session, const char *role,
-                                const char *content);
-size_t pith_session_message_count(const pith_session_t *session);
-int pith_session_get_message(const pith_session_t *session, size_t index,
-                             char **role, char **content);
-
-/* Tool-call persistence and full context (user/assistant/toolResult) */
-int pith_session_append_assistant_message(
-    pith_session_t *session, const char *text,
-    const pith_provider_tool_call_t *tool_calls, size_t tool_call_count);
-int pith_session_append_tool_result(pith_session_t *session,
-                                    const char *tool_call_id,
-                                    const char *tool_name,
-                                    const char *content, bool is_error);
-size_t pith_session_context_message_count(const pith_session_t *session);
-int pith_session_get_context_message(const pith_session_t *session,
-                                     size_t index, pi_json **message);
-
-/* Session metadata and persistence */
-const char *pith_session_get_id(const pith_session_t *session);
-const char *pith_session_get_title(const pith_session_t *session);
-const char *pith_session_get_cwd(const pith_session_t *session);
-const char *pith_session_get_path(const pith_session_t *session);
-int pith_session_set_title(pith_session_t *session, const char *title);
-int pith_session_set_cwd(pith_session_t *session, const char *cwd);
-int pith_session_set_path(pith_session_t *session, const char *path);
-
-/* Save session to file */
-int pith_session_save(const pith_session_t *session, const char *path);
-
-/* Load session from file */
-pith_session_t *pith_session_load(const char *path);
-
-/* Fork session */
-pith_session_t *pith_session_fork(const pith_session_t *session,
-                                  const char *id, const char *title);
+pi_json *value = pi_json_parse("{\"a\":1}", 7, NULL);
+pi_json *obj = pi_json_new_object();
+pi_json_object_set_cstr(obj, "name", "pi");
+pi_json_object_set_int(obj, "count", 2);
+char *text = pi_json_dump(obj, -1, NULL);
+free(text);
+pi_json_free(obj);
+pi_json_free(value);
 ```
 
-### Agent
+Key insertion order is preserved; replacing an existing key keeps its position.
+`pi_json_equal` performs deep structural equality. Convenience setters/getters
+cover strings, integers, doubles, and booleans.
+
+### Strings, paths, files, and processes
 
 ```c
-typedef struct pith_agent pith_agent_t;
+#include "pi/base/pi_util.h"
+#include "pi/base/pi_process.h"
 
-/* Create a new agent */
-pith_agent_t *pith_agent_new(pith_session_t *session);
+pi_buf_t buf;
+pi_buf_init(&buf);
+pi_buf_appendf(&buf, "value=%d", 42);
+char *text = pi_buf_steal(&buf);
 
-/* Free agent */
-void pith_agent_free(pith_agent_t *agent);
+char *abs = pi_path_absolute("file.txt");
+char *content = pi_read_file(abs, NULL);
+int rc = pi_write_file(abs, "data", 4);
 
-/* Run agent with a prompt */
-int pith_agent_run(pith_agent_t *agent, const char *prompt);
-
-/* Run agent with a file */
-int pith_agent_run_file(pith_agent_t *agent, const char *filepath);
-
-/* Abort agent execution */
-int pith_agent_abort(pith_agent_t *agent);
-
-/* Get agent response */
-int pith_agent_get_response(const pith_agent_t *agent,
-                             char *output, size_t output_size,
-                             size_t *token_count);
-
-/* Attach a provider (the agent keeps its own copy; NULL clears it) */
-int pith_agent_set_provider(pith_agent_t *agent,
-                            const pith_provider_t *provider);
-
-/* Set/append the system prompt sent with provider requests */
-void pith_agent_set_system_prompt(pith_agent_t *agent, const char *prompt);
-void pith_agent_append_system_prompt(pith_agent_t *agent, const char *prompt);
-
-/* Restore messages (including tool calls/results) from the active branch */
-int pith_agent_restore(pith_agent_t *agent);
-
-/* Restrict the built-in tools advertised/executed by the provider loop.
- * All seven built-in tools are enabled by default. */
-void pith_agent_set_tool_enabled(pith_agent_t *agent,
-                                 pith_tool_type_t tool, bool enabled);
-void pith_agent_set_all_tools_enabled(pith_agent_t *agent, bool enabled);
+pi_exec_result_t result;
+pi_exec_result_init(&result);
+const char *argv[] = {"sh", "-c", "printf ok", NULL};
+pi_exec_run(argv, NULL, NULL, 0, 5000, &result);
+pi_exec_result_free(&result);
 ```
 
-### Provider
+Utilities include dynamic buffers, string lists, splitting/joining, path
+normalization and expansion, recursive directory creation/removal, JSON file
+helpers, ISO timestamps, UUIDv7 generation, base64 encoding/decoding, UTF-8
+width/truncation, token estimation, and shell quoting.
+
+### HTTP
 
 ```c
-typedef struct pith_provider pith_provider_t;
+#include "pi/base/pi_http.h"
 
-typedef enum {
-    PITH_PROVIDER_KIND_OPENAI,
-    PITH_PROVIDER_KIND_ANTHROPIC,
-    PITH_PROVIDER_KIND_OPENAI_COMPAT
-} pith_provider_kind_t;
-
-/* name: "openai", "anthropic", or a compatible endpoint name.
- * api_key/base_url may be NULL to use environment defaults. */
-pith_provider_t *pith_provider_create(const char *name, const char *model,
-                                      const char *api_key, const char *base_url);
-pith_provider_t *pith_provider_copy(const pith_provider_t *provider);
-void pith_provider_free(pith_provider_t *provider);
-
-/* Build a request body from an array of {role, content} messages. */
-char *pith_provider_build_request(const pith_provider_t *provider,
-                                  const pi_json *messages);
-
-/* Parse a response body into malloc'd content plus token usage. */
-int pith_provider_parse_response(const pith_provider_t *provider,
-                                 const char *body, size_t body_len,
-                                 char **content, size_t *content_len,
-                                 size_t *prompt_tokens,
-                                 size_t *completion_tokens,
-                                 char *error, size_t error_size);
-
-/* POST via the curl command line tool; response is malloc'd. */
-int pith_provider_post(const pith_provider_t *provider, const char *body,
-                       char **response, size_t *response_len,
-                       char *error, size_t error_size);
-
-/* Build + POST + parse in one call. */
-int pith_provider_chat(const pith_provider_t *provider,
-                       const pi_json *messages,
-                       char **content, size_t *content_len,
-                       size_t *prompt_tokens, size_t *completion_tokens,
-                       char *error, size_t error_size);
-
-/* Tool-aware provider API */
-typedef struct {
-    char *id;
-    char *name;
-    char *arguments;   /* JSON object encoded as text */
-} pith_provider_tool_call_t;
-
-typedef struct {
-    const char *name;
-    const char *description;
-    const char *parameters; /* JSON Schema encoded as text */
-} pith_provider_tool_t;
-
-typedef struct {
-    char *content;
-    size_t content_len;
-    pith_provider_tool_call_t *tool_calls;
-    size_t tool_call_count;
-    size_t prompt_tokens;
-    size_t completion_tokens;
-} pith_provider_response_t;
-
-void pith_provider_response_init(pith_provider_response_t *response);
-void pith_provider_response_free(pith_provider_response_t *response);
-char *pith_provider_build_request_with_tools(
-    const pith_provider_t *provider, const pi_json *messages,
-    const pith_provider_tool_t *tools, size_t tool_count);
-int pith_provider_parse_response_full(const pith_provider_t *provider,
-                                      const char *body, size_t body_len,
-                                      pith_provider_response_t *response,
-                                      char *error, size_t error_size);
-int pith_provider_chat_full(const pith_provider_t *provider,
-                            const pi_json *messages,
-                            const pith_provider_tool_t *tools,
-                            size_t tool_count,
-                            pith_provider_response_t *response,
-                            char *error, size_t error_size);
+pi_http_headers_t headers;
+pi_http_headers_init(&headers);
+pi_http_headers_add(&headers, "Content-Type", "application/json");
+pi_http_response_t response;
+pi_http_post("http://127.0.0.1:8080/v1/chat/completions",
+             &headers, body, body_len, 30000, &response);
 ```
 
-The tool-aware API accepts pi-style messages: simple string content, assistant
-`toolCall` blocks, and `toolResult` messages (`toolCallId`, `toolName`,
-`isError`). It converts them to OpenAI functions/tool calls or Anthropic
-tools/`tool_use`/`tool_result` wire formats.
+HTTP uses the `curl` executable (no libcurl headers required), supports status
+and header capture, request bodies through temporary files, and streaming chunk
+callbacks for SSE responses.
 
-### Fuzzy matching
+## Schema (`pi_schema`)
+
+Header: `pi/schema/pi_schema.h`.
 
 ```c
-typedef struct { bool matches; double score; } FuzzyMatch;
-FuzzyMatch pith_fuzzy_match(const char *query, const char *text);
-size_t pith_fuzzy_filter(const void *items, size_t item_count,
-                         const char *query,
-                         const char *(*get_text)(const void *item),
-                         const void ***out_items);
+pi_schema_errors_t errors;
+int ok = pi_schema_validate(schema, value, &errors);
+pi_json *report = pi_schema_errors_to_json(&errors);
+pi_schema_errors_free(&errors);
 ```
 
-`pith_fuzzy_filter` expects an array of element pointers and returns a malloc'd
-array of matching element pointers that the caller frees.
+Supports boolean schemas, local `$ref`, `$defs`, type checks, enum/const,
+numeric bounds and `multipleOf`, string lengths/pattern/format, array
+items/prefixItems/additionalItems/uniqueItems/contains, object
+properties/patternProperties/additionalProperties/required/dependentRequired/
+dependentSchemas/propertyNames, and `allOf`/`anyOf`/`oneOf`/`not`/`if-then-else`.
+Errors carry JSON Pointer paths and failing keywords.
 
-API keys resolve from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`;
-`PITH_BASE_URL` can override the endpoint (also usable for local mocks).
+## Telemetry (`pi_telemetry`)
 
-### Tools
+Header: `pi/telemetry/pi_telemetry.h`.
 
 ```c
-/* Execute tool by type */
-pith_tool_result_t *pith_tool_execute(pith_tool_type_t tool_type,
-                                       const char *args);
-
-/* Execute tool by name */
-pith_tool_result_t *pith_tool_execute_by_name(const char *name,
-                                               const char *args);
-
-/* Create tool result */
-pith_tool_result_t *pith_tool_result_create(
-    pith_tool_result_t status,
-    const char *output,
-    const char *error,
-    uint64_t duration_ms);
-
-/* Free tool result */
-void pith_tool_result_free(pith_tool_result_t *result);
-
-/* Get tool result status */
-pith_tool_result_t pith_tool_result_get_status(const pith_tool_result_t *result);
-
-/* Get tool result output */
-const char *pith_tool_result_get_output(const pith_tool_result_t *result);
-
-/* Get tool result error */
-const char *pith_tool_result_get_error(const pith_tool_result_t *result);
+pi_telemetry_t *telemetry = pi_telemetry_new();
+pi_span_t *span = pi_telemetry_start_span(telemetry, NULL, NULL, "request", attrs);
+pi_telemetry_span_add_event(span, "started", NULL);
+pi_telemetry_span_end(span);
+pi_json *trace = pi_telemetry_get_trace(telemetry, span->trace_id);
 ```
 
-### MCP
+Spans track trace and parent IDs, wall-clock times, attributes, events, links,
+and status/errors. `pi_telemetry_find_traces` filters by name/time/limit.
+Metrics aggregate count, sum, min, and max per name/kind/unit/attributes.
+`pi_telemetry_render_trace` formats a tree view.
+
+## AI providers (`pi_ai`)
+
+Header: `pi/ai/pi_ai.h`.
 
 ```c
-/* Create MCP server */
-pith_mcp_server_t *pith_mcp_server_create(void);
+pi_ai_model_list_t models;
+pi_ai_model_list_init(&models);
+pi_ai_models_load_builtin(&models);
+pi_ai_models_load_file("~/.pi/agent/models.json", &models);
 
-/* Free MCP server */
-void pith_mcp_server_free(pith_mcp_server_t *server);
+pi_ai_model_t *model = pi_ai_model_find(&models, "sonnet", NULL, NULL);
+char *key = pi_ai_resolve_api_key(model->provider, NULL,
+                                  "~/.pi/agent/auth.json");
 
-/* Add tool to MCP server */
-int pith_mcp_server_add_tool(pith_mcp_server_t *server,
-                              const char *name,
-                              const char *description,
-                              const char *parameters);
+pi_ai_request_t request = {0};
+request.messages = messages;
+request.tools = tools;
+request.api_key = key;
+request.stream = true;
+request.on_event = on_event;
 
-/* Add resource to MCP server */
-int pith_mcp_server_add_resource(pith_mcp_server_t *server,
-                                  const char *uri,
-                                  const char *name,
-                                  const char *description);
+pi_ai_response_t response;
+pi_ai_complete(model, &request, &response);
 
-/* Add prompt to MCP server */
-int pith_mcp_server_add_prompt(pith_mcp_server_t *server,
-                                const char *name,
-                                const char *description);
-
-/* Call MCP tool */
-pith_tool_result_t *pith_mcp_server_call_tool(
-    pith_mcp_server_t *server,
-    const char *name,
-    const char *arguments);
-
-/* List MCP tools */
-int pith_mcp_server_list_tools(pith_mcp_server_t *server,
-                                char *names, size_t names_size,
-                                size_t *count);
-
-/* List MCP resources */
-int pith_mcp_server_list_resources(pith_mcp_server_t *server,
-                                    char *uris, size_t uris_size,
-                                    size_t *count);
+pi_ai_response_free(&response);
+pi_ai_model_list_free(&models);
 ```
 
-### Configuration
+Supported APIs:
+
+- `openai-completions` (OpenAI-compatible chat completions, streaming and
+  non-streaming, tools, reasoning fields, images, usage)
+- `openai-responses` (OpenAI Responses API, streaming events and non-streaming
+  output items)
+- `anthropic-messages` (Anthropic Messages API, thinking blocks, tool use,
+  tool results, cache usage)
+- `google-generative-ai` (Gemini content/parts, function calls, usage)
+
+The built-in catalog covers the major providers with pricing metadata;
+`models.json` adds providers/models and overrides base URLs, costs, limits, and
+thinking maps. Usage cost is calculated per million tokens. API keys resolve
+from explicit values, provider environment variables, `auth.json`, and
+`PI_API_KEY` / `PITH_API_KEY` fallbacks.
+
+## Agent core (`pi_agent`)
+
+Header: `pi/agent/pi_agent.h`.
 
 ```c
-/* Create new configuration */
-pith_config_t *pith_config_new(void);
+pi_agent_options_t options = {0};
+options.stream = true;
+options.on_event = on_event;
+options.on_tool = on_tool;
+pi_agent_t *agent = pi_agent_new(model, &options);
 
-/* Free configuration */
-void pith_config_free(pith_config_t *config);
-
-/* Load configuration from file */
-pith_config_t *pith_config_load(const char *path);
-
-/* Save configuration to file */
-int pith_config_save(const pith_config_t *config, const char *path);
-
-/* Get configuration value */
-int pith_config_get(const pith_config_t *config, const char *key,
-                    char *value, size_t value_size);
-
-/* Set configuration value */
-int pith_config_set(pith_config_t *config, const char *key, const char *value);
-
-/* Get boolean configuration value */
-bool pith_config_get_bool(const pith_config_t *config, const char *key,
-                          bool default_value);
+pi_agent_set_system_prompt(agent, "You are helpful.");
+pi_agent_set_tool(agent, "read", "Read files", schema);
+pi_agent_steer(agent, "change direction");
+int rc = pi_agent_prompt(agent, "hello");
 ```
 
-## Utility Functions
+The agent loop emits `agent_start`, `turn_start`, `message_start`,
+`message_update`, `message_end`, `tool_execution_start`, `tool_execution_end`,
+`turn_end`, `auto_retry_start`, `auto_retry_end`, `agent_end`, and
+`agent_settled`. Tool calls execute sequentially, tool results are appended as
+`toolResult` messages, and retries retry transient provider failures. Steering
+messages enter after the current turn; follow-up messages enter when the run
+would otherwise finish. Queue modes are `all` and `one-at-a-time`.
+
+## MCP client (`pi_mcp`)
+
+Header: `pi/mcp/pi_mcp.h`.
 
 ```c
-/* Get version string */
-const char *pith_version_string(void);
-
-/* Get current timestamp in milliseconds */
-uint64_t pith_get_timestamp_ms(void);
-
-/* Sleep for specified milliseconds */
-void pith_sleep_ms(uint64_t ms);
-
-/* Format bytes to human-readable string */
-size_t pith_format_bytes(uint64_t bytes, char *buffer, size_t buffer_size);
-
-/* Get home directory */
-int pith_get_home_dir(char *buffer, size_t buffer_size);
-
-/* Get data directory (e.g., ~/.pith) */
-int pith_get_data_dir(char *buffer, size_t buffer_size);
-
-/* Get current working directory */
-int pith_get_cwd(char *buffer, size_t buffer_size);
-
-/* Read file */
-int pith_file_read(const char *path, char *contents, size_t contents_size,
-                   size_t *out_size);
-
-/* Write file */
-int pith_file_write(const char *path, const char *contents);
-
-/* Check if file exists */
-bool pith_file_exists(const char *path);
-
-/* Check if directory exists */
-bool pith_dir_exists(const char *path);
-
-/* Create directory */
-int pith_dir_create(const char *path);
-
-/* Remove file */
-int pith_file_remove(const char *path);
-
-/* List directory entries */
-int pith_dir_list(const char *path, char *entries, size_t entries_size,
-                  size_t *count);
+pi_mcp_client_t *client = pi_mcp_client_new_stdio(
+    "demo", "python3", args, env, cwd);
+char *error = NULL;
+pi_mcp_client_initialize(client, &error);
+pi_json *tools = NULL;
+pi_mcp_client_list_tools(client, &tools, &error);
+pi_json *result = NULL;
+pi_mcp_client_call_tool(client, "echo", arguments, &result, &error);
 ```
 
-## Error Handling
+Also supports HTTP endpoints (`pi_mcp_client_new_http`) and
+`resources/list`, `resources/read`, `resources/templates/list`,
+`prompts/list`, `prompts/get`. Configuration helpers load, modify, and save
+`mcp.json` (`mcpServers` object with stdio `command`/`args`/`env`/`cwd` or
+streamable HTTP `url`/`headers`).
+
+## TUI (`pi_tui`)
+
+Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
+
+- Terminal raw mode, alternate screen, size detection, key reading
+- Key parser for UTF-8, arrows, navigation, delete, page keys, bracketed paste,
+  Kitty shift-enter, and modifier sequences
+- Differential screen buffer with resize and fullscreen redraw
+- Themes, ANSI styling, markdown rendering, simple syntax highlighting
+- Single-line input, multiline editor with history, fuzzy select list, scroll
+  view, loader frames, UTF-8 width and truncation
+- Fuzzy matching and filtering aligned with Pi's scoring (anchors, consecutive
+  runs, word boundaries, tokenized filters, swapped alpha-numeric tokens)
+
+## Codemode (`pi_codemode`)
+
+Header: `pi/codemode/pi_codemode.h`.
 
 ```c
-/* Check if error code indicates success */
-bool pith_error_is_ok(pith_error_code_t code);
-
-/* Get error message */
-const char *pith_error_message(pith_error_code_t code);
-
-/* Create error */
-pith_error_t *pith_error_create(pith_error_code_t code);
-
-/* Free error */
-void pith_error_free(pith_error_t *error);
+pi_codemode_context_t ctx = {
+    .call_tool = call_tool,
+    .user_data = user,
+    .tools = tool_definitions,
+    .store = json_store,
+};
+pi_codemode_result_t result;
+char *error = NULL;
+pi_codemode_run("const r = await tools.read({path: 'x'}); return r;",
+                &ctx, &result, &error);
 ```
 
-## Logging
+The JavaScript subset supports variables, expressions, objects/arrays, member
+and index access, calls, `await`, `const`/`let`/`var`, `return`, conditionals,
+loops, `if`/`else`, `try`/`catch`/`throw`, template literals, and functions.
+Globals include `tools.<name>`, `text()`, `image()`, `console.*`, `store()`,
+`load()`, `Promise.allSettled`, `Promise.all`, `JSON`, `Object`, `Array`,
+`String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isNaN`,
+`searchTools`, `describeTool`, `api`, and `ALL_TOOLS`. Scripts honor the
+`// @options:` line for `max_output_tokens` and `timeout_ms`.
 
-```c
-/* Set log level */
-void pith_log_set_level(pith_log_level_t level);
+## Durable runtime (`pi_durable`)
 
-/* Get current log level */
-pith_log_level_t pith_log_get_level(void);
+Header: `pi/durable/pi_durable.h`.
 
-/* Log message */
-void pith_log(pith_log_level_t level, const char *format, ...);
+`pi_durable_open` opens an append-only JSONL commit log (or an in-memory
+session when passed `NULL`). Conversations form a forkable tree of typed
+entries. Documents are JSON values changed in commits. Submissions support
+idempotent `requestId` retries and completion status. Tasks are durable
+checkpointed records with status, phase, attempts, input, output, error, and
+checkpoint data. Usage totals aggregate assistant and compaction usage.
+`pi_durable_compact` appends a compaction entry; `pi_durable_transcript`
+projects compaction-aware messages. Observers receive every durable commit.
 
-/* Log with context */
-void pith_log_with_context(pith_log_level_t level,
-                           const char *context,
-                           const char *format, ...);
-```
+## Remote environment (`pi_env`)
 
-## Initialization
+Header: `pi/env/pi_env.h`.
 
-```c
-/* Initialize pith library */
-int pith_init(void);
+The wire protocol uses big-endian frames with request/result/error/event/
+cancel/ping types and a `PI-ENV <token>` sync line. `pi-env serve --token <hex>`
+is the daemon; `pi-env paths` prints data/state/tools directories.
 
-/* Shutdown pith library */
-int pith_shutdown(void);
+`pi_env_local_new` provides direct local operations. `pi_env_remote_new` wraps
+a `pi_env_client_t` connected to a daemon (locally or through SSH). Operations
+cover `hello`, `lstat`, `realpath`, read/write/append, mkdir, rm, rename,
+`listFiles` with exclusions/limits, and `exec` with cwd, timeout, and streamed
+stdout/stderr events. Clients support stdio and SSH connections with strict
+host-key options.
 
-/* Check if library is initialized */
-bool pith_is_initialized(void);
-```
+## Chord (`pi_chord`)
+
+Header: `pi/chord/pi_chord.h`.
+
+- `pi_chord_store_*`: persistent JSON document store with JSON Pointer get/set/
+  delete, versioning, watchers, export/import
+- `pi_chord_tx_*`: optimistic transactions with expected-version checks,
+  commit/rollback, and conflict errors
+- `pi_chord_host_*`: typed object host with factories, methods, per-principal
+  params-keyed object instances, reference counting, facet load/reload/unload,
+  and facet listing
+- JSON Pointer helpers, locale number formatting, and time formatting
+
+## Evals (`pi_evals`)
+
+Header: `pi/evals/pi_evals.h`.
+
+Suites collect cases, task text, expected output, and variants. A runner
+callback executes an arm and a scorer ranks it. `pi_eval_suite_run` repeats
+variants, computes mean scores and lift between the first two variants, and
+returns a JSON report. `pi_eval_suite_write_report` persists it.
+
+## Coding agent internals (`pi_coding_agent`)
+
+The CLI package is organized into modules under
+`packages/coding-agent/src/`:
+
+- `main.c` — argument parsing, validation, prompt assembly, print/JSON/RPC/
+  interactive dispatch, legacy tool command
+- `runtime.c` — runtime setup, model/tool selection, agent event bridge,
+  session persistence, compaction, RPC loop, interactive terminal loop
+- `session.c` — JSONL v3 session trees, context projection, compaction/edit
+  handling, fork/clone, discovery, migration, HTML export
+- `tools.c` — read, write, edit, bash, powershell, grep, find, ls, codemode,
+  tool_search with Pi-compatible output truncation and selection rules
+- `config.c` — settings merge and trust, `models.json` catalog loading, auth
+  resolution
+- `resources.c` — context files, system prompt files, skills, prompt templates,
+  themes, extensions, system prompt builder, command expansion, MCP config
+- `commands.c` — package, auth, and MCP subcommands
