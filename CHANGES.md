@@ -22,9 +22,13 @@ This document tracks changes made during the C port of pith.
   session header's cwd. End-to-end tests cover these combinations and
   restored-session cwd handling.
 - **CLI boundary handling**: Relative agent/session directories are anchored to
-  the invocation cwd before `--cwd` or a restored session changes cwd. Redirected
-  stdin, text `@file` content, and the initial prompt are concatenated without
-  inserting an extra newline; forks continue to use the target cwd.
+  the invocation cwd before `--cwd` or a restored session changes cwd. Settings-file
+  `session_dir` values are now loaded and saved as well. Redirected stdin is trimmed;
+  text `@file` content and the first ordinary prompt are concatenated without
+  inserting an extra newline, while later ordinary arguments run as separate prompts.
+  Path-like session arguments (including bare `.jsonl` names) resolve against the
+  invocation cwd, exact IDs take priority over prefix matches, and `--no-session`
+  does not create a session directory. Forks continue to use the target cwd.
 
 ### Compatibility notes
 

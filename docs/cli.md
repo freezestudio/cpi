@@ -42,12 +42,12 @@ Legacy raw-string arguments remain available for applicable tools. Direct tool c
 | `-F PATH`, `--config-file PATH` | Alias for `--config` |
 | `-c`, `--continue` | Resume the newest session for the current directory; create one if none exists |
 | `-r`, `--resume` | Resume a session in its recorded working directory; the interactive picker is unavailable, so this C CLI falls back to the newest session |
-| `--session PATH_OR_ID` | Load a session by path, filename, or ID and use its recorded working directory |
+| `--session PATH_OR_ID` | Load a session by path or ID and use its recorded working directory; path-like arguments, including bare `.jsonl` names, resolve against the invocation cwd |
 | `--session-id ID` | Open the current directory's existing session with this ID, or create it otherwise; IDs start/end with an alphanumeric character and may contain letters, numbers, `.`, `_`, and `-` |
 | `--fork SOURCE` | Copy the source session's active branch into a new session in the target working directory |
 | `--session-dir DIR` | Select the session storage directory |
 | `--api-key KEY` | Set the provider API key for this invocation |
-| `--no-session` | Keep the conversation only in memory |
+| `--no-session` | Keep the conversation only in memory and do not create a session directory |
 | `--system-prompt TEXT` | Set the agent system prompt |
 | `--append-system-prompt TEXT` | Append a system-prompt section |
 | `--mode text` | Accept Pi's text mode; the interactive TUI is still unavailable |
@@ -57,7 +57,7 @@ Legacy raw-string arguments remain available for applicable tools. Direct tool c
 
 The multi-character aliases `-nt`, `-nbt`, and `-xt` are normalized to their long options. `-xt` still requires a list argument. The old short `-c` cwd spelling is not retained because Pi assigns it to `--continue`; use `--cwd` for that setting.
 
-Relative `--agent-dir` and `--session-dir` values, including values from the environment or settings file, are resolved against the invocation cwd before `--cwd` or a restored session changes the process cwd.
+Relative `--agent-dir` and `--session-dir` values, including values from the environment or settings file, are resolved against the invocation cwd before `--cwd` or a restored session changes the process cwd. The settings file supports `agent_dir`, `cwd`, and `session_dir` string fields; `session_dir` is preserved by config load/save round trips.
 
 Session-option constraints match the Pi CLI: `--fork` cannot be combined with `--session`, `--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined with `--session`, `--continue`, or `--resume`. An explicit `--session` takes precedence over `--continue` and `--resume`, matching Pi. These checks happen before provider execution. Direct `tool` commands remain separate from positional-prompt provider execution.
 
@@ -65,9 +65,9 @@ Session-option constraints match the Pi CLI: `--fork` cannot be combined with `-
 
 Sessions are append-only JSONL files with a v3 session header and `id`/`parentId` entry links. The active branch is reconstructed from the stored leaf; messages are stored as typed user/assistant entries, and assistant/tool-result content is represented by text blocks. Session files default to `~/.pi/agent/sessions/--<cwd-path>--/`, using Pi's path sanitization and `<timestamp>_<session-id>.jsonl` names.
 
-The CLI supports positional prompts, `--print`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--name`, `--session-dir`, and `--no-session`. New sessions are saved after agent turns; continued sessions restore the active conversation before the next request. Forking copies the source active path and records `parentSession` in the fork header.
+The CLI supports positional prompts, `--print`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--name`, `--session-dir`, and `--no-session`. New sessions are saved after agent turns; continued sessions restore the active conversation before the next request. Forking copies the source active path and records `parentSession` in the fork header. The first ordinary positional argument is combined with file/stdin content as the initial prompt; each later ordinary argument is run as a separate prompt, with only the final response printed in text print mode.
 
-Working-directory behavior follows Pi's session rules: `--continue` selects the newest matching session by file mtime, filtering custom session directories by the target cwd's header entry; `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the selected working directory. Redirected stdin, text `@file` content, and the initial prompt are concatenated without an inserted newline or other delimiter. The interactive resume picker and cross-project fork confirmation are not implemented.
+Working-directory behavior follows Pi's session rules: `--continue` selects the newest matching session by file mtime, filtering custom session directories by the target cwd's header entry; `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. Exact session IDs take priority over prefix matches. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the selected working directory. Redirected stdin is trimmed; trimmed stdin, text `@file` content, and the first ordinary prompt are concatenated without an inserted newline or other delimiter. `--no-session` does not create the selected session directory. The interactive resume picker and cross-project fork confirmation are not implemented.
 
 This is not yet a complete Pi implementation: there is no interactive TUI/session picker, streaming tool-call loop, compaction/context-edit projection, full MCP transport, or Pi RPC/event protocol. The remaining differences are listed in [Pi alignment](pi-alignment.md).
 

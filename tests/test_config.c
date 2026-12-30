@@ -32,6 +32,9 @@ static int test_config_set_get(void) {
     }
     
     int ret = pith_config_set(config, "model", "test-model");
+    if (ret == PITH_OK) {
+        ret = pith_config_set(config, "session_dir", "relative-sessions");
+    }
     if (ret != PITH_OK) {
         fprintf(stderr, "FAIL: Failed to set config value\n");
         pith_config_free(config);
@@ -48,6 +51,12 @@ static int test_config_set_get(void) {
     
     if (strcmp(value, "test-model") != 0) {
         fprintf(stderr, "FAIL: Config value mismatch\n");
+        pith_config_free(config);
+        return 1;
+    }
+    ret = pith_config_get(config, "session_dir", value, sizeof(value));
+    if (ret != PITH_OK || strcmp(value, "relative-sessions") != 0) {
+        fprintf(stderr, "FAIL: Config session_dir value mismatch\n");
         pith_config_free(config);
         return 1;
     }
@@ -96,6 +105,7 @@ static int test_config_json_roundtrip(void) {
     if (config == NULL ||
         pith_config_set(config, "model", "model \"quoted\" \\ slash") != PITH_OK ||
         pith_config_set(config, "session_id", "session-1") != PITH_OK ||
+        pith_config_set(config, "session_dir", "sessions/custom") != PITH_OK ||
         pith_config_save(config, path) != PITH_OK) {
         failed = 1;
         goto done;
@@ -107,7 +117,9 @@ static int test_config_json_roundtrip(void) {
         pith_config_get(loaded, "model", value, sizeof(value)) != PITH_OK ||
         strcmp(value, "model \"quoted\" \\ slash") != 0 ||
         pith_config_get(loaded, "session_id", value, sizeof(value)) != PITH_OK ||
-        strcmp(value, "session-1") != 0) {
+        strcmp(value, "session-1") != 0 ||
+        pith_config_get(loaded, "session_dir", value, sizeof(value)) != PITH_OK ||
+        strcmp(value, "sessions/custom") != 0) {
         failed = 1;
         goto done;
     }

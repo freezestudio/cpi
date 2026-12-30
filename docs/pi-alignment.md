@@ -12,7 +12,7 @@ MCP/plugins, and the TUI remain outside this phase.
 
 | Area | Pi behavior | C implementation |
 | --- | --- | --- |
-| Prompt arguments | Positional text is the prompt; `@file` reads a file and redirected stdin can supply text | Initial text is implemented: redirected stdin, raw text `@file` content, and the prompt are joined without an added newline. Image inputs and Pi's `<file name="...">` wrapping are not implemented |
+| Prompt arguments | The first positional message is combined with `@file` and trimmed redirected stdin; later positional messages are separate print-mode prompts | Implemented with raw text `@file` content and join-only initial text; later messages run sequentially and only the final response is printed. Image inputs and Pi's `<file name="...">` wrapping are not implemented |
 | One-shot output | `--print` runs non-interactive agent mode | Implemented; a positional prompt without a provider exits with a configuration error. The public C API retains its legacy placeholder for compatibility |
 | Output modes | `--mode text`, `--mode json`, and `--mode rpc` are parsed by Pi | `text` and `json` are accepted with the C CLI's simplified output; `rpc` reports that it is unavailable |
 | Directory resolution | Relative agent/session directories are anchored to the invocation cwd | Resolved before `--cwd` or a restored session changes cwd |
@@ -37,8 +37,9 @@ JSON objects rather than parsing JSON with substring searches.
 - Some Pi compatibility flags (approval, offline, `--no-mcp`, and context-file
   controls) are accepted as no-ops.
 - Text `@file` content is substituted raw instead of being wrapped in Pi's
-  `<file name="...">...</file>` form. Image `@file` inputs and complete handling
-  of additional initial messages/context projection are not implemented.
+  `<file name="...">...</file>` form. Image `@file` inputs and complete context
+  projection are not implemented; later ordinary positional messages are supported
+  as separate prompts.
 - The interactive cross-project session fork/missing-cwd prompts are not implemented.
 
 These limitations are explicit rather than silently presenting the C core as a

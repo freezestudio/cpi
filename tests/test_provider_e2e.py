@@ -198,6 +198,7 @@ def main():
         # A positional prompt is a model request, not a local placeholder.
         # Without a provider it must fail and tell the user how to configure one.
         run(["hello"], {}, 1, expect_err="No provider configured; use --provider NAME")
+        run([""], {}, 1, expect_err="No provider configured; use --provider NAME")
         run(["--mode", "text", "hello"], {}, 1,
             expect_err="No provider configured; use --provider NAME")
         run(["--print", "hello"], {}, 1,
@@ -226,6 +227,60 @@ def main():
             1,
             expect_err="Agent run failed",
         )
+
+        # Redirected stdin is trimmed, file text and the first ordinary message
+        # form the initial prompt, and later ordinary messages are separate
+        # prompts. Pi prints only the last assistant response in print mode.
+        with tempfile.TemporaryDirectory(prefix="pith-input-test-") as root:
+            root_path = Path(root)
+            (root_path / "input.txt").write_text("file", encoding="utf-8")
+            unused_session_dir = root_path / "unused-sessions"
+            before = len(requests_seen)
+            proc = run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--no-session", "--session-dir", str(unused_session_dir),
+                 "@input.txt", "first", "second"],
+                openai_env, 0, expect_out="mock response: second",
+                cwd=str(root_path), input_text="  stdin \n",
+            )
+            if proc.stdout != "mock response: second\n":
+                failures.append("multiple prompts did not print only the final response: %r" % proc.stdout)
+            if len(requests_seen) != before + 2:
+                failures.append("multiple prompts did not make two provider requests")
+            else:
+                first_messages = requests_seen[before][1].get("messages", [])
+                second_messages = requests_seen[before + 1][1].get("messages", [])
+                first_user = next(
+                    (m.get("content", "") for m in reversed(first_messages)
+                     if m.get("role") == "user"), ""
+                )
+                second_user = next(
+                    (m.get("content", "") for m in reversed(second_messages)
+                     if m.get("role") == "user"), ""
+                )
+                if first_user != "stdinfilefirst":
+                    failures.append("stdin/file/first-message prompt mismatch: %r" % first_user)
+                if second_user != "second":
+                    failures.append("second ordinary message was not a separate prompt: %r" % second_user)
+            if unused_session_dir.exists():
+                failures.append("--no-session created a session directory")
+
+        # Whitespace-only redirected stdin is absent, rather than an empty turn.
+        before = len(requests_seen)
+        run(
+            ["--provider", "openai", "--model", "test-model", "--no-session",
+             "hello"],
+            openai_env, 0, expect_out="mock response: hello",
+            input_text=" \n\t ",
+        )
+        if len(requests_seen) != before + 1:
+            failures.append("whitespace-only stdin caused an extra provider request")
+        else:
+            messages = requests_seen[-1][1].get("messages", [])
+            user = next((m.get("content", "") for m in reversed(messages)
+                         if m.get("role") == "user"), "")
+            if user != "hello":
+                failures.append("whitespace-only stdin was not trimmed away: %r" % user)
 
         # Session persistence and Pi-style continuation/fork behavior.
         with tempfile.TemporaryDirectory(prefix="pith-session-test-") as session_dir:
@@ -266,9 +321,15 @@ def main():
                     openai_env, 0, expect_out="mock response: again",
                 )
 
-                # A bare filename is resolved inside --session-dir, as Pi does.
+                # A bare .jsonl argument is a path, not an ID looked up in
+                # --session-dir. Pi resolves it against the invocation cwd.
                 run(
-                    session_args + ["--fork", source_path.name,
+                    session_args + ["--session", source_path.name, "not loaded"],
+                    openai_env, 1, expect_err="Could not load session",
+                    cwd=str(Path(session_dir).parent),
+                )
+                run(
+                    session_args + ["--fork", str(source_path),
                                     "--session-id", "fork_id", "forked"],
                     openai_env, 0, expect_out="mock response: forked",
                 )
@@ -381,6 +442,32 @@ def main():
             if (target / "agent").exists():
                 failures.append("--agent-dir was incorrectly resolved after --cwd")
 
+        # Settings-file session directories are also anchored to the invocation
+        # cwd, rather than to --cwd or a restored session's recorded cwd.
+        with tempfile.TemporaryDirectory(prefix="pith-config-dir-test-") as root:
+            root_path = Path(root)
+            launch = root_path / "launch"
+            target = root_path / "target"
+            launch.mkdir()
+            target.mkdir()
+            settings = root_path / "settings.json"
+            settings.write_text(json.dumps({
+                "provider": "openai",
+                "model": "test-model",
+                "session_dir": "configured-sessions",
+            }), encoding="utf-8")
+            run(
+                ["--config", str(settings), "--cwd", "../target", "--session-id",
+                 "configured_cwd", "configured prompt"],
+                openai_env, 0, expect_out="mock response: configured prompt",
+                cwd=str(launch),
+            )
+            configured_files = list((launch / "configured-sessions").glob("*.jsonl"))
+            if len(configured_files) != 1:
+                failures.append("settings session_dir was not loaded or anchored at invocation cwd")
+            if (target / "configured-sessions").exists():
+                failures.append("settings session_dir was incorrectly resolved after --cwd")
+
         # --continue chooses by mtime, then filters custom-directory sessions by
         # the target cwd. The lexicographically newest file is not necessarily
         # the newest session, and another project's newer file must be ignored.
@@ -433,6 +520,53 @@ def main():
                     if ("old prompt" not in contents or "new prompt" in contents or
                             "other prompt" in contents):
                         failures.append("--continue did not select newest matching cwd session: %r" % contents)
+
+        # An exact session ID wins over a newer session whose ID is only a
+        # prefix match, matching Pi's lookup order.
+        with tempfile.TemporaryDirectory(prefix="pith-exact-id-test-") as root:
+            root_path = Path(root)
+            project = root_path / "project"
+            exact_session_dir = root_path / "sessions"
+            project.mkdir()
+            exact_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--session-dir", str(exact_session_dir),
+            ]
+            for session_id, prompt in (("abc", "exact prompt"),
+                                       ("abc-def", "prefix prompt")):
+                run(
+                    exact_args + ["--session-id", session_id, prompt],
+                    openai_env, 0, expect_out="mock response: " + prompt,
+                    cwd=str(project),
+                )
+
+            def exact_path_for_id(session_id):
+                for path in exact_session_dir.glob("*.jsonl"):
+                    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+                    if header.get("id") == session_id:
+                        return path
+                return None
+
+            exact_path = exact_path_for_id("abc")
+            prefix_path = exact_path_for_id("abc-def")
+            if exact_path is None or prefix_path is None:
+                failures.append("could not locate sessions for exact-ID test")
+            else:
+                os.utime(exact_path, (100, 100))
+                os.utime(prefix_path, (200, 200))
+                before = len(requests_seen)
+                run(
+                    exact_args + ["--session", "abc", "lookup"],
+                    openai_env, 0, expect_out="mock response: lookup",
+                    cwd=str(project),
+                )
+                if len(requests_seen) != before + 1:
+                    failures.append("exact-ID lookup did not make one provider request")
+                else:
+                    messages = requests_seen[-1][1].get("messages", [])
+                    contents = [m.get("content") for m in messages]
+                    if "exact prompt" not in contents or "prefix prompt" in contents:
+                        failures.append("exact ID did not beat newer prefix match: %r" % contents)
 
         # Anthropic-compatible endpoint and x-api-key header.
         run(

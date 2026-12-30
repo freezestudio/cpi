@@ -728,8 +728,8 @@ static int cli_compare_mtime(const struct stat *left, const struct stat *right) 
     return 0;
 }
 
-/* Find the newest matching JSONL session by file mtime. Pi's continueRecent
- * sorts this way and then applies the session-header cwd filter. */
+/* Find a matching JSONL session. Prefix lookup prefers an exact ID, then the
+ * newest file by mtime; --continue uses the same mtime ordering without an ID. */
 static char *cli_find_session(const char *directory, const char *wanted_id,
                               const char *cwd, int exact_id) {
     DIR *dir = opendir(directory);
@@ -737,8 +737,9 @@ static char *cli_find_session(const char *directory, const char *wanted_id,
         return NULL;
     }
     char *best_name = NULL;
-    struct stat best_stat;
+    struct stat best_stat = {0};
     int have_best = 0;
+    int best_exact = 0;
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         const char *name = entry->d_name;
@@ -748,14 +749,27 @@ static char *cli_find_session(const char *directory, const char *wanted_id,
         }
         char *candidate = cli_path_join(directory, name);
         struct stat candidate_stat;
-        int matches = candidate != NULL && stat(candidate, &candidate_stat) == 0 &&
-            cli_session_header_matches(candidate, wanted_id, exact_id, cwd);
+        int exact_match = 0;
+        int matches = 0;
+        if (candidate != NULL && stat(candidate, &candidate_stat) == 0) {
+            if (wanted_id != NULL && !exact_id) {
+                exact_match = cli_session_header_matches(candidate, wanted_id, 1, cwd);
+                matches = exact_match ||
+                    cli_session_header_matches(candidate, wanted_id, 0, cwd);
+            } else {
+                matches = cli_session_header_matches(candidate, wanted_id, exact_id, cwd);
+                exact_match = matches && wanted_id != NULL;
+            }
+        }
         free(candidate);
         if (!matches) {
             continue;
         }
+        int prioritized_exact = wanted_id != NULL && exact_match;
         int replace = !have_best;
-        if (!replace) {
+        if (!replace && prioritized_exact != best_exact) {
+            replace = prioritized_exact;
+        } else if (!replace) {
             int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
             replace = comparison > 0 ||
                       (comparison == 0 && strcmp(name, best_name) > 0);
@@ -771,6 +785,7 @@ static char *cli_find_session(const char *directory, const char *wanted_id,
             free(best_name);
             best_name = copy;
             best_stat = candidate_stat;
+            best_exact = prioritized_exact;
             have_best = 1;
         }
     }
@@ -790,25 +805,18 @@ static char *cli_find_session(const char *directory, const char *wanted_id,
     return absolute;
 }
 
-static char *cli_resolve_session(const char *directory, const char *value) {
+static char *cli_resolve_session(const char *directory, const char *value,
+                                 const char *invocation_cwd) {
     if (value == NULL) {
         return NULL;
     }
-    if (strchr(value, '/') != NULL || strchr(value, '\\') != NULL) {
-        return cli_path_absolute(value);
-    }
-    if (strlen(value) >= 6U &&
-        strcmp(value + strlen(value) - 6U, ".jsonl") == 0) {
-        if (pith_file_exists(value)) {
-            return cli_path_absolute(value);
-        }
-        char *in_directory = cli_path_join(directory, value);
-        if (in_directory != NULL && pith_file_exists(in_directory)) {
-            char *absolute = cli_path_absolute(in_directory);
-            free(in_directory);
-            return absolute;
-        }
-        free(in_directory);
+    size_t value_len = strlen(value);
+    /* Pi treats every path-like argument as a path, including a bare .jsonl
+     * filename. It does not fall back to looking in --session-dir. Resolve
+     * relative paths against the startup cwd, before --cwd changes process cwd. */
+    if (strchr(value, '/') != NULL || strchr(value, '\\') != NULL ||
+        (value_len >= 6U && strcmp(value + value_len - 6U, ".jsonl") == 0)) {
+        return cli_path_absolute_at(value, invocation_cwd);
     }
     return cli_find_session(directory, value, NULL, 0);
 }
@@ -858,6 +866,28 @@ static char *cli_read_file(const char *path) {
     return content;
 }
 
+/* Pi applies JavaScript's trim() to redirected stdin before combining it with
+ * file content and the first positional message. Keep file and argument text
+ * untouched. */
+static void cli_trim_stdin(char *text) {
+    if (text == NULL) {
+        return;
+    }
+    char *start = text;
+    while (*start != '\0' && isspace((unsigned char)*start)) {
+        ++start;
+    }
+    size_t start_offset = (size_t)(start - text);
+    size_t length = strlen(start);
+    while (length > 0U && isspace((unsigned char)start[length - 1U])) {
+        --length;
+    }
+    if (start_offset > 0U) {
+        memmove(text, start, length);
+    }
+    text[length] = '\0';
+}
+
 static int cli_append_prompt_part(char **buffer, size_t *length,
                                   const char *part, int add_space) {
     size_t part_len = strlen(part);
@@ -881,9 +911,9 @@ static int cli_append_prompt_part(char **buffer, size_t *length,
 }
 
 /* Build the initial text after the selected session has switched cwd. Pi
- * processes file arguments before the first message and joins the parts without
- * inserting a newline. Ordinary message arguments retain the C CLI's space
- * separator between multiple messages. */
+ * processes file arguments before the first ordinary message and joins those
+ * parts without inserting a newline. Later ordinary messages are separate
+ * prompts, handled by the caller rather than joined into this string. */
 static int cli_build_prompt(int argc, char *argv[], int start, char **output) {
     char *buffer = NULL;
     size_t length = 0U;
@@ -927,7 +957,8 @@ static int cli_build_prompt(int argc, char *argv[], int start, char **output) {
         if (arg[0] == '@') {
             continue;
         }
-        if (cli_append_prompt_part(&buffer, &length, arg, message_count > 0) != 0) {
+        if (message_count == 0 &&
+            cli_append_prompt_part(&buffer, &length, arg, 0) != 0) {
             free(buffer);
             fprintf(stderr, "Out of memory\n");
             return -1;
@@ -943,7 +974,7 @@ static int cli_build_prompt(int argc, char *argv[], int start, char **output) {
 static int run_agent(const char *prompt, const pith_config_t *config,
                      int print_json, pith_session_t *session,
                      const char *system_prompt,
-                     const char *append_system_prompt) {
+                     const char *append_system_prompt, int print_result) {
     if (session == NULL) {
         fprintf(stderr, "Could not create session\n");
         return 1;
@@ -1018,6 +1049,12 @@ static int run_agent(const char *prompt, const pith_config_t *config,
         fprintf(stderr, "Agent run failed: %s\n", pith_error_message(ret));
         pith_agent_free(agent);
         return 1;
+    }
+    if (!print_result) {
+        /* Pi runs all print-mode messages before printing the last assistant
+         * response. Intermediate turns still update and persist the session. */
+        pith_agent_free(agent);
+        return 0;
     }
 
     /* Grow the output buffer until the full response fits. */
@@ -1430,32 +1467,36 @@ int cli_main(int argc, char *argv[]) {
 
     char *owned_session_dir = NULL;
     int custom_session_dir = 0;
-    if (session_dir_arg != NULL) {
-        custom_session_dir = 1;
-        owned_session_dir = cli_path_absolute_at(session_dir_arg, invocation_cwd);
-    } else {
-        const char *env_session_dir = getenv("PI_CODING_AGENT_SESSION_DIR");
-        char config_session_dir[4096];
-        if (env_session_dir != NULL && env_session_dir[0] != '\0') {
+    if (!no_session) {
+        if (session_dir_arg != NULL) {
             custom_session_dir = 1;
-            owned_session_dir = cli_path_absolute_at(env_session_dir, invocation_cwd);
-        } else if (pith_config_get(config, "session_dir", config_session_dir,
-                                   sizeof(config_session_dir)) == PITH_OK &&
-                   config_session_dir[0] != '\0') {
-            custom_session_dir = 1;
-            owned_session_dir = cli_path_absolute_at(config_session_dir, invocation_cwd);
+            owned_session_dir = cli_path_absolute_at(session_dir_arg, invocation_cwd);
         } else {
-            owned_session_dir = cli_default_session_dir(owned_agent_dir, target_cwd);
+            const char *env_session_dir = getenv("PI_CODING_AGENT_SESSION_DIR");
+            char config_session_dir[4096];
+            if (env_session_dir != NULL && env_session_dir[0] != '\0') {
+                custom_session_dir = 1;
+                owned_session_dir = cli_path_absolute_at(env_session_dir, invocation_cwd);
+            } else if (pith_config_get(config, "session_dir", config_session_dir,
+                                       sizeof(config_session_dir)) == PITH_OK &&
+                       config_session_dir[0] != '\0') {
+                custom_session_dir = 1;
+                owned_session_dir = cli_path_absolute_at(config_session_dir, invocation_cwd);
+            } else {
+                owned_session_dir = cli_default_session_dir(owned_agent_dir, target_cwd);
+            }
+        }
+        if (owned_session_dir == NULL || cli_make_dirs(owned_session_dir) != 0) {
+            fprintf(stderr, "Could not create session directory\n");
+            free(owned_agent_dir);
+            free(owned_session_dir);
+            free(prompt);
+            pith_config_free(config);
+            return 1;
         }
     }
-    if (owned_session_dir == NULL || cli_make_dirs(owned_session_dir) != 0) {
-        fprintf(stderr, "Could not create session directory\n");
-        free(owned_agent_dir);
-        free(owned_session_dir);
-        free(prompt);
-        pith_config_free(config);
-        return 1;
-    }
+    /* --no-session uses an in-memory manager and must not create a session
+     * directory, even when --session-dir or a settings value names one. */
 
     pith_session_t *session = NULL;
     char *source_path = NULL;
@@ -1478,7 +1519,8 @@ int cli_main(int argc, char *argv[]) {
                     return 1;
                 }
             }
-            source_path = cli_resolve_session(owned_session_dir, fork_source);
+            source_path = cli_resolve_session(owned_session_dir, fork_source,
+                                               invocation_cwd);
             pith_session_t *source = source_path != NULL ?
                                      pith_session_load(source_path) : NULL;
             if (source == NULL) {
@@ -1503,7 +1545,8 @@ int cli_main(int argc, char *argv[]) {
             /* Pi gives an explicit --session priority over --continue and
              * --resume. Keep that ordering so a combined command cannot
              * silently select a different project's newest session. */
-            source_path = cli_resolve_session(owned_session_dir, session_arg);
+            source_path = cli_resolve_session(owned_session_dir, session_arg,
+                                               invocation_cwd);
             session = source_path != NULL ? pith_session_load(source_path) : NULL;
             if (session != NULL) {
                 restore_session_cwd = 1;
@@ -1638,6 +1681,7 @@ int cli_main(int argc, char *argv[]) {
      * above, so stdin is still untouched for those commands. */
     if (!isatty(STDIN_FILENO)) {
         stdin_prompt = cli_read_stream(stdin);
+        cli_trim_stdin(stdin_prompt);
         if (stdin_prompt != NULL && stdin_prompt[0] != '\0') {
             if (prompt == NULL) {
                 prompt = stdin_prompt;
@@ -1668,13 +1712,47 @@ int cli_main(int argc, char *argv[]) {
         }
     }
 
-    if (prompt == NULL) {
-        result = 0;
-        goto cleanup;
+    int ordinary_messages = 0;
+    for (int i = optind; i < argc; ++i) {
+        if (argv[i][0] != '@') {
+            ++ordinary_messages;
+        }
     }
+    int remaining_messages = ordinary_messages > 0 ? ordinary_messages - 1 : 0;
+
+    result = 0;
     (void)print_only; /* The C core has no interactive TUI to select. */
-    result = run_agent(prompt, config, print_json, session,
-                       system_prompt, append_system_prompt);
+    if (prompt != NULL) {
+        result = run_agent(prompt, config, print_json, session,
+                           system_prompt, append_system_prompt,
+                           remaining_messages == 0);
+        if (result != 0) {
+            goto cleanup;
+        }
+    }
+
+    /* Pi consumes the first ordinary argument as the initial message and runs
+     * each later ordinary argument as another print-mode prompt. Only the final
+     * assistant response is printed by Pi's text print mode. */
+    if (remaining_messages > 0) {
+        int message_index = 0;
+        int remaining_index = 0;
+        for (int i = optind; i < argc; ++i) {
+            if (argv[i][0] == '@') {
+                continue;
+            }
+            if (message_index++ == 0) {
+                continue;
+            }
+            ++remaining_index;
+            result = run_agent(argv[i], config, print_json, session,
+                               system_prompt, append_system_prompt,
+                               remaining_index == remaining_messages);
+            if (result != 0) {
+                goto cleanup;
+            }
+        }
+    }
 
 cleanup:
     cli_free_prompt(prompt, stdin_prompt);

@@ -22,6 +22,7 @@
 typedef struct pith_config {
     char *agent_dir;
     char *cwd;
+    char *session_dir;
     char *model;
     char *provider;
     char *session_id;
@@ -58,6 +59,7 @@ pith_config_t *pith_config_new(void) {
     /* Default values */
     config->agent_dir = NULL;
     config->cwd = NULL;
+    config->session_dir = NULL;
     config->model = NULL;
     config->provider = NULL;
     config->session_id = NULL;
@@ -88,6 +90,7 @@ void pith_config_free(pith_config_t *config) {
     
     free(config->agent_dir);
     free(config->cwd);
+    free(config->session_dir);
     free(config->model);
     free(config->provider);
     free(config->session_id);
@@ -199,6 +202,7 @@ pith_config_t *pith_config_load(const char *path) {
 
     (void)config_string_field(root, "agent_dir", &config->agent_dir);
     (void)config_string_field(root, "cwd", &config->cwd);
+    (void)config_string_field(root, "session_dir", &config->session_dir);
     (void)config_string_field(root, "model", &config->model);
     (void)config_string_field(root, "provider", &config->provider);
     (void)config_string_field(root, "session_id", &config->session_id);
@@ -254,6 +258,9 @@ int pith_config_save(const pith_config_t *config, const char *path) {
         config_object_set(root, "cwd", pi_json_new_string(
             config->cwd != NULL ? config->cwd : "",
             config->cwd != NULL ? strlen(config->cwd) : 0U)) &&
+        config_object_set(root, "session_dir", pi_json_new_string(
+            config->session_dir != NULL ? config->session_dir : "",
+            config->session_dir != NULL ? strlen(config->session_dir) : 0U)) &&
         config_object_set(root, "model", pi_json_new_string(
             config->model != NULL ? config->model : "",
             config->model != NULL ? strlen(config->model) : 0U)) &&
@@ -311,6 +318,9 @@ int pith_config_get(const pith_config_t *config, const char *key,
     } else if (strcmp(key, "cwd") == 0) {
         strncpy(value, config->cwd ? config->cwd : "", value_size - 1);
         value[value_size - 1] = '\0';
+    } else if (strcmp(key, "session_dir") == 0) {
+        strncpy(value, config->session_dir ? config->session_dir : "", value_size - 1);
+        value[value_size - 1] = '\0';
     } else if (strcmp(key, "model") == 0) {
         strncpy(value, config->model ? config->model : "", value_size - 1);
         value[value_size - 1] = '\0';
@@ -352,6 +362,9 @@ int pith_config_set(pith_config_t *config, const char *key, const char *value) {
     } else if (strcmp(key, "cwd") == 0) {
         free(config->cwd);
         config->cwd = pith_util_strdup(value);
+    } else if (strcmp(key, "session_dir") == 0) {
+        free(config->session_dir);
+        config->session_dir = pith_util_strdup(value);
     } else if (strcmp(key, "model") == 0) {
         free(config->model);
         config->model = pith_util_strdup(value);
@@ -381,6 +394,9 @@ int pith_config_set(pith_config_t *config, const char *key, const char *value) {
         return PITH_ERR_NO_MEMORY;
     }
     if (strcmp(key, "cwd") == 0 && config->cwd == NULL) {
+        return PITH_ERR_NO_MEMORY;
+    }
+    if (strcmp(key, "session_dir") == 0 && config->session_dir == NULL) {
         return PITH_ERR_NO_MEMORY;
     }
     if (strcmp(key, "model") == 0 && config->model == NULL) {
