@@ -86,6 +86,9 @@ class Handler(BaseHTTPRequestHandler):
                 args = {"command": "printf tool-ok"} if tool_name == "bash" else {}
                 if tool_name == "codemode":
                     args = {"code": "const a = await tools.bash({command:'printf code-ok'}); return a.output;"}
+                elif tool_name == "mcp-codemode":
+                    tool_name = "codemode"
+                    args = {"code": "const r = await tools.mcp.demo.echo({text:'hello'}); return r;"}
                 elif tool_name == "write":
                     args = {"path": "written.txt", "content": "written"}
                 response = {"id": "c1", "model": "m",
@@ -157,6 +160,12 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     types = [e.get("type") for e in events]
     check("json events", result.returncode == 0 and events and events[0].get("type") == "session" and "agent_start" in types and "turn_start" in types and "message_update" in types and "tool_execution_start" in types and "agent_settled" in types, str(types))
     check("json event ordering", types.index("agent_start") < types.index("turn_start") < types.index("message_start"), str(types))
+    system_starts = [e for e in events if e.get("type") == "message_start" and e.get("message", {}).get("role") == "system"]
+    check("json system message", len(system_starts) == 1 and "sections" in system_starts[0]["message"], str(system_starts[:1]))
+    user_starts = [e for e in events if e.get("type") == "message_start" and e.get("message", {}).get("role") == "user"]
+    check("json user content blocks", user_starts and isinstance(user_starts[0]["message"].get("content"), list), str(user_starts[:1]))
+    assistant_ends = [e for e in events if e.get("type") == "message_end" and e.get("message", {}).get("role") == "assistant"]
+    check("json assistant metadata", assistant_ends and "durationMs" in assistant_ends[-1]["message"] and assistant_ends[-1]["message"].get("thinkingLevel") in ("off", "medium"), str(assistant_ends[-1:]))
 
     # Anthropic model with base URL override via models.json
     models = {"providers": {"myanth": {"baseUrl": f"http://127.0.0.1:{port}", "api": "anthropic-messages", "apiKey": "k",
@@ -178,6 +187,7 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     if files:
         lines = [json.loads(line) for line in files[0].read_text().splitlines() if line.strip()]
         check("session v3 entries", lines[0].get("type") == "session" and lines[0].get("version") == 3 and sum(1 for e in lines if e.get("type") == "message") >= 5, str(len(lines)))
+        check("session model and thinking entries", any(e.get("type") == "model_change" for e in lines) and any(e.get("type") == "thinking_level_change" for e in lines), str([e.get("type") for e in lines[:5]]))
         result = run(["--export", str(files[0]), str(root / "session.html")], sess_env)
         check("export html", result.returncode == 0 and (root / "session.html").exists() and "openai mock" in (root / "session.html").read_text(), result.stderr)
     result = run(["--session-id", "myid", "--provider", "myapi", "--model", "mymodel", "third"], sess_env, cwd=root)
@@ -206,7 +216,8 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
             pass
     responses = {r.get("id"): r for r in records if r.get("type") == "response"}
     check("rpc state", responses.get("1", {}).get("success") is True and responses["1"]["data"]["sessionId"], str(responses.get("1")))
-    check("rpc models", responses.get("2", {}).get("success") is True and len(responses["2"]["data"]["models"]) > 10, str(responses.get("2")))
+    available_models = responses.get("2", {}).get("data", {}).get("models", [])
+    check("rpc models", responses.get("2", {}).get("success") is True and len(available_models) >= 1 and any(m.get("id") == "claude-mock" for m in available_models), str(responses.get("2")))
     check("rpc name", responses.get("3", {}).get("success") is True, str(responses.get("3")))
     check("rpc entries", responses.get("4", {}).get("success") is True and "entries" in responses["4"]["data"], str(responses.get("4")))
     check("rpc bash", responses.get("5", {}).get("success") is True and responses["5"]["data"]["output"] == "rpc-bash", str(responses.get("5")))
@@ -281,8 +292,15 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     check("rpc async queue update", any(r.get("type") == "queue_update" and "steer-async" in r.get("steering", []) for r in async_records),
           str([r for r in async_records if r.get("type") == "queue_update"][:2]))
     check("rpc async settled", settled, str([r.get("type") for r in async_records][-10:]))
+    def user_text(message):
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+        return ""
     steer_delivered = any(r.get("type") == "message_end" and r.get("message", {}).get("role") == "user" and
-                          r.get("message", {}).get("content") == "steer-async" for r in async_records)
+                          user_text(r.get("message", {})) == "steer-async" for r in async_records)
     check("rpc async steer delivered", steer_delivered, str([r.get("type") for r in async_records][-10:]))
     if proc.stdin:
         proc.stdin.close()
@@ -291,6 +309,26 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
         proc.stderr.close()
     if proc.stdout:
         proc.stdout.close()
+
+    # MCP tool exposure: default codemode exposure is reachable from codemode scripts.
+    mcp_config = {"mcpServers": {"demo": {"command": "python3", "args": [str(Path(__file__).with_name("mcp_mock_server.py"))]}}}
+    (agent / "mcp.json").write_text(json.dumps(mcp_config))
+    result = run(["--mode", "json", "--no-session", "--provider", "myapi", "--model", "mymodel", "tool:mcp-codemode"], sess_env)
+    mcp_events = []
+    for line in result.stdout.splitlines():
+        try:
+            mcp_events.append(json.loads(line))
+        except Exception:
+            pass
+    tool_ends = [e for e in mcp_events if e.get("type") == "tool_execution_end" and e.get("toolName") == "codemode"]
+    tool_text = ""
+    if tool_ends:
+        content = tool_ends[-1].get("result", {}).get("content", [])
+        tool_text = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+    check("mcp codemode exposure", result.returncode == 0 and "ECHO:hello" in tool_text, tool_text + result.stderr)
+    system_msgs = [e for e in mcp_events if e.get("type") == "message_start" and e.get("message", {}).get("role") == "system"]
+    tools_section = system_msgs[0]["message"].get("sections", {}).get("tools", "") if system_msgs else ""
+    check("mcp auto enables codemode", "- codemode:" in tools_section and "mcp__demo__echo" not in tools_section, tools_section)
 
 server.shutdown()
 if failures:

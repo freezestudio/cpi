@@ -83,6 +83,50 @@ static bool valid_thinking_level(const char *level) {
     return false;
 }
 
+static size_t available_thinking_levels(const pi_ai_model_t *model, const char **out, size_t max) {
+    if (model == NULL) {
+        size_t count = 0;
+        for (size_t i = 0; THINKING_LEVELS[i] != NULL && count < max; ++i) out[count++] = THINKING_LEVELS[i];
+        return count;
+    }
+    if (!model->reasoning) {
+        if (max > 0) out[0] = "off";
+        return max > 0 ? 1 : 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; THINKING_LEVELS[i] != NULL && count < max; ++i) {
+        const char *level = THINKING_LEVELS[i];
+        bool extended = strcmp(level, "xhigh") == 0 || strcmp(level, "max") == 0;
+        pi_json *mapped = model->thinking_level_map != NULL && model->thinking_level_map->type == PI_JSON_OBJECT
+            ? pi_json_object_get(model->thinking_level_map, level) : NULL;
+        if (mapped != NULL && mapped->type == PI_JSON_NULL) continue;
+        if (extended && mapped == NULL) continue;
+        out[count++] = level;
+    }
+    if (count == 0 && max > 0) out[count++] = "off";
+    return count;
+}
+
+static const char *clamp_thinking_level(const pi_ai_model_t *model, const char *level) {
+    const char *levels[8];
+    size_t count = available_thinking_levels(model, levels, 8);
+    if (level != NULL) {
+        for (size_t i = 0; i < count; ++i) if (strcmp(levels[i], level) == 0) return levels[i];
+    }
+    int requested = -1;
+    for (size_t i = 0; THINKING_LEVELS[i] != NULL; ++i) {
+        if (level != NULL && strcmp(THINKING_LEVELS[i], level) == 0) { requested = (int)i; break; }
+    }
+    if (requested < 0) return count > 0 ? levels[0] : "off";
+    for (size_t i = (size_t)requested; THINKING_LEVELS[i] != NULL; ++i) {
+        for (size_t j = 0; j < count; ++j) if (strcmp(levels[j], THINKING_LEVELS[i]) == 0) return levels[j];
+    }
+    for (int i = requested - 1; i >= 0; --i) {
+        for (size_t j = 0; j < count; ++j) if (strcmp(levels[j], THINKING_LEVELS[i]) == 0) return levels[j];
+    }
+    return count > 0 ? levels[0] : "off";
+}
+
 static char *read_optional_text_or_file(const char *value) {
     if (value == NULL || value[0] == '\0') return NULL;
     if (pi_path_is_file(value)) {
@@ -177,6 +221,71 @@ static void runtime_mcp_add(pi_ca_runtime_t *runtime, pi_ca_mcp_connection_t con
         runtime->mcp_cap = cap;
     }
     runtime->mcp[runtime->mcp_count++] = connection;
+}
+
+static bool valid_mcp_exposure(const char *exposure) {
+    return exposure != NULL && (strcmp(exposure, "codemode") == 0 || strcmp(exposure, "deferred") == 0 ||
+                                strcmp(exposure, "direct") == 0 || strcmp(exposure, "hidden") == 0);
+}
+
+static const char *runtime_mcp_tool_exposure(const pi_ca_mcp_connection_t *conn, const char *tool_name) {
+    if (conn != NULL && conn->tool_exposure != NULL && conn->tool_exposure->type == PI_JSON_OBJECT && tool_name != NULL) {
+        const char *override = pi_json_value_string(conn->tool_exposure, tool_name, NULL);
+        if (valid_mcp_exposure(override)) return override;
+    }
+    if (conn != NULL && valid_mcp_exposure(conn->exposure)) return conn->exposure;
+    return "codemode";
+}
+
+static bool runtime_mcp_has_exposure(const pi_ca_runtime_t *runtime, const char *exposure) {
+    for (size_t i = 0; i < runtime->mcp_count; ++i) {
+        const pi_ca_mcp_connection_t *conn = &runtime->mcp[i];
+        if (conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) continue;
+        for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
+            const char *name = pi_json_value_string(conn->tools->u.array.items[j], "name", "");
+            if (strcmp(runtime_mcp_tool_exposure(conn, name), exposure) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static bool runtime_mcp_auto_enable_codemode(const pi_ca_runtime_t *runtime) {
+    bool enabled = true;
+    char *agent_path = pi_path_join(runtime->agent_dir, "mcp.json");
+    pi_json *agent_cfg = pi_mcp_config_load(agent_path);
+    free(agent_path);
+    if (agent_cfg != NULL && pi_json_has(agent_cfg, "autoEnableCodemode")) {
+        enabled = pi_json_value_bool(agent_cfg, "autoEnableCodemode", 1);
+    }
+    pi_json_free(agent_cfg);
+    if (runtime->settings.project_trusted && runtime->cwd != NULL) {
+        char *project_path = pi_path_join(runtime->cwd, ".pi/mcp.json");
+        pi_json *project_cfg = pi_mcp_config_load(project_path);
+        free(project_path);
+        if (project_cfg != NULL && pi_json_has(project_cfg, "autoEnableCodemode")) {
+            enabled = pi_json_value_bool(project_cfg, "autoEnableCodemode", 1);
+        }
+        pi_json_free(project_cfg);
+    }
+    return enabled;
+}
+
+static const pi_json *runtime_find_mcp_tool(const pi_ca_runtime_t *runtime, const char *full_name) {
+    if (runtime == NULL || full_name == NULL || strncmp(full_name, "mcp__", 5) != 0) return NULL;
+    for (size_t i = 0; i < runtime->mcp_count; ++i) {
+        const pi_ca_mcp_connection_t *conn = &runtime->mcp[i];
+        char *prefix = pi_asprintf("mcp__%s__", conn->name);
+        bool match = pi_str_startswith(full_name, prefix);
+        size_t plen = strlen(prefix);
+        free(prefix);
+        if (!match || conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) continue;
+        const char *short_name = full_name + plen;
+        for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
+            const pi_json *tool = conn->tools->u.array.items[j];
+            if (strcmp(pi_json_value_string(tool, "name", ""), short_name) == 0) return tool;
+        }
+    }
+    return NULL;
 }
 
 static bool runtime_wildcard_match(const char *pattern, const char *text) {
@@ -275,9 +384,19 @@ static void runtime_connect_mcp(pi_ca_runtime_t *runtime) {
         connection.client = client;
         connection.tools = tools;
         connection.connected = true;
+        const char *exposure = pi_json_value_string(config, "exposure", "codemode");
+        connection.exposure = pi_strdup(valid_mcp_exposure(exposure) ? exposure : "codemode");
+        pi_json *tool_exposure = pi_json_object_get(config, "toolExposure");
+        connection.tool_exposure = tool_exposure != NULL ? pi_json_copy(tool_exposure) : NULL;
         runtime_mcp_add(runtime, connection);
     }
     pi_json_free(servers);
+    if (runtime_mcp_has_exposure(runtime, "codemode") && runtime_mcp_auto_enable_codemode(runtime)) {
+        runtime->selection.codemode = true;
+    }
+    if (runtime_mcp_has_exposure(runtime, "deferred")) {
+        runtime->selection.tool_search = true;
+    }
 }
 
 static int runtime_agent_event(const char *event_type, const pi_json *event, void *user_data);
@@ -359,6 +478,8 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
         for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
             const pi_json *tool = conn->tools->u.array.items[j];
             const char *tool_name = pi_json_value_string(tool, "name", "");
+            const char *exposure = runtime_mcp_tool_exposure(conn, tool_name);
+            if (strcmp(exposure, "direct") != 0) continue;
             char *full = pi_mcp_tool_full_name(conn->name, tool_name);
             if (!mcp_tool_selected(runtime->options, full)) { free(full); continue; }
             const char *description = pi_json_value_string(tool, "description", "");
@@ -368,13 +489,21 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
         }
     }
     for (size_t i = 0; i < runtime->loaded_tools.count; ++i) {
-        const pi_ca_tool_def_t *def = pi_ca_tools_find(runtime->loaded_tools.items[i]);
-        if (def == NULL) continue;
-        char *perr = NULL;
-        pi_json *params = pi_json_parse(def->parameters_json, strlen(def->parameters_json), &perr);
-        free(perr);
-        pi_agent_set_tool(runtime->agent, def->name, def->description, params);
-        pi_json_free(params);
+        const char *loaded_name = runtime->loaded_tools.items[i];
+        const pi_ca_tool_def_t *def = pi_ca_tools_find(loaded_name);
+        if (def != NULL) {
+            char *perr = NULL;
+            pi_json *params = pi_json_parse(def->parameters_json, strlen(def->parameters_json), &perr);
+            free(perr);
+            pi_agent_set_tool(runtime->agent, def->name, def->description, params);
+            pi_json_free(params);
+            continue;
+        }
+        const pi_json *mcp_tool = runtime_find_mcp_tool(runtime, loaded_name);
+        if (mcp_tool != NULL) {
+            pi_agent_set_tool(runtime->agent, loaded_name, pi_json_value_string(mcp_tool, "description", ""),
+                              pi_json_object_get(mcp_tool, "inputSchema"));
+        }
     }
     if (runtime_mcp_resource_tools_enabled(runtime)) {
         const char *list_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"}}}";
@@ -387,6 +516,29 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
         pi_json_free(s1);
         pi_json_free(s2);
     }
+}
+
+static pi_json *runtime_build_system_sections(pi_ca_runtime_t *runtime) {
+    char *custom = read_optional_text_or_file(runtime->options->system_prompt);
+    pi_buf_t append_buf;
+    pi_buf_init(&append_buf);
+    for (size_t i = 0; i < runtime->options->append_system_prompts.count; ++i) {
+        char *text = read_optional_text_or_file(runtime->options->append_system_prompts.items[i]);
+        if (text != NULL) {
+            if (append_buf.len > 0) pi_buf_append(&append_buf, "\n\n");
+            pi_buf_append(&append_buf, text);
+            free(text);
+        }
+    }
+    pi_json *sections = pi_ca_build_system_sections(&runtime->resources, runtime->cwd, custom,
+                                                    append_buf.len > 0 ? pi_buf_cstr(&append_buf) : NULL,
+                                                    runtime->model != NULL ? runtime->model->name : NULL,
+                                                    runtime->model != NULL ? runtime->model->provider : NULL,
+                                                    runtime->model != NULL ? runtime->model->id : NULL,
+                                                    &runtime->selection, NULL);
+    free(custom);
+    pi_buf_free(&append_buf);
+    return sections;
 }
 
 static char *runtime_build_prompt(pi_ca_runtime_t *runtime) {
@@ -412,6 +564,33 @@ static char *runtime_build_prompt(pi_ca_runtime_t *runtime) {
     return prompt;
 }
 
+static pi_json *runtime_last_system_message(pi_ca_runtime_t *runtime) {
+    if (runtime == NULL || runtime->session == NULL) return NULL;
+    pi_json *path = pi_ca_session_active_path(runtime->session);
+    pi_json *result = NULL;
+    for (size_t i = path->u.array.count; i > 0; --i) {
+        pi_json *entry = path->u.array.items[i - 1];
+        if (strcmp(pi_json_value_string(entry, "type", ""), "message") != 0) continue;
+        pi_json *message = pi_json_object_get(entry, "message");
+        if (message == NULL || strcmp(pi_json_value_string(message, "role", ""), "system") != 0) continue;
+        const char *content = pi_json_value_string(message, "content", NULL);
+        (void)content;
+        result = pi_json_copy(message);
+        break;
+    }
+    pi_json_free(path);
+    return result;
+}
+
+static void runtime_sync_agent_system_message(pi_ca_runtime_t *runtime) {
+    if (runtime == NULL || runtime->agent == NULL) return;
+    pi_json *message = runtime_last_system_message(runtime);
+    if (message != NULL) {
+        pi_agent_set_system_message(runtime->agent, message);
+        pi_json_free(message);
+    }
+}
+
 int pi_ca_runtime_reload_agent(pi_ca_runtime_t *runtime) {
     if (runtime->model == NULL) return 0;
     char *error = NULL;
@@ -421,44 +600,28 @@ int pi_ca_runtime_reload_agent(pi_ca_runtime_t *runtime) {
     char *prompt = runtime_build_prompt(runtime);
     pi_agent_set_system_prompt(runtime->agent, prompt);
     free(prompt);
+    runtime_sync_agent_system_message(runtime);
     return 0;
 }
 
-static char *runtime_last_system_prompt_in_session(pi_ca_runtime_t *runtime) {
-    pi_json *path = pi_ca_session_active_path(runtime->session);
-    char *result = NULL;
-    for (size_t i = path->u.array.count; i > 0; --i) {
-        pi_json *entry = path->u.array.items[i - 1];
-        if (strcmp(pi_json_value_string(entry, "type", ""), "message") != 0) continue;
-        pi_json *message = pi_json_object_get(entry, "message");
-        if (message == NULL || strcmp(pi_json_value_string(message, "role", ""), "system") != 0) continue;
-        pi_json *sections = pi_json_object_get(message, "sections");
-        if (sections != NULL && sections->type == PI_JSON_OBJECT) {
-            pi_json *value = sections->u.object.count > 0 ? sections->u.object.pairs[0].value : NULL;
-            if (value != NULL && value->type == PI_JSON_STRING) result = pi_strndup(value->u.string.ptr, value->u.string.len);
-        }
-        break;
-    }
-    pi_json_free(path);
-    return result;
-}
-
 static void runtime_ensure_system_entry(pi_ca_runtime_t *runtime) {
-    char *prompt = runtime_build_prompt(runtime);
-    char *previous = runtime_last_system_prompt_in_session(runtime);
-    if (previous != NULL && strcmp(previous, prompt) == 0) {
-        free(previous);
-        free(prompt);
-        return;
+    pi_json *sections = runtime_build_system_sections(runtime);
+    pi_json *previous = runtime_last_system_message(runtime);
+    if (previous != NULL) {
+        pi_json *prev_sections = pi_json_object_get(previous, "sections");
+        if (prev_sections != NULL && pi_json_equal(prev_sections, sections)) {
+            pi_json_free(previous);
+            pi_json_free(sections);
+            runtime_sync_agent_system_message(runtime);
+            return;
+        }
+        pi_json_free(previous);
     }
-    free(previous);
-    pi_json *sections = pi_json_new_object();
-    pi_json_object_set_cstr(sections, "preamble", prompt);
     pi_json *tools = pi_ca_tools_definitions(&runtime->selection, NULL);
     pi_ca_session_append_system_message(runtime->session, "", sections, tools, NULL);
     pi_json_free(sections);
     pi_json_free(tools);
-    free(prompt);
+    runtime_sync_agent_system_message(runtime);
 }
 
 static int runtime_tool_callback(const char *tool_name, const pi_json *args,
@@ -595,7 +758,28 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
     context.cwd = runtime->cwd;
     context.codemode_store = runtime->codemode_store;
     context.verbose = runtime->options->verbose;
+    context.call_tool = runtime_tool_callback;
+    context.tool_user_data = runtime;
     pi_json *all_tools = pi_ca_tools_definitions(NULL, NULL);
+    for (size_t ci = 0; ci < runtime->mcp_count; ++ci) {
+        const pi_ca_mcp_connection_t *conn = &runtime->mcp[ci];
+        if (conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) continue;
+        for (size_t ti = 0; ti < conn->tools->u.array.count; ++ti) {
+            const pi_json *tool = conn->tools->u.array.items[ti];
+            const char *mcp_tool_name = pi_json_value_string(tool, "name", "");
+            const char *exposure = runtime_mcp_tool_exposure(conn, mcp_tool_name);
+            if (strcmp(exposure, "hidden") == 0) continue;
+            char *full = pi_mcp_tool_full_name(conn->name, mcp_tool_name);
+            if (!mcp_tool_selected(runtime->options, full)) { free(full); continue; }
+            pi_json *entry = pi_json_new_object();
+            pi_json_object_set_cstr(entry, "name", full);
+            pi_json_object_set(entry, "description", pi_json_new_cstr(pi_json_value_string(tool, "description", "")));
+            pi_json *schema = pi_json_object_get(tool, "inputSchema");
+            pi_json_object_set(entry, "parameters", schema != NULL ? pi_json_copy(schema) : pi_json_new_object());
+            pi_json_array_push(all_tools, entry);
+            free(full);
+        }
+    }
     context.all_tools = all_tools;
     pi_json *store_before = strcmp(tool_name, "codemode") == 0 ? pi_json_copy(runtime->codemode_store) : NULL;
     pi_ca_tool_result_t result;
@@ -622,6 +806,51 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
             pi_json_free(params);
             changed = true;
         }
+        pi_buf_t mcp_matches;
+        pi_buf_init(&mcp_matches);
+        for (size_t ci = 0; ci < runtime->mcp_count; ++ci) {
+            const pi_ca_mcp_connection_t *conn = &runtime->mcp[ci];
+            if (conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) continue;
+            for (size_t ti = 0; ti < conn->tools->u.array.count; ++ti) {
+                const pi_json *tool = conn->tools->u.array.items[ti];
+                const char *mcp_tool_name = pi_json_value_string(tool, "name", "");
+                if (strcmp(runtime_mcp_tool_exposure(conn, mcp_tool_name), "deferred") != 0) continue;
+                char *full = pi_mcp_tool_full_name(conn->name, mcp_tool_name);
+                if (!mcp_tool_selected(runtime->options, full) || pi_strlist_contains(&runtime->loaded_tools, full)) {
+                    free(full);
+                    continue;
+                }
+                const char *description = pi_json_value_string(tool, "description", "");
+                char *hay = pi_asprintf("%s %s", full, description);
+                char *lower_h = pi_str_lower(hay);
+                free(hay);
+                bool match = strstr(lower_h, lower_q) != NULL || pi_fuzzy_match(lower_q, lower_h).matches;
+                free(lower_h);
+                if (!match) { free(full); continue; }
+                pi_strlist_push(&runtime->loaded_tools, full);
+                pi_json *params = pi_json_object_get(tool, "inputSchema");
+                if (runtime->agent != NULL) pi_agent_set_tool(runtime->agent, full, description, params);
+                if (mcp_matches.len > 0) pi_buf_append_char(&mcp_matches, '\n');
+                pi_buf_appendf(&mcp_matches, "- %s: %s", full, description);
+                changed = true;
+                free(full);
+            }
+        }
+        if (mcp_matches.len > 0 && result.content != NULL && result.content->type == PI_JSON_ARRAY && result.content->u.array.count > 0) {
+            pi_json *first = result.content->u.array.items[0];
+            if (first != NULL && strcmp(pi_json_value_string(first, "type", ""), "text") == 0) {
+                const char *existing = pi_json_value_string(first, "text", "");
+                char *combined = NULL;
+                if (existing[0] == '\0' || strcmp(existing, "No matching tools") == 0) {
+                    combined = pi_strdup(pi_buf_cstr(&mcp_matches));
+                } else {
+                    combined = pi_asprintf("%s\n%s", existing, pi_buf_cstr(&mcp_matches));
+                }
+                pi_json_object_set_cstr(first, "text", combined);
+                free(combined);
+            }
+        }
+        pi_buf_free(&mcp_matches);
         free(lower_q);
         if (changed) {
             pi_json *tools_json = pi_json_new_array();
@@ -981,6 +1210,37 @@ static bool model_matches_extended_scope(const pi_ai_model_t *model, const char 
     return matched;
 }
 
+static void runtime_scan_session_selection(const pi_ca_runtime_t *runtime,
+                                           char **model_provider, char **model_id,
+                                           char **thinking_level) {
+    if (model_provider != NULL) *model_provider = NULL;
+    if (model_id != NULL) *model_id = NULL;
+    if (thinking_level != NULL) *thinking_level = NULL;
+    if (runtime == NULL || runtime->session == NULL) return;
+    pi_json *path = pi_ca_session_active_path(runtime->session);
+    for (size_t i = 0; i < path->u.array.count; ++i) {
+        pi_json *entry = path->u.array.items[i];
+        const char *type = pi_json_value_string(entry, "type", "");
+        if (strcmp(type, "model_change") == 0) {
+            const char *provider = pi_json_value_string(entry, "provider", NULL);
+            const char *id = pi_json_value_string(entry, "modelId", NULL);
+            if (provider != NULL && id != NULL) {
+                free(*model_provider);
+                free(*model_id);
+                *model_provider = pi_strdup(provider);
+                *model_id = pi_strdup(id);
+            }
+        } else if (strcmp(type, "thinking_level_change") == 0) {
+            const char *level = pi_json_value_string(entry, "thinkingLevel", NULL);
+            if (level != NULL) {
+                free(*thinking_level);
+                *thinking_level = pi_strdup(level);
+            }
+        }
+    }
+    pi_json_free(path);
+}
+
 int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *options, char **error) {
     pi_ca_runtime_init_struct(runtime);
     runtime->options = options;
@@ -1031,28 +1291,45 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     }
     pi_ca_catalog_init(&runtime->catalog, runtime->agent_dir);
     runtime->api_key = options->api_key != NULL ? pi_strdup(options->api_key) : NULL;
+    char *recorded_provider = NULL;
+    char *recorded_model = NULL;
+    char *recorded_thinking = NULL;
+    runtime_scan_session_selection(runtime, &recorded_provider, &recorded_model, &recorded_thinking);
     char *model_thinking = NULL;
     if (options->model != NULL && options->model[0] != '\0') {
         runtime->model = runtime_resolve_model_pattern(runtime, options->model, &model_thinking, error);
-        if (runtime->model == NULL) return -1;
+        if (runtime->model == NULL) {
+            free(recorded_provider); free(recorded_model); free(recorded_thinking);
+            return -1;
+        }
     } else if (options->models_scope != NULL && options->models_scope[0] != '\0') {
         for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
             pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
-            if (model_matches_extended_scope(candidate, runtime->options->models_scope)) {
+            if (!model_matches_extended_scope(candidate, runtime->options->models_scope)) continue;
+            char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->api_key);
+            bool available = key != NULL && key[0] != '\0';
+            free(key);
+            if (available) {
                 runtime->model = pi_ai_model_copy(candidate);
                 break;
             }
         }
         if (runtime->model == NULL && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
-            if (error != NULL) *error = pi_asprintf("No models match --models: %s", options->models_scope);
+            if (error != NULL) *error = pi_asprintf("No available models match --models: %s", options->models_scope);
+            free(recorded_provider); free(recorded_model); free(recorded_thinking);
             return -1;
         }
+    } else if (recorded_provider != NULL && recorded_model != NULL) {
+        pi_ai_model_t *recorded = pi_ai_model_find_exact(&runtime->catalog.models, recorded_provider, recorded_model);
+        if (recorded != NULL) runtime->model = pi_ai_model_copy(recorded);
+        else runtime->model = runtime_pick_default_model(runtime);
     } else {
         runtime->model = runtime_pick_default_model(runtime);
-        if (runtime->model == NULL && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
-            if (error != NULL) *error = pi_strdup("No model configured. Provide --model and --provider or configure credentials.");
-            return -1;
-        }
+    }
+    if (runtime->model == NULL && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
+        if (error != NULL && *error == NULL) *error = pi_strdup("No model configured. Provide --model and --provider or configure credentials.");
+        free(recorded_provider); free(recorded_model); free(recorded_thinking);
+        return -1;
     }
     if (runtime->model != NULL && (runtime->api_key == NULL || runtime->api_key[0] == '\0')) {
         free(runtime->api_key);
@@ -1060,6 +1337,7 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     }
     const char *thinking = options->thinking;
     if (thinking == NULL || thinking[0] == '\0') thinking = model_thinking;
+    if ((thinking == NULL || thinking[0] == '\0') && recorded_thinking != NULL) thinking = recorded_thinking;
     if ((thinking == NULL || thinking[0] == '\0') && runtime->model != NULL) {
         pi_json *per_model = pi_ca_settings_get(&runtime->settings, "modelThinkingLevels");
         if (per_model != NULL && per_model->type == PI_JSON_OBJECT) {
@@ -1080,11 +1358,23 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
         free(model_thinking);
         return -1;
     }
-    if (runtime->model != NULL && !runtime->model->reasoning) thinking = "off";
-    if (runtime->model != NULL && runtime->model->thinking_level_map == NULL &&
-        (strcmp(thinking, "xhigh") == 0 || strcmp(thinking, "max") == 0)) thinking = "high";
+    thinking = clamp_thinking_level(runtime->model, thinking);
     runtime->thinking_level = pi_strdup(thinking);
     free(model_thinking);
+    if (runtime->model != NULL) {
+        bool model_recorded = recorded_provider != NULL && recorded_model != NULL &&
+                              strcmp(recorded_provider, runtime->model->provider) == 0 &&
+                              strcmp(recorded_model, runtime->model->id) == 0;
+        if (!model_recorded) {
+            pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
+        }
+    }
+    if (recorded_thinking == NULL || strcmp(recorded_thinking, runtime->thinking_level) != 0) {
+        pi_ca_session_append_thinking_change(runtime->session, runtime->thinking_level);
+    }
+    free(recorded_provider);
+    free(recorded_model);
+    free(recorded_thinking);
 
     pi_ca_resources_init(&runtime->resources);
     pi_ca_resources_load(&runtime->resources, runtime->cwd, runtime->agent_dir, &runtime->settings,
@@ -1139,6 +1429,8 @@ void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
     pi_strlist_free(&runtime->loaded_tools);
     for (size_t i = 0; i < runtime->mcp_count; ++i) {
         free(runtime->mcp[i].name);
+        free(runtime->mcp[i].exposure);
+        pi_json_free(runtime->mcp[i].tool_exposure);
         pi_mcp_client_free(runtime->mcp[i].client);
         pi_json_free(runtime->mcp[i].tools);
     }
@@ -1173,9 +1465,9 @@ static char *estimate_context_text(pi_ca_runtime_t *runtime) {
 
 static long long estimate_context_tokens(pi_ca_runtime_t *runtime) {
     char *text = estimate_context_text(runtime);
-    long long tokens = (long long)pi_token_estimate(text, strlen(text));
+    long long tokens = text[0] == '\0' ? 0 : (long long)pi_token_estimate(text, strlen(text));
     free(text);
-    return tokens > 0 ? tokens : 1;
+    return tokens;
 }
 
 int pi_ca_runtime_compact(pi_ca_runtime_t *runtime, const char *reason,
@@ -1389,6 +1681,13 @@ static void rpc_emit_queue_update(pi_ca_runtime_t *runtime) {
     pi_ca_runtime_emit(runtime, "queue_update", queue);
 }
 
+static void runtime_sync_agent_messages(pi_ca_runtime_t *runtime) {
+    if (runtime == NULL || runtime->agent == NULL) return;
+    pi_json *messages = pi_ca_session_context_messages(runtime->session);
+    pi_agent_set_messages(runtime->agent, messages);
+    pi_json_free(messages);
+}
+
 int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
     runtime->rpc_events = true;
     char *line = NULL;
@@ -1552,6 +1851,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 pi_ca_session_free(runtime->session);
                 runtime->session = new_session;
                 runtime_load_codemode_store(runtime);
+                runtime_sync_agent_messages(runtime);
                 data = pi_json_new_object();
                 pi_json_object_set_bool(data, "cancelled", 0);
             }
@@ -1565,7 +1865,6 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             pi_json_object_set_cstr(data, "followUpMode", runtime->follow_up_mode);
             const char *path = pi_ca_session_path(runtime->session);
             if (path[0] != '\0') pi_json_object_set_cstr(data, "sessionFile", path);
-            else pi_json_object_set(data, "sessionFile", pi_json_new_null());
             pi_json_object_set_cstr(data, "sessionId", pi_ca_session_id(runtime->session));
             if (pi_ca_session_name(runtime->session)[0] != '\0') pi_json_object_set_cstr(data, "sessionName", pi_ca_session_name(runtime->session));
             pi_json_object_set_bool(data, "autoCompactionEnabled", runtime->auto_compaction);
@@ -1582,80 +1881,120 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 success = false;
                 error = pi_asprintf("Model not found: %s/%s", provider != NULL ? provider : "", model_id != NULL ? model_id : "");
             } else {
-                pi_ai_model_free(runtime->model);
-                runtime->model = pi_ai_model_copy(model);
-                if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
-                else pi_agent_set_model(runtime->agent, runtime->model);
-                if (!runtime->model->reasoning) {
-                    free(runtime->thinking_level);
-                    runtime->thinking_level = pi_strdup("off");
-                    if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
+                char *key = pi_ca_catalog_api_key(&runtime->catalog, model->provider, runtime->options->api_key);
+                if (key == NULL || key[0] == '\0') {
+                    success = false;
+                    error = pi_asprintf("Model not found: %s/%s", provider != NULL ? provider : "", model_id != NULL ? model_id : "");
+                } else {
+                    pi_ai_model_free(runtime->model);
+                    runtime->model = pi_ai_model_copy(model);
+                    if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
+                    else pi_agent_set_model(runtime->agent, runtime->model);
+                    if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
+                        free(runtime->thinking_level);
+                        runtime->thinking_level = pi_strdup("off");
+                        if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
+                        pi_ca_session_append_thinking_change(runtime->session, "off");
+                        pi_json *ev = pi_json_new_object();
+                        pi_json_object_set_cstr(ev, "level", "off");
+                        pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
+                    }
+                    pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
+                    data = pi_ai_model_to_json(runtime->model);
                 }
-                pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
-                data = pi_ai_model_to_json(runtime->model);
+                free(key);
             }
         } else if (strcmp(type, "cycle_model") == 0) {
-            if (runtime->catalog.models.count <= 1) {
+            const pi_ai_model_t **available = NULL;
+            size_t available_count = 0;
+            size_t available_cap = 0;
+            for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+                pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
+                if (runtime->options->models_scope != NULL && runtime->options->models_scope[0] != '\0' &&
+                    !model_matches_extended_scope(candidate, runtime->options->models_scope)) continue;
+                char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->options->api_key);
+                bool has_key = key != NULL && key[0] != '\0';
+                free(key);
+                if (!has_key) continue;
+                if (available_count == available_cap) {
+                    available_cap = available_cap == 0 ? 16 : available_cap * 2;
+                    available = pi_realloc(available, available_cap * sizeof(*available));
+                }
+                available[available_count++] = candidate;
+            }
+            if (available_count <= 1) {
                 data = pi_json_new_null();
             } else {
-                pi_ai_model_t *next = NULL;
-                size_t count = runtime->catalog.models.count;
-                for (size_t step = 1; step <= count; ++step) {
-                    size_t index = (runtime->model_cycle_index + step) % count;
-                    pi_ai_model_t *candidate = &runtime->catalog.models.items[index];
-                    if (runtime->options->models_scope == NULL || runtime->options->models_scope[0] == '\0' ||
-                        model_matches_extended_scope(candidate, runtime->options->models_scope)) {
-                        runtime->model_cycle_index = index;
-                        next = candidate;
-                        break;
-                    }
+                size_t current = 0;
+                for (size_t i = 0; i < available_count; ++i) {
+                    if (runtime->model != NULL && strcmp(available[i]->provider, runtime->model->provider) == 0 &&
+                        strcmp(available[i]->id, runtime->model->id) == 0) { current = i; break; }
                 }
-                if (next == NULL) next = &runtime->catalog.models.items[(runtime->model_cycle_index + 1) % count];
+                const pi_ai_model_t *next = available[(current + 1) % available_count];
                 pi_ai_model_free(runtime->model);
                 runtime->model = pi_ai_model_copy(next);
                 if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
                 else pi_agent_set_model(runtime->agent, runtime->model);
+                if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
+                    free(runtime->thinking_level);
+                    runtime->thinking_level = pi_strdup("off");
+                    if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
+                    pi_ca_session_append_thinking_change(runtime->session, "off");
+                    pi_json *ev = pi_json_new_object();
+                    pi_json_object_set_cstr(ev, "level", "off");
+                    pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
+                }
+                pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
                 data = pi_json_new_object();
                 pi_json_object_set(data, "model", pi_ai_model_to_json(runtime->model));
                 pi_json_object_set_cstr(data, "thinkingLevel", runtime->thinking_level);
-                pi_json_object_set_bool(data, "isScoped", 0);
+                pi_json_object_set_bool(data, "isScoped", runtime->options->models_scope != NULL && runtime->options->models_scope[0] != '\0');
             }
+            free(available);
         } else if (strcmp(type, "get_available_models") == 0) {
             data = pi_json_new_object();
-            pi_json_object_set(data, "models", pi_ca_catalog_available_json(&runtime->catalog));
+            pi_json_object_set(data, "models", pi_ca_catalog_available_json_for(&runtime->catalog, runtime->options->api_key));
         } else if (strcmp(type, "set_thinking_level") == 0) {
             const char *level = pi_json_value_string(command, "level", NULL);
             if (!valid_thinking_level(level)) { success = false; error = pi_strdup("Invalid thinking level"); }
             else {
-                free(runtime->thinking_level);
-                runtime->thinking_level = pi_strdup(level);
-                if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, level);
-                pi_ca_session_append_thinking_change(runtime->session, level);
-                pi_json *ev = pi_json_new_object();
-                pi_json_object_set_cstr(ev, "level", level);
-                pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
+                const char *effective = clamp_thinking_level(runtime->model, level);
+                if (runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0) {
+                    free(runtime->thinking_level);
+                    runtime->thinking_level = pi_strdup(effective);
+                    if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, effective);
+                    pi_ca_session_append_thinking_change(runtime->session, effective);
+                    pi_json *ev = pi_json_new_object();
+                    pi_json_object_set_cstr(ev, "level", effective);
+                    pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
+                }
             }
         } else if (strcmp(type, "cycle_thinking_level") == 0) {
-            if (runtime->model == NULL || !runtime->model->reasoning) data = pi_json_new_null();
+            const char *levels[8];
+            size_t level_count = available_thinking_levels(runtime->model, levels, 8);
+            if (level_count <= 1) data = pi_json_new_null();
             else {
-                static const char *levels[] = {"off", "minimal", "low", "medium", "high", NULL};
-                int current = 0;
-                for (int i = 0; levels[i] != NULL; ++i) if (strcmp(levels[i], runtime->thinking_level) == 0) current = i;
-                const char *next = levels[(current + 1) % 5];
+                size_t current = 0;
+                for (size_t i = 0; i < level_count; ++i) {
+                    if (strcmp(levels[i], runtime->thinking_level) == 0) { current = i; break; }
+                }
+                const char *next = levels[(current + 1) % level_count];
                 free(runtime->thinking_level);
                 runtime->thinking_level = pi_strdup(next);
                 if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, next);
+                pi_ca_session_append_thinking_change(runtime->session, next);
+                pi_json *ev = pi_json_new_object();
+                pi_json_object_set_cstr(ev, "level", next);
+                pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
                 data = pi_json_new_object();
                 pi_json_object_set_cstr(data, "level", next);
             }
         } else if (strcmp(type, "get_available_thinking_levels") == 0) {
             data = pi_json_new_object();
             pi_json *levels = pi_json_new_array();
-            if (runtime->model != NULL && runtime->model->reasoning) {
-                for (int i = 0; i < 5; ++i) pi_json_array_push_cstr(levels, THINKING_LEVELS[i]);
-            } else {
-                pi_json_array_push_cstr(levels, "off");
-            }
+            const char *available_levels[8];
+            size_t level_count = available_thinking_levels(runtime->model, available_levels, 8);
+            for (size_t i = 0; i < level_count; ++i) pi_json_array_push_cstr(levels, available_levels[i]);
             pi_json_object_set(data, "levels", levels);
         } else if (strcmp(type, "set_steering_mode") == 0 || strcmp(type, "set_follow_up_mode") == 0) {
             const char *mode = pi_json_value_string(command, "mode", NULL);
@@ -1851,6 +2190,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                     pi_ca_session_free(runtime->session);
                     runtime->session = loaded;
                     runtime_load_codemode_store(runtime);
+                    runtime_sync_agent_messages(runtime);
                     data = pi_json_new_object();
                     pi_json_object_set_bool(data, "cancelled", 0);
                 }
@@ -1875,6 +2215,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                         pi_ca_session_free(runtime->session);
                         runtime->session = forked;
                         runtime_load_codemode_store(runtime);
+                        runtime_sync_agent_messages(runtime);
                         data = pi_json_new_object();
                         pi_json_object_set_cstr(data, "text", text);
                         pi_json_object_set_bool(data, "cancelled", 0);
@@ -1896,6 +2237,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                     pi_ca_session_free(runtime->session);
                     runtime->session = forked;
                     runtime_load_codemode_store(runtime);
+                    runtime_sync_agent_messages(runtime);
                     data = pi_json_new_object();
                     pi_json_object_set_bool(data, "cancelled", 0);
                 }
@@ -1960,11 +2302,18 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             else pi_json_object_set(data, "text", pi_json_new_null());
             free(text);
         } else if (strcmp(type, "set_session_name") == 0) {
-            const char *name = pi_json_value_string(command, "name", "");
-            pi_ca_session_append_session_info(runtime->session, name);
-            pi_json *ev = pi_json_new_object();
-            if (name[0] != '\0') pi_json_object_set_cstr(ev, "name", name);
-            pi_ca_runtime_emit(runtime, "session_info_changed", ev);
+            const char *raw_name = pi_json_value_string(command, "name", "");
+            char *trimmed = pi_str_trim_dup(raw_name != NULL ? raw_name : "");
+            if (trimmed[0] == '\0') {
+                success = false;
+                error = pi_strdup("Session name cannot be empty");
+            } else {
+                pi_ca_session_append_session_info(runtime->session, trimmed);
+                pi_json *ev = pi_json_new_object();
+                pi_json_object_set_cstr(ev, "name", trimmed);
+                pi_ca_runtime_emit(runtime, "session_info_changed", ev);
+            }
+            free(trimmed);
         } else if (strcmp(type, "get_commands") == 0) {
             data = pi_json_new_object();
             pi_json *commands = pi_json_new_array();

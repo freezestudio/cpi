@@ -31,12 +31,18 @@ typedef struct pi_ca_tool_result {
     bool is_error;
 } pi_ca_tool_result_t;
 
+typedef int (*pi_ca_nested_tool_fn)(const char *name, const pi_json *args,
+                                     pi_json **result_content, pi_json **result_details,
+                                     bool *is_error, void *user_data);
+
 typedef struct pi_ca_tool_context {
     const char *cwd;
     pi_json *codemode_store;
     const pi_json *all_tools;
     bool allow_shell;
     bool verbose;
+    pi_ca_nested_tool_fn call_tool;
+    void *tool_user_data;
 } pi_ca_tool_context_t;
 
 typedef int (*pi_ca_tool_run_fn)(const pi_json *args, pi_ca_tool_context_t *context,
@@ -221,7 +227,9 @@ pi_ai_model_t *pi_ca_catalog_custom(pi_ca_model_catalog_t *catalog, const char *
                                     const char *base_url);
 char *pi_ca_catalog_api_key(const pi_ca_model_catalog_t *catalog, const char *provider,
                             const char *explicit_key);
+bool pi_ca_catalog_has_provider(const pi_ca_model_catalog_t *catalog, const char *provider);
 pi_json *pi_ca_catalog_available_json(const pi_ca_model_catalog_t *catalog);
+pi_json *pi_ca_catalog_available_json_for(const pi_ca_model_catalog_t *catalog, const char *explicit_key);
 
 void pi_ca_resources_init(pi_ca_resources_t *resources);
 void pi_ca_resources_free(pi_ca_resources_t *resources);
@@ -230,6 +238,11 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
                          bool no_skills, bool no_prompts, bool no_extensions,
                          const pi_strlist_t *extra_skills, const pi_strlist_t *extra_templates,
                          const pi_strlist_t *extra_extensions, const pi_strlist_t *extra_themes);
+pi_json *pi_ca_build_system_sections(const pi_ca_resources_t *resources, const char *cwd,
+                                     const char *custom_prompt, const char *append_prompt,
+                                     const char *model_name, const char *model_provider,
+                                     const char *model_id, const pi_ca_tool_selection_t *selection,
+                                     const char *extra_instructions);
 char *pi_ca_build_system_prompt(const pi_ca_resources_t *resources, const char *cwd,
                                 const char *custom_prompt, const char *append_prompt,
                                 const char *model_name, const char *model_provider,
@@ -301,6 +314,8 @@ typedef struct pi_ca_mcp_connection {
     pi_mcp_client_t *client;
     pi_json *tools;
     bool connected;
+    char *exposure;
+    pi_json *tool_exposure;
 } pi_ca_mcp_connection_t;
 
 typedef struct pi_ca_runtime {

@@ -1075,29 +1075,33 @@ static pi_json *js_call_tool(js_state_t *st, const char *name, js_node_t **args_
     }
     char *tool_name = NULL;
     if (ctx->tools != NULL && ctx->tools->type == PI_JSON_ARRAY) {
-        char *digits = pi_str_lower(name);
-        for (char *p = digits; *p != '\0'; ++p) if (!isalnum((unsigned char)*p)) *p = '\0';
+        char *query_lower = pi_str_lower(name);
+        char *qcompact = pi_malloc(strlen(query_lower) + 1);
+        size_t qi = 0;
+        for (size_t k = 0; query_lower[k] != '\0'; ++k) {
+            if (isalnum((unsigned char)query_lower[k])) qcompact[qi++] = query_lower[k];
+        }
+        qcompact[qi] = '\0';
         for (size_t i = 0; i < ctx->tools->u.array.count; ++i) {
             const pi_json *t = ctx->tools->u.array.items[i];
             const char *n = pi_json_value_string(t, "name", "");
             char *lower = pi_str_lower(n);
             char *compact = pi_malloc(strlen(lower) + 1);
             size_t ci = 0;
-            for (size_t k = 0; lower[k] != '\0'; ++k) if (isalnum((unsigned char)lower[k])) compact[ci++] = lower[k];
+            for (size_t k = 0; lower[k] != '\0'; ++k) {
+                if (isalnum((unsigned char)lower[k])) compact[ci++] = lower[k];
+            }
             compact[ci] = '\0';
-            char *qcompact = pi_malloc(strlen(digits) + 1);
-            size_t qi = 0;
-            for (size_t k = 0; digits[k] != '\0'; ++k) if (isalnum((unsigned char)digits[k])) qcompact[qi++] = digits[k];
-            qcompact[qi] = '\0';
-            if (strcmp(lower, name) == 0 || strcmp(compact, qcompact) == 0 ||
-                (strlen(qcompact) > 0 && strstr(compact, qcompact) != NULL)) {
+            if (strcmp(lower, query_lower) == 0 || strcmp(compact, qcompact) == 0 ||
+                (qi > 0 && strstr(compact, qcompact) != NULL)) {
                 tool_name = pi_strdup(n);
-                free(lower); free(compact); free(qcompact);
+                free(lower); free(compact);
                 break;
             }
-            free(lower); free(compact); free(qcompact);
+            free(lower); free(compact);
         }
-        free(digits);
+        free(qcompact);
+        free(query_lower);
     }
     if (tool_name == NULL) tool_name = pi_strdup(name);
     pi_json *args = pi_json_new_object();

@@ -13,72 +13,166 @@
 #include <unistd.h>
 
 static void print_help(void) {
-    printf(
-        "Usage: pi [options] [--] [@files...] [messages...]\n"
-        "       pi <command> [options]\n\n"
+    fputs(
+        "pi - AI coding assistant with read, bash, edit, write tools\n\n"
+        "Usage:\n"
+        "  pi [options] [--] [@files...] [messages...]\n\n"
         "Commands:\n"
-        "  install <source>            Install a Pi package\n"
-        "  remove <source>             Remove a Pi package (alias: uninstall)\n"
-        "  update [target]             Update Pi or packages\n"
-        "  list                        List configured packages\n"
-        "  config                      Show configured resources\n"
-        "  auth <command>              Manage provider credentials\n"
-        "  mcp <command>               Manage MCP servers\n\n"
-        "Input and output:\n"
-        "  -p, --print                 Run supplied prompts and print the final answer\n"
-        "      --mode <mode>           Output mode: text, json, or rpc\n"
-        "      --export <in> [out]     Export a session to HTML\n"
-        "      --list-models [search]  List available models and exit\n\n"
-        "Models:\n"
-        "      --provider <name>       Restrict model lookup to one provider\n"
-        "      --model <pattern>       Select model by id/name with optional :thinking\n"
-        "      --api-key <key>         Non-persistent API key override\n"
-        "      --thinking <level>      off, minimal, low, medium, high, xhigh, or max\n"
-        "      --models <patterns>     Comma-separated model scope patterns\n\n"
-        "Sessions:\n"
-        "  -c, --continue              Continue the most recent session\n"
-        "  -r, --resume                Resume a recent session\n"
-        "      --session <path|id>     Open a session by path or id\n"
-        "      --session-id <id>       Create or open a session with this id\n"
-        "      --fork <path|id>        Fork a session into a new session\n"
-        "      --session-dir <dir>     Override session storage directory\n"
-        "      --agent-dir <dir>       Override agent config directory\n"
-        "      --no-session            Use an in-memory session\n"
-        "  -n, --name <name>           Set the session display name\n\n"
-        "Tools:\n"
-        "  -t, --tools <list>          Select built-in/extension/custom tools\n"
-        "  -xt, --exclude-tools <list> Disable tools by name or pattern\n"
-        "  -nbt, --no-builtin-tools    Disable default built-in tools\n"
-        "  -nt, --no-tools             Disable all tools\n"
-        "      --no-mcp                Disable MCP support\n\n"
-        "Resources:\n"
-        "  -e, --extension <path>      Load an extension (repeatable)\n"
-        "  -ne, --no-extensions        Disable discovered extensions\n"
-        "      --skill <path>          Load a skill (repeatable)\n"
-        "  -ns, --no-skills            Disable discovered skills\n"
-        "      --prompt-template <p>   Load a prompt template (repeatable)\n"
-        "  -np, --no-prompt-templates  Disable discovered templates\n"
-        "      --theme <path>          Load a theme (repeatable)\n"
-        "      --use-theme <name>      Select a theme\n"
-        "      --no-themes             Disable discovered themes\n"
-        "  -nc, --no-context-files     Disable AGENTS.md/CLAUDE.md discovery\n\n"
-        "Prompts and process:\n"
-        "      --system-prompt <text|path>\n"
-        "      --append-system-prompt <text|path>\n"
-        "      --tui-mode <mode>       fullscreen or regular\n"
-        "  -a, --approve               Trust project-local configuration for this process\n"
-        "  -na, --no-approve           Ignore project-local configuration for this process\n"
-        "      --offline               Disable automatic network activity\n"
-        "      --verbose               Show verbose startup information\n"
-        "  -h, --help                  Show help\n"
-        "  -v, --version               Show version\n\n"
+        "  pi install <source> [-l]     Install extension source and add to settings\n"
+        "  pi remove <source> [-l]      Remove extension source from settings\n"
+        "  pi uninstall <source> [-l]   Alias for remove\n"
+        "  pi update [source|self|pi]   Update pi, extensions, or model catalogs\n"
+        "  pi list                      List installed extensions from settings\n"
+        "  pi config [-l]               Open TUI to enable/disable package resources (Tab switches scope)\n"
+        "  pi auth <command>            Log in or out, print credentials, or check provider readiness\n"
+        "  pi mcp <command>             Manage MCP servers\n"
+        "  pi <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp\n\n"
+        "Options:\n"
+        "  --provider <name>              Provider to search for --model (requires --model)\n"
+        "  --model <pattern>              Model pattern or ID (supports \"provider/id\" and optional \":<thinking>\")\n"
+        "  --api-key <key>                API key (defaults to env vars)\n"
+        "  --system-prompt <text>         System prompt (default: coding assistant prompt)\n"
+        "  --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)\n"
+        "  --mode <mode>                  Output mode: text (default), json, or rpc\n"
+        "  --print, -p                    Non-interactive mode: process prompt and exit\n"
+        "  --continue, -c                 Continue the most recent session for the current directory\n"
+        "  --resume, -r                   Pick a session to resume\n"
+        "  --session <path|id>            Open a session by file path or full/partial ID\n"
+        "  --session-id <id>              Use the current directory's existing session with the ID, creating it otherwise\n"
+        "  --fork <path|id>               Fork a session by file path or full/partial ID into the current directory\n"
+        "  --session-dir <dir>            Directory for session storage and lookup (overrides PI_CODING_AGENT_SESSION_DIR and the sessionDir setting)\n"
+        "  --agent-dir <dir>              Config directory for settings, auth, and resources (overrides PI_CODING_AGENT_DIR)\n"
+        "  --no-session                   Don't save session (ephemeral)\n"
+        "  --name, -n <name>              Set session display name\n"
+        "  --models <patterns>            Comma-separated model patterns for Ctrl+P cycling\n"
+        "                                 Supports globs (anthropic/*, *sonnet*) and fuzzy matching\n"
+        "  --no-tools, -nt                Disable all tools by default (built-in and extension)\n"
+        "  --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled\n"
+        "  --tools, -t <tools>            Comma-separated allowlist of tool names or patterns (*) to enable\n"
+        "                                 Keeps MCP tools unless an entry starts with mcp__\n"
+        "                                 Only +name/-name entries add to or remove from the defaults\n"
+        "  --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable\n"
+        , stdout);
+    fputs(
+        "                                 Applies to all tools, MCP tools included\n"
+        "  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max\n"
+        "  --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)\n"
+        "  --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)\n"
+        "  --no-mcp                       Disable built-in MCP support: no servers connect and no MCP tools\n"
+        "  --skill <path>                 Load a skill file or directory (can be used multiple times)\n"
+        "  --no-skills, -ns               Disable skills discovery and loading\n"
+        "  --prompt-template <path>       Load a prompt template file or directory (can be used multiple times)\n"
+        "  --no-prompt-templates, -np     Disable prompt template discovery and loading\n"
+        "  --theme <path>                 Load a theme file or directory (can be used multiple times)\n"
+        "  --use-theme <name[/name]>      Set the initial interactive theme for this run\n"
+        "  --no-themes                    Disable theme discovery and loading\n"
+        "  --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery and loading\n"
+        "  --export <file> [output]       Export session file to HTML and exit\n"
+        "  --list-models [search]         List available models (with optional fuzzy search)\n"
+        "  --verbose                      Force verbose startup (overrides quietStartup setting)\n"
+        "  --tui-mode <mode>              TUI mode: fullscreen (default) or regular\n"
+        "  --approve, -a                  Trust project-local files for this run\n"
+        "  --no-approve, -na              Ignore project-local files for this run\n"
+        "  --offline                      Disable startup network operations (same as PI_OFFLINE=1)\n"
+        "  --                             End option parsing; treat remaining arguments as messages/files\n"
+        "  --help, -h                     Show this help\n"
+        "  --version, -v                  Show version number\n\n"
         "Examples:\n"
-        "  pi -p \"Summarize this repository\"\n"
-        "  git diff | pi -p \"Review this change\"\n"
-        "  pi --mode json \"Inspect this repository\"\n"
-        "  pi --mode rpc --no-session\n");
+        "  # Print a provider API key for an external client\n"
+        "  pi auth print-api-key --provider openai\n\n"
+        "  # Interactive mode\n"
+        "  pi\n\n"
+        "  # Interactive mode with initial prompt\n"
+        "  pi \"List all .ts files in src/\"\n\n"
+        "  # Include files in initial message\n"
+        "  pi @prompt.md @image.png \"What color is the sky?\"\n\n"
+        "  # Non-interactive mode (process and exit)\n"
+        "  pi -p \"List all .ts files in src/\"\n\n"
+        "  # Prompt beginning with a dash\n"
+        "  pi -p -- \"- Summarize these points\"\n\n"
+        "  # Multiple messages (interactive)\n"
+        "  pi \"Read package.json\" \"What dependencies do we have?\"\n\n"
+        "  # Continue previous session\n"
+        "  pi --continue \"What did we discuss?\"\n\n"
+        "  # Start a named session\n"
+        "  pi --name \"Refactor auth module\"\n\n"
+        "  # Use different model\n"
+        "  pi --provider openai --model gpt-4o-mini \"Help me refactor this code\"\n\n"
+        "  # Use model with provider prefix (no --provider needed)\n"
+        "  pi --model openai/gpt-4o \"Help me refactor this code\"\n\n"
+        "  # Use model with thinking level shorthand\n"
+        "  pi --model sonnet:high \"Solve this complex problem\"\n\n"
+        "  # Limit model cycling to specific models\n"
+        , stdout);
+    fputs(
+        "  pi --models claude-sonnet,claude-haiku,gpt-4o\n\n"
+        "  # Limit to a specific provider with glob pattern\n"
+        "  pi --models \"github-copilot/*\"\n\n"
+        "  # Start with a specific thinking level\n"
+        "  pi --thinking high \"Solve this complex problem\"\n\n"
+        "  # Read-only mode (no file modifications possible)\n"
+        "  pi --tools read,grep,find,ls -p \"Review the code in src/\"\n\n"
+        "  # Add codemode to the default tools\n"
+        "  pi --tools +codemode\n\n"
+        "  # Codemode with only the tools of one MCP server\n"
+        "  pi --tools read,bash,codemode,'mcp__radius__*'\n\n"
+        "  # Disable one tool while keeping the rest available\n"
+        "  pi --exclude-tools ask_question\n\n"
+        "  # Export a session file to HTML\n"
+        "  pi --export ~/.pi/agent/sessions/--path--/session.jsonl\n"
+        "  pi --export session.jsonl output.html\n\n"
+        "Environment Variables:\n"
+        "  ANTHROPIC_AUTH_TOKEN             - Anthropic bearer auth token\n"
+        "  ANTHROPIC_API_KEY                - Anthropic Claude API key\n"
+        "  ANTHROPIC_OAUTH_TOKEN            - Anthropic OAuth token (alternative to API key)\n"
+        "  ANT_LING_API_KEY                 - Ant Ling API key\n"
+        "  OPENAI_API_KEY                   - OpenAI GPT API key\n"
+        "  AZURE_OPENAI_API_KEY             - Azure OpenAI API key\n"
+        "  AZURE_OPENAI_BASE_URL            - Azure OpenAI/Cognitive Services base URL\n"
+        "  DEEPSEEK_API_KEY                 - DeepSeek API key\n"
+        "  NVIDIA_API_KEY                   - NVIDIA NIM API key\n"
+        "  GEMINI_API_KEY                   - Google Gemini API key\n"
+        "  GROQ_API_KEY                     - Groq API key\n"
+        "  CEREBRAS_API_KEY                 - Cerebras API key\n"
+        "  XAI_API_KEY                      - xAI Grok API key\n"
+        "  FIREWORKS_API_KEY                - Fireworks API key\n"
+        "  TOGETHER_API_KEY                 - Together AI API key\n"
+        "  BASETEN_API_KEY                  - Baseten API key\n"
+        "  OPENROUTER_API_KEY               - OpenRouter API key\n"
+        "  AI_GATEWAY_API_KEY               - Vercel AI Gateway API key\n"
+        "  ZAI_API_KEY                      - ZAI Coding Plan API key (Global)\n"
+        "  ZAI_CODING_CN_API_KEY            - ZAI Coding Plan API key (China)\n"
+        "  MISTRAL_API_KEY                  - Mistral API key\n"
+        "  MINIMAX_API_KEY                  - MiniMax API key\n"
+        "  MOONSHOT_API_KEY                 - Moonshot AI API key\n"
+        "  OPENCODE_API_KEY                 - OpenCode Zen/OpenCode Go API key\n"
+        "  KIMI_API_KEY                     - Kimi For Coding API key\n"
+        "  META_API_KEY                     - Meta Model API key\n"
+        "  CLOUDFLARE_API_KEY               - Cloudflare API token (Workers AI and AI Gateway)\n"
+        "  CLOUDFLARE_ACCOUNT_ID            - Cloudflare account id (required for both)\n"
+        "  CLOUDFLARE_GATEWAY_ID            - Cloudflare AI Gateway slug (required for AI Gateway)\n"
+        "  AWS_PROFILE                      - AWS profile for Amazon Bedrock\n"
+        "  AWS_ACCESS_KEY_ID                - AWS access key for Amazon Bedrock\n"
+        "  AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock\n"
+        "  AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)\n"
+        "  AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)\n"
+        , stdout);
+    fputs(
+        "  PI_CODING_AGENT_DIR              - Config directory (default: ~/.pi/agent, overridden by --agent-dir)\n"
+        "  PI_CODING_AGENT_SESSION_DIR      - Session storage directory (overridden by --session-dir)\n"
+        "  PI_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)\n"
+        "  PI_OFFLINE                       - Disable startup network operations when set to 1/true/yes\n\n"
+        "Built-in Tool Names:\n"
+        "  read       - Read file contents\n"
+        "  bash       - Execute bash commands\n"
+        "  powershell - Execute PowerShell commands on Windows\n"
+        "  edit       - Edit files with find/replace\n"
+        "  write      - Write files (creates/overwrites)\n"
+        "  grep       - Search file contents (read-only, off by default)\n"
+        "  find       - Find files by glob pattern (read-only, off by default)\n"
+        "  ls         - List directory contents (read-only, off by default)\n"
+        , stdout);
 }
-
 static char *resolve_path_arg(const char *value, const char *base) {
     if (value == NULL) return NULL;
     char *expanded = pi_path_expand_home(value);
@@ -310,7 +404,7 @@ static int parse_cli(int argc, char **argv, pi_ca_cli_options_t *options, bool *
             options->export_input = resolve_path_arg(value, invocation_cwd);
             if (i < argc && argv[i][0] != '-') {
                 free(options->export_output);
-                options->export_output = resolve_path_arg(argv[i], invocation_cwd);
+                options->export_output = pi_strdup(argv[i]);
                 i++;
             }
             continue;
@@ -446,7 +540,7 @@ static int parse_cli(int argc, char **argv, pi_ca_cli_options_t *options, bool *
 static int validate_options(const pi_ca_cli_options_t *options, char **error) {
     if (options->mode != NULL && strcmp(options->mode, "text") != 0 &&
         strcmp(options->mode, "json") != 0 && strcmp(options->mode, "rpc") != 0) {
-        *error = pi_asprintf("Invalid mode: %s (expected text, json, or rpc)", options->mode);
+        *error = pi_asprintf("Invalid mode \"%s\". Valid values: text, json, rpc", options->mode);
         return -1;
     }
     if (options->fork_arg != NULL) {
@@ -643,24 +737,124 @@ static int run_legacy_tool(const pi_ca_cli_options_t *options) {
     return exit_code;
 }
 
+static void format_token_count(long count, char *out, size_t size) {
+    if (count >= 1000000) {
+        double millions = (double)count / 1000000.0;
+        if (count % 1000000 == 0) snprintf(out, size, "%ldM", count / 1000000);
+        else snprintf(out, size, "%.1fM", millions);
+    } else if (count >= 1000) {
+        double thousands = (double)count / 1000.0;
+        if (count % 1000 == 0) snprintf(out, size, "%ldK", count / 1000);
+        else snprintf(out, size, "%.1fK", thousands);
+    } else {
+        snprintf(out, size, "%ld", count);
+    }
+}
+
+static int compare_models_for_list(const void *a, const void *b) {
+    const pi_ai_model_t *ma = *(const pi_ai_model_t *const *)a;
+    const pi_ai_model_t *mb = *(const pi_ai_model_t *const *)b;
+    int cmp = strcmp(ma->provider != NULL ? ma->provider : "", mb->provider != NULL ? mb->provider : "");
+    if (cmp != 0) return cmp;
+    return strcmp(ma->id != NULL ? ma->id : "", mb->id != NULL ? mb->id : "");
+}
+
 static int run_list_models(const pi_ca_cli_options_t *options) {
     char *agent_dir = options->agent_dir != NULL && options->agent_dir[0] != '\0'
         ? pi_path_absolute(options->agent_dir) : pi_ca_default_agent_dir();
     pi_ca_model_catalog_t catalog;
     pi_ca_catalog_init(&catalog, agent_dir);
-    free(agent_dir);
     const char *search = options->list_models_search;
+    const pi_ai_model_t **available = NULL;
+    size_t available_count = 0;
+    size_t available_cap = 0;
     for (size_t i = 0; i < catalog.models.count; ++i) {
         pi_ai_model_t *model = &catalog.models.items[i];
+        char *key = pi_ca_catalog_api_key(&catalog, model->provider, options->api_key);
+        bool has_key = key != NULL && key[0] != '\0';
+        free(key);
+        if (!has_key) continue;
         if (search != NULL && search[0] != '\0') {
-            char *hay = pi_asprintf("%s/%s %s", model->provider, model->id, model->name);
-            bool match = pi_fuzzy_match(search, hay).matches || strstr(hay, search) != NULL;
+            char *hay = pi_asprintf("%s %s %s", model->provider != NULL ? model->provider : "",
+                                    model->id != NULL ? model->id : "",
+                                    model->name != NULL ? model->name : "");
+            bool match = pi_fuzzy_match(search, hay).matches;
             free(hay);
             if (!match) continue;
         }
-        printf("%s/%s\t%s\n", model->provider, model->id, model->name);
+        if (available_count == available_cap) {
+            available_cap = available_cap == 0 ? 16 : available_cap * 2;
+            available = pi_realloc(available, available_cap * sizeof(*available));
+        }
+        available[available_count++] = model;
     }
+    if (available_count == 0) {
+        if (search != NULL && search[0] != '\0' && catalog.models.count > 0) {
+            bool any_available = false;
+            for (size_t i = 0; i < catalog.models.count; ++i) {
+                char *key = pi_ca_catalog_api_key(&catalog, catalog.models.items[i].provider, options->api_key);
+                if (key != NULL && key[0] != '\0') any_available = true;
+                free(key);
+                if (any_available) break;
+            }
+            if (any_available) {
+                printf("No models matching \"%s\"\n", search);
+                free(available);
+                pi_ca_catalog_free(&catalog);
+                free(agent_dir);
+                return 0;
+            }
+        }
+        const char *package_dir = getenv("PI_PACKAGE_DIR");
+        if (package_dir == NULL || package_dir[0] == '\0') package_dir = agent_dir;
+        printf("No models available. Use /login to log into a provider via OAuth or API key. See:\n");
+        printf("  %s/docs/providers.md\n", package_dir);
+        printf("  %s/docs/models.md\n", package_dir);
+        free(available);
+        pi_ca_catalog_free(&catalog);
+        free(agent_dir);
+        return 0;
+    }
+    qsort(available, available_count, sizeof(*available), compare_models_for_list);
+    const char *headers[6] = {"provider", "model", "context", "max-out", "thinking", "images"};
+    size_t widths[6];
+    for (int c = 0; c < 6; ++c) widths[c] = strlen(headers[c]);
+    char **all_cells = pi_malloc(available_count * 6 * sizeof(char *));
+    memset(all_cells, 0, available_count * 6 * sizeof(char *));
+    for (size_t i = 0; i < available_count; ++i) {
+        const pi_ai_model_t *model = available[i];
+        char context[32];
+        char max_out[32];
+        format_token_count(model->context_window, context, sizeof(context));
+        format_token_count(model->max_tokens, max_out, sizeof(max_out));
+        char *row[6] = {
+            pi_strdup(model->provider != NULL ? model->provider : ""),
+            pi_strdup(model->id != NULL ? model->id : ""),
+            pi_strdup(context),
+            pi_strdup(max_out),
+            pi_strdup(model->reasoning ? "yes" : "no"),
+            pi_strdup(model->image_input ? "yes" : "no")
+        };
+        for (int c = 0; c < 6; ++c) {
+            all_cells[i * 6 + (size_t)c] = row[c];
+            size_t len = strlen(row[c]);
+            if (len > widths[c]) widths[c] = len;
+        }
+    }
+    for (int c = 0; c < 6; ++c) {
+        printf("%-*s%s", (int)widths[c], headers[c], c == 5 ? "\n" : "  ");
+    }
+    for (size_t i = 0; i < available_count; ++i) {
+        for (int c = 0; c < 6; ++c) {
+            const char *cell = all_cells[i * 6 + (size_t)c];
+            printf("%-*s%s", (int)widths[c], cell, c == 5 ? "\n" : "  ");
+        }
+    }
+    for (size_t i = 0; i < available_count * 6; ++i) free(all_cells[i]);
+    free(all_cells);
+    free(available);
     pi_ca_catalog_free(&catalog);
+    free(agent_dir);
     return 0;
 }
 
@@ -680,37 +874,37 @@ static int run_export(const pi_ca_cli_options_t *options) {
         return 1;
     }
     pi_ca_session_t *session = pi_ca_session_load(path, NULL);
-    free(path);
     if (session == NULL) {
         fprintf(stderr, "Error: invalid session file\n");
+        free(path);
         free(agent_dir);
         free(cwd);
         return 1;
     }
-    if (pi_ca_session_export_html(session, options->export_output, &error) != 0) {
+    char *dest = options->export_output != NULL ? pi_strdup(options->export_output) : NULL;
+    if (dest == NULL) {
+        const char *base_start = strrchr(path, '/');
+        base_start = base_start != NULL ? base_start + 1 : path;
+        char *input_base = pi_strdup(base_start);
+        size_t blen = strlen(input_base);
+        if (blen > 6 && strcmp(input_base + blen - 6, ".jsonl") == 0) input_base[blen - 6] = '\0';
+        dest = pi_asprintf("pi-session-%s.html", input_base);
+        free(input_base);
+    }
+    if (pi_ca_session_export_html(session, dest, &error) != 0) {
         fprintf(stderr, "Error: %s\n", error != NULL ? error : "export failed");
         free(error);
+        free(dest);
         pi_ca_session_free(session);
+        free(path);
         free(agent_dir);
         free(cwd);
         return 1;
     }
-    char *dest = NULL;
-    if (options->export_output != NULL) dest = pi_path_absolute(options->export_output);
-    else {
-        const char *sp = pi_ca_session_path(session);
-        if (sp[0] != '\0') {
-            size_t len = strlen(sp);
-            char *base = pi_strndup(sp, len > 6 ? len - 6 : len);
-            dest = pi_asprintf("%s.html", base);
-            free(base);
-        } else {
-            dest = pi_asprintf("%s/session-%s.html", cwd, pi_ca_session_id(session));
-        }
-    }
-    printf("%s\n", dest);
+    printf("Exported to: %s\n", dest);
     free(dest);
     pi_ca_session_free(session);
+    free(path);
     free(agent_dir);
     free(cwd);
     return 0;
@@ -920,7 +1114,7 @@ int pi_cli_main(int argc, char **argv) {
         return 0;
     }
     if (show_version) {
-        printf("pi %s\n", PI_VERSION);
+        printf("%s\n", PI_VERSION);
         pi_ca_cli_options_free(&options);
         return 0;
     }

@@ -404,6 +404,16 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
     char *project_themes = pi_path_join(project_dir, "themes");
 
     if (!no_skills) {
+        char *home = pi_home_dir();
+        char *home_agents_skills = pi_path_join(home, ".agents/skills");
+        scan_skills_dir(resources, home_agents_skills);
+        free(home_agents_skills);
+        free(home);
+        if (settings != NULL && settings->project_trusted) {
+            char *project_agents = pi_path_join(cwd != NULL ? cwd : ".", ".agents/skills");
+            scan_skills_dir(resources, project_agents);
+            free(project_agents);
+        }
         scan_skills_dir(resources, agent_skills);
         if (settings != NULL && settings->project_trusted) scan_skills_dir(resources, project_skills);
         if (settings != NULL) {
@@ -520,97 +530,152 @@ char *pi_ca_format_skills(const pi_ca_resources_t *resources) {
     return pi_buf_steal(&buf);
 }
 
+static void sections_set_wrapped(pi_json *sections, const char *name, const char *content) {
+    if (sections == NULL || content == NULL || content[0] == '\0') return;
+    if (strcmp(name, "preamble") == 0) {
+        pi_json_object_set_cstr(sections, name, content);
+        return;
+    }
+    char *wrapped = pi_asprintf("<%s>\n%s\n</%s>", name, content, name);
+    pi_json_object_set_cstr(sections, name, wrapped);
+    free(wrapped);
+}
+
+pi_json *pi_ca_build_system_sections(const pi_ca_resources_t *resources, const char *cwd,
+                                     const char *custom_prompt, const char *append_prompt,
+                                     const char *model_name, const char *model_provider,
+                                     const char *model_id, const pi_ca_tool_selection_t *selection,
+                                     const char *extra_instructions) {
+    pi_json *sections = pi_json_new_object();
+    const char *preamble = custom_prompt;
+    if ((preamble == NULL || preamble[0] == '\0') && resources != NULL) {
+        preamble = resources->system_prompt_file_content;
+    }
+    bool custom = preamble != NULL && preamble[0] != '\0';
+    if (!custom) {
+        preamble = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+    }
+    pi_json_object_set_cstr(sections, "preamble", preamble);
+    if (!custom) {
+        pi_buf_t tools_buf;
+        pi_buf_init(&tools_buf);
+        size_t tool_count = 0;
+        const pi_ca_tool_def_t *tools = pi_ca_tools_all(&tool_count);
+        int visible = 0;
+        for (size_t i = 0; i < tool_count; ++i) {
+            if (selection != NULL && !pi_ca_tool_selection_enabled(selection, tools[i].name)) continue;
+            if (tools[i].snippet == NULL || tools[i].snippet[0] == '\0') continue;
+            if (visible > 0) pi_buf_append_char(&tools_buf, '\n');
+            pi_buf_appendf(&tools_buf, "- %s: %s", tools[i].name, tools[i].snippet);
+            visible++;
+        }
+        if (visible == 0) pi_buf_append(&tools_buf, "(none)");
+        pi_buf_append(&tools_buf, "\n\nAdditional tools may be available.");
+        sections_set_wrapped(sections, "tools", pi_buf_cstr(&tools_buf));
+        pi_buf_free(&tools_buf);
+
+        pi_buf_t rules_buf;
+        pi_buf_init(&rules_buf);
+        pi_strlist_t rules;
+        pi_strlist_init(&rules);
+        bool has_bash = selection != NULL && selection->bash;
+        bool has_powershell = selection != NULL && selection->powershell;
+        bool has_search = selection != NULL && (selection->grep || selection->find || selection->ls);
+        if ((has_bash || has_powershell) && !has_search) {
+            pi_strlist_push(&rules, has_powershell && !has_bash
+                ? "Use PowerShell for file operations like listing, searching, and finding files"
+                : "Use bash for file operations like ls, rg, find");
+        }
+        for (size_t i = 0; i < tool_count; ++i) {
+            if (selection != NULL && !pi_ca_tool_selection_enabled(selection, tools[i].name)) continue;
+            if (tools[i].guidelines != NULL && tools[i].guidelines[0] != '\0') pi_strlist_push(&rules, tools[i].guidelines);
+        }
+        pi_strlist_push(&rules, "Be concise in your responses");
+        pi_strlist_push(&rules, "Show file paths clearly when working with files");
+        int rule_lines = 0;
+        for (size_t i = 0; i < rules.count; ++i) {
+            bool dup = false;
+            for (size_t j = 0; j < i; ++j) if (strcmp(rules.items[i], rules.items[j]) == 0) dup = true;
+            if (dup) continue;
+            if (rule_lines++ > 0) pi_buf_append_char(&rules_buf, '\n');
+            pi_buf_appendf(&rules_buf, "- %s", rules.items[i]);
+        }
+        pi_strlist_free(&rules);
+        sections_set_wrapped(sections, "rules", pi_buf_cstr(&rules_buf));
+        pi_buf_free(&rules_buf);
+    }
+    pi_buf_t addendum;
+    pi_buf_init(&addendum);
+    if (resources != NULL && resources->append_system_prompt != NULL && resources->append_system_prompt[0] != '\0') {
+        pi_buf_append(&addendum, resources->append_system_prompt);
+    }
+    const char *extra = append_prompt;
+    if (extra != NULL && extra[0] != '\0') {
+        if (addendum.len > 0) pi_buf_append(&addendum, "\n\n");
+        pi_buf_append(&addendum, extra);
+    }
+    if (extra_instructions != NULL && extra_instructions[0] != '\0') {
+        if (addendum.len > 0) pi_buf_append(&addendum, "\n\n");
+        pi_buf_append(&addendum, extra_instructions);
+    }
+    if (addendum.len > 0) sections_set_wrapped(sections, "addendum", pi_buf_cstr(&addendum));
+    pi_buf_free(&addendum);
+    if (resources != NULL && resources->context_file_count > 0) {
+        pi_buf_t ctx;
+        pi_buf_init(&ctx);
+        pi_buf_append(&ctx, "Project-specific instructions and guidelines:");
+        for (size_t i = 0; i < resources->context_file_count; ++i) {
+            pi_buf_appendf(&ctx, "\n\n<project_instructions path=\"%s\">\n%s\n</project_instructions>",
+                           resources->context_files[i].path, resources->context_files[i].content);
+        }
+        sections_set_wrapped(sections, "project_context", pi_buf_cstr(&ctx));
+        pi_buf_free(&ctx);
+    }
+    if (resources != NULL && resources->skill_count > 0) {
+        char *skills = pi_ca_format_skills(resources);
+        if (skills != NULL && skills[0] != '\0') {
+            char *content = pi_asprintf("The following skills provide specialized instructions. When a task matches a skill description, read its SKILL.md file before proceeding.\n\n%s", skills);
+            sections_set_wrapped(sections, "skills", content);
+            free(content);
+        }
+        free(skills);
+    }
+    if (model_name != NULL || model_id != NULL) {
+        const char *name = model_name != NULL ? model_name : model_id;
+        char *content = NULL;
+        if (model_id != NULL && strcmp(name, model_id) != 0) {
+            content = pi_asprintf("You are powered by the model %s (id: %s, provider: %s).",
+                                  name, model_id, model_provider != NULL ? model_provider : "");
+        } else {
+            content = pi_asprintf("You are powered by the model %s (provider: %s).",
+                                  name, model_provider != NULL ? model_provider : "");
+        }
+        sections_set_wrapped(sections, "model", content);
+        free(content);
+    }
+    if (cwd != NULL && cwd[0] != '\0') {
+        sections_set_wrapped(sections, "cwd", cwd);
+    }
+    return sections;
+}
+
 char *pi_ca_build_system_prompt(const pi_ca_resources_t *resources, const char *cwd,
                                 const char *custom_prompt, const char *append_prompt,
                                 const char *model_name, const char *model_provider,
                                 const char *model_id, const pi_ca_tool_selection_t *selection,
                                 const char *extra_instructions) {
+    pi_json *sections = pi_ca_build_system_sections(resources, cwd, custom_prompt, append_prompt,
+                                                    model_name, model_provider, model_id, selection,
+                                                    extra_instructions);
     pi_buf_t prompt;
     pi_buf_init(&prompt);
-    const char *preamble = custom_prompt;
-    if ((preamble == NULL || preamble[0] == '\0') && resources->system_prompt_file_content != NULL) {
-        preamble = resources->system_prompt_file_content;
+    for (size_t i = 0; i < sections->u.object.count; ++i) {
+        const pi_json_pair *pair = &sections->u.object.pairs[i];
+        if (pair->value == NULL || pair->value->type != PI_JSON_STRING) continue;
+        if (prompt.len > 0) pi_buf_append(&prompt, "\n\n");
+        pi_buf_append_n(&prompt, pair->value->u.string.ptr, pair->value->u.string.len);
     }
-    if (preamble == NULL || preamble[0] == '\0') {
-        preamble = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
-    }
-    pi_buf_append(&prompt, preamble);
-    pi_buf_append(&prompt, "\n\n<tools>\n");
-    size_t tool_count = 0;
-    const pi_ca_tool_def_t *tools = pi_ca_tools_all(&tool_count);
-    int visible = 0;
-    for (size_t i = 0; i < tool_count; ++i) {
-        if (selection != NULL && !pi_ca_tool_selection_enabled(selection, tools[i].name)) continue;
-        if (tools[i].snippet == NULL || tools[i].snippet[0] == '\0') continue;
-        pi_buf_appendf(&prompt, "- %s: %s\n", tools[i].name, tools[i].snippet);
-        visible++;
-    }
-    if (visible == 0) pi_buf_append(&prompt, "(none)\n");
-    pi_buf_append(&prompt, "\nAdditional tools may be available.\n</tools>");
-    pi_buf_append(&prompt, "\n\n<rules>\n");
-    pi_strlist_t rules;
-    pi_strlist_init(&rules);
-    bool has_bash = selection != NULL && selection->bash;
-    bool has_powershell = selection != NULL && selection->powershell;
-    bool has_search = selection != NULL && (selection->grep || selection->find || selection->ls);
-    if ((has_bash || has_powershell) && !has_search) {
-        pi_strlist_push(&rules, has_powershell && !has_bash ? "Use PowerShell for file operations like listing, searching, and finding files" : "Use bash for file operations like ls, rg, find");
-    }
-    for (size_t i = 0; i < tool_count; ++i) {
-        if (selection != NULL && !pi_ca_tool_selection_enabled(selection, tools[i].name)) continue;
-        if (tools[i].guidelines != NULL && tools[i].guidelines[0] != '\0') pi_strlist_push(&rules, tools[i].guidelines);
-    }
-    pi_strlist_push(&rules, "Be concise in your responses");
-    pi_strlist_push(&rules, "Show file paths clearly when working with files");
-    for (size_t i = 0; i < rules.count; ++i) {
-        bool dup = false;
-        for (size_t j = 0; j < i; ++j) if (strcmp(rules.items[i], rules.items[j]) == 0) dup = true;
-        if (!dup) pi_buf_appendf(&prompt, "- %s\n", rules.items[i]);
-    }
-    pi_strlist_free(&rules);
-    pi_buf_append(&prompt, "</rules>");
-    if (resources->append_system_prompt != NULL && resources->append_system_prompt[0] != '\0') {
-        pi_buf_append(&prompt, "\n\n<addendum>\n");
-        pi_buf_append(&prompt, resources->append_system_prompt);
-        pi_buf_append(&prompt, "\n</addendum>");
-    }
-    if (append_prompt != NULL && append_prompt[0] != '\0') {
-        pi_buf_append(&prompt, "\n\n<addendum>\n");
-        pi_buf_append(&prompt, append_prompt);
-        pi_buf_append(&prompt, "\n</addendum>");
-    }
-    if (extra_instructions != NULL && extra_instructions[0] != '\0') {
-        pi_buf_append(&prompt, "\n\n<addendum>\n");
-        pi_buf_append(&prompt, extra_instructions);
-        pi_buf_append(&prompt, "\n</addendum>");
-    }
-    if (resources->context_file_count > 0) {
-        pi_buf_append(&prompt, "\n\n<project_context>\nProject-specific instructions and guidelines:\n");
-        for (size_t i = 0; i < resources->context_file_count; ++i) {
-            pi_buf_appendf(&prompt, "\n<project_instructions path=\"%s\">\n%s\n</project_instructions>\n",
-                           resources->context_files[i].path, resources->context_files[i].content);
-        }
-        pi_buf_append(&prompt, "</project_context>");
-    }
-    if (resources->skill_count > 0) {
-        char *skills = pi_ca_format_skills(resources);
-        if (skills != NULL && skills[0] != '\0') {
-            pi_buf_append(&prompt, "\n\n<skills>\n");
-            pi_buf_append(&prompt, "The following skills provide specialized instructions. When a task matches a skill description, read its SKILL.md file before proceeding.\n\n");
-            pi_buf_append(&prompt, skills);
-            pi_buf_append(&prompt, "\n</skills>");
-        }
-        free(skills);
-    }
-    if (model_name != NULL || model_id != NULL) {
-        pi_buf_append(&prompt, "\n\n<model>\nYou are powered by the model ");
-        pi_buf_append(&prompt, model_name != NULL ? model_name : model_id);
-        pi_buf_appendf(&prompt, " (id: %s, provider: %s).\n</model>",
-                       model_id != NULL ? model_id : "", model_provider != NULL ? model_provider : "");
-    }
-    if (cwd != NULL && cwd[0] != '\0') {
-        pi_buf_appendf(&prompt, "\n\n<cwd>\n%s\n</cwd>", cwd);
-    }
+    pi_json_free(sections);
     return pi_buf_steal(&prompt);
 }
 
@@ -776,6 +841,12 @@ char *pi_ca_expand_prompt_template(const pi_ca_resources_t *resources, const cha
     return NULL;
 }
 
+static bool mcp_override_entry(const pi_json *entry) {
+    if (entry == NULL || entry->type != PI_JSON_OBJECT) return false;
+    if (pi_json_has(entry, "command") || pi_json_has(entry, "url") || pi_json_has(entry, "type")) return false;
+    return pi_json_has(entry, "enabled") || pi_json_has(entry, "exposure") || pi_json_has(entry, "toolExposure");
+}
+
 int pi_ca_mcp_load_servers(const char *agent_dir, const char *cwd, bool trust_project,
                            pi_json **servers, char **error) {
     if (servers == NULL) return -1;
@@ -787,7 +858,8 @@ int pi_ca_mcp_load_servers(const char *agent_dir, const char *cwd, bool trust_pr
     if (agent_servers != NULL && agent_servers->type == PI_JSON_OBJECT) {
         for (size_t i = 0; i < agent_servers->u.object.count; ++i) {
             const pi_json_pair *pair = &agent_servers->u.object.pairs[i];
-            if (pair->value != NULL && pi_json_value_bool(pair->value, "enabled", 1)) {
+            if (pair->value == NULL || pair->value->type != PI_JSON_OBJECT) continue;
+            if (pi_json_value_bool(pair->value, "enabled", 1)) {
                 pi_json_object_set(*servers, pair->key, pi_json_copy(pair->value));
             }
         }
@@ -801,8 +873,32 @@ int pi_ca_mcp_load_servers(const char *agent_dir, const char *cwd, bool trust_pr
         if (project_servers != NULL && project_servers->type == PI_JSON_OBJECT) {
             for (size_t i = 0; i < project_servers->u.object.count; ++i) {
                 const pi_json_pair *pair = &project_servers->u.object.pairs[i];
-                if (pair->value != NULL && pi_json_value_bool(pair->value, "enabled", 1)) {
-                    pi_json_object_set(*servers, pair->key, pi_json_copy(pair->value));
+                const pi_json *entry = pair->value;
+                if (entry == NULL || entry->type != PI_JSON_OBJECT) continue;
+                if (mcp_override_entry(entry)) {
+                    pi_json *base = pi_json_object_get(*servers, pair->key);
+                    if (base == NULL || base->type != PI_JSON_OBJECT) continue;
+                    pi_json *merged = pi_json_copy(base);
+                    if (pi_json_has(entry, "enabled")) {
+                        bool enabled = pi_json_value_bool(entry, "enabled", 1);
+                        pi_json_object_set_bool(merged, "enabled", enabled);
+                        if (!enabled) {
+                            pi_json_free(merged);
+                            pi_json_object_remove(*servers, pair->key);
+                            continue;
+                        }
+                    }
+                    if (pi_json_has(entry, "exposure")) {
+                        pi_json *exposure = pi_json_object_get(entry, "exposure");
+                        if (exposure != NULL) pi_json_object_set(merged, "exposure", pi_json_copy(exposure));
+                    }
+                    if (pi_json_has(entry, "toolExposure")) {
+                        pi_json *tool_exposure = pi_json_object_get(entry, "toolExposure");
+                        if (tool_exposure != NULL) pi_json_object_set(merged, "toolExposure", pi_json_copy(tool_exposure));
+                    }
+                    pi_json_object_set(*servers, pair->key, merged);
+                } else if (pi_json_value_bool(entry, "enabled", 1)) {
+                    pi_json_object_set(*servers, pair->key, pi_json_copy(entry));
                 } else {
                     pi_json_object_remove(*servers, pair->key);
                 }

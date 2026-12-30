@@ -367,11 +367,33 @@ pi_ai_model_t *pi_ca_catalog_find(pi_ca_model_catalog_t *catalog, const char *pa
     return result;
 }
 
+bool pi_ca_catalog_has_provider(const pi_ca_model_catalog_t *catalog, const char *provider) {
+    if (provider == NULL || provider[0] == '\0') return false;
+    if (catalog != NULL) {
+        for (size_t i = 0; i < catalog->models.count; ++i) {
+            const pi_ai_model_t *model = &catalog->models.items[i];
+            if (model->provider != NULL && strcmp(model->provider, provider) == 0) return true;
+        }
+    }
+    if (pi_ai_provider_env_var(provider) != NULL) return true;
+    if (pi_ai_default_base_url(provider) != NULL) return true;
+    return false;
+}
+
 pi_json *pi_ca_catalog_available_json(const pi_ca_model_catalog_t *catalog) {
+    return pi_ca_catalog_available_json_for(catalog, NULL);
+}
+
+pi_json *pi_ca_catalog_available_json_for(const pi_ca_model_catalog_t *catalog, const char *explicit_key) {
     pi_json *array = pi_json_new_array();
     if (catalog == NULL) return array;
     for (size_t i = 0; i < catalog->models.count; ++i) {
-        pi_json_array_push(array, pi_ai_model_to_json(&catalog->models.items[i]));
+        const pi_ai_model_t *model = &catalog->models.items[i];
+        char *key = pi_ca_catalog_api_key(catalog, model->provider, explicit_key);
+        bool available = key != NULL && key[0] != '\0';
+        free(key);
+        if (!available) continue;
+        pi_json_array_push(array, pi_ai_model_to_json(model));
     }
     return array;
 }

@@ -27,28 +27,50 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   session-option conflicts.
 - `@file` text/image processing, trimmed piped stdin, first-message
   concatenation, and additional print-mode messages are implemented.
+- Help and version output match Pi's CLI surface; `--export` prints
+  `Exported to: ...` and defaults to `pi-session-<basename>.html`.
+- `--list-models` shows credentialed models in Pi's provider/model/context/
+  max-out/thinking/images table, with login guidance when none are available
+  and `No models matching "..."` for empty filters.
 - Model selection supports `provider/id`, fuzzy matching, `:thinking` suffixes,
   `--thinking`, custom `models.json`, `PITH_BASE_URL`, and auth resolution from
-  environment, `auth.json`, and `models.json`.
-- Session files are JSONL v3 with complete entry types, tree reconstruction,
-  compaction-aware context building, context edits, branch summaries, custom
-  messages, labels, model/thinking changes, usage entries, migration of v1/v2,
-  forking/cloning, discovery by path/ID/prefix, and HTML export.
-- JSON mode emits session headers and complete agent/tool/compaction events.
+  environment, `auth.json`, and `models.json`. Resumed sessions restore the
+  latest recorded model and thinking level.
+- `pi auth` matches Pi's help, validation, check JSON fields
+  (`status`/`provider`/`reason`/`authType`/`credentials`), ready/credential
+  output, logout messages, and provider error reporting.
+- `pi list` reports user and project package sections; `pi mcp` matches Pi's
+  add/remove/list messages, JSON report shape, and project-scope handling.
+- Session files are JSONL v3 with complete entry types, initial
+  model/thinking entries, tree reconstruction, compaction-aware context
+  building, context edits, branch summaries, custom messages, labels,
+  model/thinking changes, usage entries, migration of v1/v2, forking/cloning,
+  discovery by path/ID/prefix, and HTML export.
+- JSON and RPC events emit Pi-shaped system messages (structured `sections` and
+  `toolsAdded`), user content blocks, assistant usage/response metadata/
+  duration/thinking level, tool-result duration, and queue/thinking events.
 - RPC mode implements the documented command set, JSONL framing, response
   correlation, parse errors, and streaming session events. Prompts run on a
   worker thread so steering, follow-up, abort, queue clearing, and state reads
   are handled while streaming; queue updates are emitted as the queue changes.
+  Available-model/thinking-level responses are credential- and model-aware,
+  thinking levels clamp like Pi, model cycling uses available/scoped models,
+  and session entry/name/message synchronization matches Pi's response shapes.
 - Built-in tools implement Pi's truncation limits (2000 lines / 50KB), tail
   truncation for bash with temp-file saving, exact unique edit replacements
   against original content, `.gitignore`-aware grep/find, ls formatting, image
   reads, codemode, and `tool_search`.
-- MCP servers configured in `mcp.json` are connected at startup and exposed as
-  `mcp__server__tool` with selection/exclusion filtering. Resource-capable
-  servers expose `list_mcp_resources`, `list_mcp_resource_templates`, and
-  `read_mcp_resource`.
-- `tool_search` adds matching deferred tools to the current agent turn and
-  records loaded tools on the session branch for later prompts.
+- MCP servers configured in `mcp.json` (global and trusted project files, with
+  project overrides for `enabled`/`exposure`/`toolExposure`) are connected at
+  startup. Exposures are `codemode` (default, nested calls included), `deferred`
+  (`tool_search`), `direct` (`mcp__server__tool`), and `hidden`; codemode and
+  tool_search auto-enable when needed (with `autoEnableCodemode` control).
+  Resource-capable servers expose `list_mcp_resources`,
+  `list_mcp_resource_templates`, and `read_mcp_resource`.
+- `tool_search` adds matching deferred built-in and MCP tools to the current
+  agent turn and records loaded tools on the session branch for later prompts.
+- Skills discover `<agent-dir>/skills`, trusted `.pi/skills`, `~/.agents/skills`,
+  and trusted project `.agents/skills` in addition to configured paths.
 - Interactive mode provides a minimal fullscreen terminal view with editor,
   transcript, status, slash commands, and prompt execution.
 
@@ -56,7 +78,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 
 - The codemode runtime is a compact C JavaScript subset interpreter, not
   QuickJS/WASM; advanced JavaScript features and the external `models.*` APIs
-  are limited.
+  are limited. MCP exposure and nested codemode calls are implemented, but the
+  full discovery namespace metadata and demotion of non-declarable schemas are
+  simplified.
 - Microsoft Bedrock, Google Vertex, Azure-native, and Mistral-native wire APIs
   are not separately implemented; cloud payloads can target supported APIs
   through `models.json`.

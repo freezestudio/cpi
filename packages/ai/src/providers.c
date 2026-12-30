@@ -53,7 +53,7 @@ pi_json *pi_ai_usage_to_json(const pi_ai_usage_t *usage) {
     pi_json_object_set_int(object, "output", usage->output);
     pi_json_object_set_int(object, "cacheRead", usage->cache_read);
     pi_json_object_set_int(object, "cacheWrite", usage->cache_write);
-    if (usage->reasoning > 0) pi_json_object_set_int(object, "reasoning", usage->reasoning);
+    pi_json_object_set_int(object, "reasoning", usage->reasoning);
     if (usage->image_output > 0) pi_json_object_set_int(object, "imageOutput", usage->image_output);
     pi_json_object_set_int(object, "totalTokens", usage->total_tokens);
     pi_json *cost = pi_json_new_object();
@@ -62,6 +62,7 @@ pi_json *pi_ai_usage_to_json(const pi_ai_usage_t *usage) {
     pi_json_object_set_double(cost, "cacheRead", usage->cost.cache_read);
     pi_json_object_set_double(cost, "cacheWrite", usage->cost.cache_write);
     pi_json_object_set_double(cost, "total", usage->cost.input + usage->cost.output + usage->cost.cache_read + usage->cost.cache_write);
+    pi_json_object_set_bool(cost, "totalFromProvider", 0);
     pi_json_object_set(object, "cost", cost);
     return object;
 }

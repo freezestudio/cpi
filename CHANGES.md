@@ -76,3 +76,19 @@
   single `include/pi/` tree; package-private headers stay beside their sources.
 - Installed all static libraries with a CMake package export (`pi::` targets
   and `pi-config.cmake`).
+
+### CLI and protocol alignment
+
+- Matched Pi 1.12 help/version output, `--export` default naming/message, and
+  auth/package/MCP CLI messages and JSON shapes.
+- `--list-models` now lists credentialed models in Pi's table format, with
+  login guidance and no-match messages; RPC available-model/thinking responses
+  are credential- and model-aware, and thinking levels clamp.
+- JSON/RPC events now emit structured system messages, content-block user
+  messages, and assistant/tool duration and thinking metadata.
+- New sessions record model/thinking changes; resumed sessions restore them.
+- MCP exposure modes (`codemode`, `deferred`, `direct`, `hidden`), project
+  config overrides, auto-enabled codemode/tool_search, nested codemode calls to
+  MCP tools, and deferred MCP tool loading via `tool_search`.
+- Discover `~/.agents/skills` and trusted project `.agents/skills`; added
+  end-to-end MCP codemode exposure tests.

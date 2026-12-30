@@ -33,8 +33,8 @@ behavior on terminals and uses text output when redirected.
 | `--mode text` | Select text output |
 | `--mode json` | Emit a session header followed by JSONL agent events and exit |
 | `--mode rpc` | Read JSONL commands on stdin and write responses and events on stdout |
-| `--export <input> [output]` | Export a session JSONL file to HTML and exit |
-| `--list-models [search]` | List available models, optionally filtered by fuzzy search |
+| `--export <input> [output]` | Export a session JSONL file to HTML and exit; defaults to `pi-session-<basename>.html` and prints `Exported to: <path>` |
+| `--list-models [search]` | List credentialed models in a column table, optionally filtered by fuzzy search on provider, ID, and label |
 | `-h`, `--help` | Show help |
 | `-v`, `-V`, `--version` | Show the version |
 
@@ -54,7 +54,7 @@ arguments are rejected.
 | `--api-key <key>` | Per-process API key override; requires `--model` or `--models` |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `--models <patterns>` | Comma-separated model scope for provider selection |
-| `--list-models [search]` | List models from built-ins and `models.json` |
+| `--list-models [search]` | List models whose provider has configured credentials; prints login guidance when none are available or `No models matching "<search>"` when the filter misses |
 
 Model lookup checks `models.json` additions and overrides under the agent
 directory. `provider/id` syntax is accepted. Unknown providers or models can be
@@ -83,10 +83,12 @@ precedence over continuation and resume flags.
 
 Session files are append-only JSONL v3 files stored by default at
 `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl`. They
-contain a session header followed by tree entries with `id`/`parentId`. The
-active branch is reconstructed from the leaf; compaction, context edits, branch
-summaries, custom messages, labels, model changes, thinking level changes,
-session names, and usage are supported.
+contain a session header followed by tree entries with `id`/`parentId`. New
+sessions record initial `model_change` and `thinking_level_change` entries; when
+resuming, the latest recorded model and thinking level are restored unless
+overridden on the command line. The active branch is reconstructed from the
+leaf; compaction, context edits, branch summaries, custom messages, labels,
+model changes, thinking level changes, session names, and usage are supported.
 
 ## Tool options
 
@@ -146,6 +148,10 @@ session header. Subsequent records include `agent_start`, `turn_start`,
 `tool_execution_end`, `turn_end`, `agent_end`, `agent_settled`,
 `auto_retry_start`, `auto_retry_end`, `compaction_start`, and `compaction_end`.
 `message_update` records carry `usage` and `assistantMessageEvent` deltas.
+System messages use empty `content` plus structured `sections` and `toolsAdded`;
+user messages carry content blocks; assistant messages include usage, stop
+reason, raw stop reason, response metadata, `durationMs`, and `thinkingLevel`;
+tool results include `durationMs`.
 
 **RPC mode** reads one JSON command per line and returns `response` records
 correlated by optional `id`, while streaming session events on stdout. Prompts
@@ -160,8 +166,9 @@ Supported commands include:
   `get_state`, `get_messages`, `get_session_stats`, `get_last_assistant_text`,
   `get_commands`
 - Models and reasoning: `set_model`, `cycle_model`,
-  `get_available_models`, `set_thinking_level`, `cycle_thinking_level`,
-  `get_available_thinking_levels`
+  `get_available_models` (credentialed models only), `set_thinking_level`
+  (clamped to model-supported levels with no-op when unchanged),
+  `cycle_thinking_level`, `get_available_thinking_levels`
 - Queue and compaction: `set_steering_mode`, `set_follow_up_mode`,
   `compact`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`
 - Shell: `bash`, `abort_bash`
@@ -193,8 +200,13 @@ pi auth print-api-key --provider openai
 pi auth print-bearer-token --provider openai [--min-expiry 30m]
 ```
 
-`auth check` prints `ready`, `not_ready`, or `invalid` with exit status `0`,
-`1`, or `2`. Credentials are stored in `<agent-dir>/auth.json` with mode 0600.
+`pi auth` and `pi auth --help` print the full command help. `auth check` prints
+`ready`, `not_ready`, or `invalid` with exit status `0`, `1`, or `2`; `--json`
+emits `status`, `provider`, and `reason` or `authType`, with `credentials`
+included when `--credentials` is passed. `auth logout` and `auth print-api-key`
+report unknown providers, unstored credentials, and missing keys with Pi-style
+messages. Credentials are stored in `<agent-dir>/auth.json` with mode 0600.
+`pi install|remove|list` report user and project packages from `settings.json`.
 
 MCP management:
 
@@ -207,9 +219,19 @@ pi mcp login|logout demo
 ```
 
 Server definitions are stored in `<agent-dir>/mcp.json`, or `.pi/mcp.json` with
-`--local`. During agent runs, enabled stdio and HTTP servers are initialized at
-startup and their tools are exposed as `mcp__<server>__<tool>` subject to tool
-selection and exclusion rules.
+`--local`. `mcp add`/`remove` print scope and path messages; `mcp list` reports
+state, tool count/names, exposure, scope, resources, and errors, or the JSON
+`{ "servers": [...], "errors": [...] }` shape with `--json`. `mcp` project
+entries without `command`/`url` override only `enabled`, `exposure`, and
+`toolExposure` of a global server. During agent runs, enabled stdio and HTTP
+servers are initialized at startup. MCP tool exposure defaults to `codemode`
+(callable from codemode scripts via `tools.mcp.<server>.<tool>` or
+`tools.mcp__<server>__<tool>`, not declared directly, with `codemode`
+auto-enabled when needed unless `autoEnableCodemode` is false); `deferred`
+tools are reached through `tool_search`; `direct` tools are declared as
+`mcp__<server>__<tool>`; `hidden` tools are unreachable. `toolExposure`
+overrides individual tools. Resource-capable servers expose the MCP resource
+tools when resources are present.
 
 Direct tool compatibility:
 

@@ -1054,32 +1054,17 @@ static int tool_ls(const pi_json *args, pi_ca_tool_context_t *ctx,
 
 /* ---- codemode / tool_search ---- */
 
-static int codemode_tool_cb(const char *name, const pi_json *args, pi_json **out_result,
-                            char **error, void *user_data) {
-    pi_ca_tool_context_t *ctx = user_data;
-    if (strcmp(name, "codemode") == 0) {
-        *error = pi_strdup("Scripts cannot call codemode");
-        return -1;
-    }
-    pi_ca_tool_result_t nested;
-    pi_ca_tool_result_init(&nested);
-    char *nested_error = NULL;
-    int rc = pi_ca_tools_execute(name, args, ctx, &nested, &nested_error);
-    if (rc != 0 || nested_error != NULL) {
-        *error = pi_strdup(nested_error != NULL ? nested_error : "Tool call failed");
-        free(nested_error);
-        pi_ca_tool_result_free(&nested);
-        return -1;
-    }
-    pi_json *structured = nested.details != NULL ? pi_json_object_get(nested.details, "structuredContent") : NULL;
+static void codemode_convert_result(const char *name, pi_json *content, pi_json *details,
+                                    bool is_err, pi_json **out_result, char **error) {
+    pi_json *structured = details != NULL ? pi_json_object_get(details, "structuredContent") : NULL;
     if (structured != NULL) {
         *out_result = pi_json_copy(structured);
-    } else if (nested.content != NULL && nested.content->type == PI_JSON_ARRAY) {
+    } else if (content != NULL && content->type == PI_JSON_ARRAY) {
         pi_buf_t text;
         pi_buf_init(&text);
         const pi_json *image = NULL;
-        for (size_t i = 0; i < nested.content->u.array.count; ++i) {
-            pi_json *block = nested.content->u.array.items[i];
+        for (size_t i = 0; i < content->u.array.count; ++i) {
+            pi_json *block = content->u.array.items[i];
             const char *type = pi_json_value_string(block, "type", "");
             if (strcmp(type, "text") == 0) {
                 if (text.len > 0) pi_buf_append_char(&text, '\n');
@@ -1100,18 +1085,51 @@ static int codemode_tool_cb(const char *name, const pi_json *args, pi_json **out
     } else {
         *out_result = pi_json_new_cstr("");
     }
-    int is_err = nested.is_error;
     bool bash_structured = strcmp(name, "bash") == 0 && structured != NULL;
-    pi_ca_tool_result_free(&nested);
     if (is_err && !bash_structured) {
         *error = pi_strdup("Tool call failed");
         pi_json_free(*out_result);
         *out_result = NULL;
-        return -1;
     }
-    return 0;
 }
 
+static int codemode_tool_cb(const char *name, const pi_json *args, pi_json **out_result,
+                            char **error, void *user_data) {
+    pi_ca_tool_context_t *ctx = user_data;
+    if (strcmp(name, "codemode") == 0) {
+        *error = pi_strdup("Scripts cannot call codemode");
+        return -1;
+    }
+    if (pi_ca_tools_find(name) == NULL && ctx != NULL && ctx->call_tool != NULL) {
+        pi_json *content = NULL;
+        pi_json *details = NULL;
+        bool is_err = false;
+        int rc = ctx->call_tool(name, args, &content, &details, &is_err, ctx->tool_user_data);
+        if (rc != 0) {
+            pi_json_free(content);
+            pi_json_free(details);
+            *error = pi_strdup("Tool call failed");
+            return -1;
+        }
+        codemode_convert_result(name, content, details, is_err, out_result, error);
+        pi_json_free(content);
+        pi_json_free(details);
+        return *error != NULL ? -1 : 0;
+    }
+    pi_ca_tool_result_t nested;
+    pi_ca_tool_result_init(&nested);
+    char *nested_error = NULL;
+    int rc = pi_ca_tools_execute(name, args, ctx, &nested, &nested_error);
+    if (rc != 0 || nested_error != NULL) {
+        *error = pi_strdup(nested_error != NULL ? nested_error : "Tool call failed");
+        free(nested_error);
+        pi_ca_tool_result_free(&nested);
+        return -1;
+    }
+    codemode_convert_result(name, nested.content, nested.details, nested.is_error, out_result, error);
+    pi_ca_tool_result_free(&nested);
+    return *error != NULL ? -1 : 0;
+}
 static int tool_codemode(const pi_json *args, pi_ca_tool_context_t *ctx,
                          pi_ca_tool_result_t *result, char **error) {
     const char *code = pi_json_value_string(args, "code", NULL);

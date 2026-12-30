@@ -44,6 +44,7 @@ const pi_ai_model_t *pi_agent_get_model(const pi_agent_t *agent);
 void pi_agent_set_thinking_level(pi_agent_t *agent, const char *level);
 const char *pi_agent_get_thinking_level(const pi_agent_t *agent);
 void pi_agent_set_system_prompt(pi_agent_t *agent, const char *prompt);
+void pi_agent_set_system_message(pi_agent_t *agent, const pi_json *message);
 void pi_agent_append_system_prompt(pi_agent_t *agent, const char *prompt);
 const char *pi_agent_get_system_prompt(const pi_agent_t *agent);
 int pi_agent_set_tool(pi_agent_t *agent, const char *name, const char *description,

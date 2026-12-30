@@ -90,7 +90,11 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     result = run(["--help"], env)
     check("help", result.returncode == 0 and "--mode" in result.stdout, result.stderr)
     result = run(["--list-models", "claude"], env)
-    check("list models", result.returncode == 0 and "anthropic/claude-sonnet-4-5" in result.stdout, result.stderr)
+    check("list models empty", result.returncode == 0 and "No models available." in result.stdout, result.stdout + result.stderr)
+    result = run(["--list-models", "claude"], {**env, "ANTHROPIC_API_KEY": "sk-test"})
+    check("list models", result.returncode == 0 and "provider" in result.stdout and "claude-sonnet-4-5" in result.stdout and "anthropic" in result.stdout, result.stdout + result.stderr)
+    result = run(["--list-models", "sonnet"], {**env, "OPENAI_API_KEY": "sk-test"})
+    check("list models no match", result.returncode == 0 and 'No models matching "sonnet"' in result.stdout, result.stdout + result.stderr)
 
     result = run(["mcp", "add", "demo", "--", "python3", str(root / "nonexistent.py")], env)
     check("mcp add", result.returncode == 0 and (agent / "mcp.json").exists(), result.stderr)
@@ -98,7 +102,8 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     check("mcp remove", result.returncode == 0, result.stderr)
 
     result = run(["install", "npm:@scope/pkg"], env)
-    check("package install", result.returncode == 0 and "npm:@scope/pkg" in run(["list"], env).stdout, result.stderr)
+    listed = run(["list"], env)
+    check("package install", result.returncode == 0 and "User packages:" in listed.stdout and "  npm:@scope/pkg" in listed.stdout, listed.stderr)
     result = run(["remove", "npm:@scope/pkg"], env)
     check("package remove", result.returncode == 0, result.stderr)
 
@@ -106,6 +111,10 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     check("auth login", result.returncode == 0 and (agent / "auth.json").exists(), result.stderr)
     result = run(["auth", "check", "--provider", "openai"], env)
     check("auth check", result.returncode == 0 and result.stdout.strip() == "ready", result.stderr)
+    result = run(["auth", "check", "--provider", "openai", "--json", "--credentials"], env)
+    check("auth check json", result.returncode == 0 and '"status":"ready"' in result.stdout and '"credentials":"sk-test"' in result.stdout and '"authType":"api_key"' in result.stdout, result.stdout + result.stderr)
+    result = run(["auth", "--help"], env)
+    check("auth help", result.returncode == 0 and "print-bearer-token" in result.stdout, result.stderr)
     result = run(["auth", "print-api-key", "--provider", "openai"], env)
     check("auth key", result.returncode == 0 and result.stdout.strip() == "sk-test", result.stderr)
     result = run(["auth", "logout", "openai"], env)

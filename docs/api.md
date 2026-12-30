@@ -162,6 +162,8 @@ options.on_tool = on_tool;
 pi_agent_t *agent = pi_agent_new(model, &options);
 
 pi_agent_set_system_prompt(agent, "You are helpful.");
+/* Or pass a structured system message with sections/toolsAdded. */
+pi_agent_set_system_message(agent, system_message_json);
 pi_agent_set_tool(agent, "read", "Read files", schema);
 pi_agent_steer(agent, "change direction");
 int rc = pi_agent_prompt(agent, "hello");
@@ -170,7 +172,10 @@ int rc = pi_agent_prompt(agent, "hello");
 The agent loop emits `agent_start`, `turn_start`, `message_start`,
 `message_update`, `message_end`, `tool_execution_start`, `tool_execution_end`,
 `turn_end`, `auto_retry_start`, `auto_retry_end`, `agent_end`, and
-`agent_settled`. Tool calls execute sequentially, tool results are appended as
+`agent_settled`. System messages are emitted once per run from
+`pi_agent_set_system_message` or the plain system prompt; user messages use
+content-block arrays; assistant messages include usage, duration, and thinking
+level metadata. Tool calls execute sequentially, tool results are appended as
 `toolResult` messages, and retries retry transient provider failures. Steering
 messages enter after the current turn; follow-up messages enter when the run
 would otherwise finish. Queue modes are `all` and `one-at-a-time`.
@@ -194,7 +199,11 @@ Also supports HTTP endpoints (`pi_mcp_client_new_http`) and
 `resources/list`, `resources/read`, `resources/templates/list`,
 `prompts/list`, `prompts/get`. Configuration helpers load, modify, and save
 `mcp.json` (`mcpServers` object with stdio `command`/`args`/`env`/`cwd` or
-streamable HTTP `url`/`headers`).
+streamable HTTP `url`/`headers`). The coding-agent runtime merges global and
+trusted project MCP files, applies project overrides for
+`enabled`/`exposure`/`toolExposure`, and maps each tool's exposure to direct,
+codemode (including nested calls with a runtime callback), tool_search
+deferred loading, or hidden.
 
 ## TUI (`pi_tui`)
 
@@ -303,6 +312,8 @@ The CLI package is organized into modules under
   tool_search with Pi-compatible output truncation and selection rules
 - `config.c` — settings merge and trust, `models.json` catalog loading, auth
   resolution
-- `resources.c` — context files, system prompt files, skills, prompt templates,
-  themes, extensions, system prompt builder, command expansion, MCP config
-- `commands.c` — package, auth, and MCP subcommands
+- `resources.c` — context files, structured system prompt sections and builder,
+  skills (including `~/.agents/skills`), prompt templates, themes, extensions,
+  command expansion, MCP config merging/overrides
+- `commands.c` — package, auth, and MCP subcommands matching Pi output and JSON
+  shapes

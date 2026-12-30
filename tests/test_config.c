@@ -50,7 +50,11 @@ int main(void) {
     pi_ca_resources_init(&resources);
     pi_ca_resources_load(&resources, project, agent, &settings, false, false, false, false, NULL, NULL, NULL, NULL);
     CHECK(resources.context_file_count == 2, "context files loaded");
-    CHECK(resources.skill_count >= 1 && strcmp(resources.skills[0].name, "demo-skill") == 0, "skill loaded");
+    bool found_demo_skill = false;
+    for (size_t i = 0; i < resources.skill_count; ++i) {
+        if (strcmp(resources.skills[i].name, "demo-skill") == 0) found_demo_skill = true;
+    }
+    CHECK(resources.skill_count >= 1 && found_demo_skill, "skill loaded");
     CHECK(resources.template_count >= 1 && strcmp(resources.templates[0].name, "greet") == 0, "template loaded");
     bool expanded = false;
     char *expanded_text = pi_ca_expand_prompt_template(&resources, "/greet Alice Bob", &expanded);
