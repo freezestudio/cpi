@@ -235,7 +235,7 @@ typedef enum {
     N_BREAK, N_CONTINUE, N_THROW, N_TRY, N_FUNC, N_FUNCDECL,
     N_NUMBER, N_STRING, N_BOOL, N_NULL, N_UNDEFINED, N_IDENT,
     N_ARRAY, N_OBJECT, N_MEMBER, N_INDEX, N_CALL, N_UNARY, N_BINARY,
-    N_TERNARY, N_ASSIGN, N_TEMPLATE, N_NEW, N_THIS
+    N_TERNARY, N_ASSIGN, N_TEMPLATE, N_NEW, N_THIS, N_ARROW
 } node_kind_t;
 
 typedef struct js_node js_node_t;
@@ -304,12 +304,14 @@ static void node_free(js_node_t *node) {
     node_free(node->b);
     node_free(node->c);
     node_free(node->extra);
-    for (size_t i = 0; i < node->count; ++i) node_free(node->list[i]);
+    if (node->list != NULL) {
+        for (size_t i = 0; i < node->count; ++i) node_free(node->list[i]);
+    }
     free(node->list);
     if (node->names != NULL) {
-        size_t name_count = node->kind == N_FUNC || node->kind == N_FUNCDECL ? node->count : 0;
-        if (node->kind == N_FUNC || node->kind == N_FUNCDECL) {
-            for (size_t i = 0; i < name_count; ++i) free(node->names[i]);
+        bool has_param_names = node->kind == N_FUNC || node->kind == N_FUNCDECL || node->kind == N_ARROW;
+        if (has_param_names) {
+            for (size_t i = 0; i < node->count; ++i) free(node->names[i]);
         }
         free(node->names);
     }
@@ -621,6 +623,49 @@ static js_node_t *parse_primary(parser_t *parser) {
         return node;
     }
     if (parser_check(parser, "(")) {
+        lexer_t look = parser->lexer;
+        token_t look_tok;
+        memset(&look_tok, 0, sizeof(look_tok));
+        bool arrow = true;
+        int depth = 1;
+        lexer_next(&look, &look_tok);
+        while (look_tok.type != TK_EOF) {
+            if (look_tok.type == TK_PUNCT && strcmp(look_tok.text, ")") == 0 && depth == 1) {
+                token_free(&look_tok);
+                lexer_next(&look, &look_tok);
+                if (!(look_tok.type == TK_PUNCT && strcmp(look_tok.text, "=>") == 0)) arrow = false;
+                break;
+            }
+            if (!(look_tok.type == TK_IDENT || (look_tok.type == TK_PUNCT && strcmp(look_tok.text, ",") == 0))) {
+                arrow = false;
+            }
+            token_free(&look_tok);
+            lexer_next(&look, &look_tok);
+        }
+        if (look_tok.type == TK_EOF) arrow = false;
+        token_free(&look_tok);
+        if (arrow) {
+            parser_advance(parser);
+            js_node_t *arrow_node = node_new(N_ARROW);
+            while (!parser_check(parser, ")") && parser->current.type != TK_EOF) {
+                if (parser->current.type == TK_IDENT) {
+                    node_names_push(arrow_node, pi_strdup(parser->current.text));
+                    arrow_node->count++;
+                    parser_advance(parser);
+                }
+                if (parser_check(parser, ",")) parser_advance(parser);
+                else break;
+            }
+            parser_expect(parser, ")");
+            parser_expect(parser, "=>");
+            if (parser_check(parser, "{")) {
+                arrow_node->a = parse_block(parser);
+                arrow_node->boolean = 1;
+            } else {
+                arrow_node->a = parse_expression(parser);
+            }
+            return arrow_node;
+        }
         parser_advance(parser);
         js_node_t *expr = parse_expression(parser);
         parser_expect(parser, ")");
@@ -786,6 +831,20 @@ static js_node_t *parse_ternary(parser_t *parser) {
 
 static js_node_t *parse_assignment(parser_t *parser) {
     js_node_t *left = parse_ternary(parser);
+    if (parser_check(parser, "=>") && left != NULL && left->kind == N_IDENT) {
+        parser_advance(parser);
+        js_node_t *arrow_node = node_new(N_ARROW);
+        node_names_push(arrow_node, pi_strdup(left->text));
+        arrow_node->count = 1;
+        node_free(left);
+        if (parser_check(parser, "{")) {
+            arrow_node->a = parse_block(parser);
+            arrow_node->boolean = 1;
+        } else {
+            arrow_node->a = parse_expression(parser);
+        }
+        return arrow_node;
+    }
     if (parser_check(parser, "=") || parser_check(parser, "+=") || parser_check(parser, "-=") ||
         parser_check(parser, "*=") || parser_check(parser, "/=")) {
         char *op = pi_strdup(parser->current.text);
@@ -1014,7 +1073,6 @@ static pi_json *js_call_tool(js_state_t *st, const char *name, js_node_t **args_
         js_fail(st, "No tool runtime available");
         return NULL;
     }
-    pi_json *resolved_name = js_string_value(name);
     char *tool_name = NULL;
     if (ctx->tools != NULL && ctx->tools->type == PI_JSON_ARRAY) {
         char *digits = pi_str_lower(name);
@@ -1080,7 +1138,6 @@ static pi_json *js_call_tool(js_state_t *st, const char *name, js_node_t **args_
     char *error = NULL;
     int rc = ctx->call_tool(tool_name, args, &result, &error, ctx->user_data);
     pi_json_free(args);
-    free(resolved_name);
     free(tool_name);
     if (rc != 0 || error != NULL) {
         pi_json *err = js_make_error_value(error != NULL ? error : "Tool call failed");
@@ -1298,6 +1355,33 @@ static size_t utf8_codepoints_dummy(const char *text, size_t len) {
         if (((unsigned char)text[i] & 0xC0) != 0x80) count++;
     }
     return count;
+}
+
+static pi_json *js_invoke_ast(js_state_t *st, js_node_t *fn, pi_json **args, size_t arg_count) {
+    js_env_t *scope = env_new(st->global);
+    js_env_t *saved = st->current;
+    st->current = scope;
+    for (size_t a = 0; a < arg_count; ++a) {
+        const char *name = fn->names != NULL && a < fn->count ? fn->names[a] : NULL;
+        if (name != NULL) env_define(scope, name, args[a]);
+    }
+    int saved_flow = st->flow;
+    st->flow = 0;
+    pi_json *saved_return = st->return_value;
+    st->return_value = NULL;
+    pi_json *result = NULL;
+    if (fn->kind == N_ARROW && !fn->boolean) {
+        result = js_eval(st, fn->a);
+    } else {
+        js_exec_stmt(st, fn->a);
+        result = st->return_value;
+        st->return_value = NULL;
+    }
+    st->return_value = saved_return;
+    st->flow = saved_flow;
+    st->current = saved;
+    env_free(scope);
+    return result;
 }
 
 static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
@@ -1524,6 +1608,80 @@ static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
                 pi_json_free(object);
                 return out;
             }
+            if (strcmp(method, "map") == 0 || strcmp(method, "filter") == 0 ||
+                strcmp(method, "forEach") == 0 || strcmp(method, "find") == 0 ||
+                strcmp(method, "some") == 0 || strcmp(method, "every") == 0 ||
+                strcmp(method, "reduce") == 0) {
+                if (node->count < 1) {
+                    pi_json_free(object);
+                    return strcmp(method, "map") == 0 || strcmp(method, "filter") == 0 ? pi_json_new_array() : NULL;
+                }
+                js_node_t *callback = node->list[0];
+                pi_json *mapped = (strcmp(method, "map") == 0 || strcmp(method, "filter") == 0) ? pi_json_new_array() : NULL;
+                pi_json *reduced = NULL;
+                if (strcmp(method, "reduce") == 0 && node->count > 1) {
+                    reduced = js_eval(st, node->list[1]);
+                }
+                bool reduce_has_acc = reduced != NULL;
+                bool some = false, every = true;
+                for (size_t i = 0; i < object->u.array.count && st->error == NULL; ++i) {
+                    if (strcmp(method, "reduce") == 0 && !reduce_has_acc) {
+                        reduced = pi_json_copy(object->u.array.items[i]);
+                        reduce_has_acc = true;
+                        continue;
+                    }
+                    pi_json *args[4];
+                    pi_json *index_arg = pi_json_new_int((long long)i);
+                    if (strcmp(method, "reduce") == 0) {
+                        args[0] = reduced;
+                        args[1] = object->u.array.items[i];
+                        args[2] = index_arg;
+                        args[3] = object;
+                    } else {
+                        args[0] = object->u.array.items[i];
+                        args[1] = index_arg;
+                        args[2] = object;
+                        args[3] = NULL;
+                    }
+                    size_t argc = strcmp(method, "reduce") == 0 ? 4 : 3;
+                    pi_json *ret = js_invoke_ast(st, callback, args, argc);
+                    pi_json_free(index_arg);
+                    if (strcmp(method, "reduce") == 0) {
+                        pi_json_free(reduced);
+                        reduced = ret;
+                    } else if (strcmp(method, "map") == 0) {
+                        pi_json_array_push(mapped, ret != NULL ? ret : pi_json_new_null());
+                    } else if (strcmp(method, "filter") == 0) {
+                        if (js_truthy(ret)) pi_json_array_push(mapped, pi_json_copy(object->u.array.items[i]));
+                        pi_json_free(ret);
+                    } else if (strcmp(method, "forEach") == 0) {
+                        pi_json_free(ret);
+                    } else if (strcmp(method, "find") == 0) {
+                        bool truthy = js_truthy(ret);
+                        pi_json_free(ret);
+                        if (truthy) {
+                            pi_json *found = pi_json_copy(object->u.array.items[i]);
+                            pi_json_free(object);
+                            return found;
+                        }
+                    } else if (strcmp(method, "some") == 0) {
+                        some = js_truthy(ret);
+                        pi_json_free(ret);
+                        if (some) break;
+                    } else if (strcmp(method, "every") == 0) {
+                        every = js_truthy(ret);
+                        pi_json_free(ret);
+                        if (!every) break;
+                    }
+                }
+                pi_json_free(object);
+                if (strcmp(method, "map") == 0 || strcmp(method, "filter") == 0) return mapped;
+                if (strcmp(method, "reduce") == 0) return reduced;
+                if (strcmp(method, "some") == 0) return pi_json_new_bool(some);
+                if (strcmp(method, "every") == 0) return pi_json_new_bool(every);
+                pi_json_free(mapped);
+                return NULL;
+            }
             if (strcmp(method, "includes") == 0 && node->count > 0) {
                 pi_json *v = js_eval(st, node->list[0]);
                 bool found = false;
@@ -1702,49 +1860,22 @@ static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
         const char *name = callee->text;
         for (size_t i = 0; i < st->function_count; ++i) {
             if (strcmp(st->functions[i].name, name) == 0) {
-                js_node_t *fn = st->functions[i].node;
-                js_env_t *scope = env_new(st->global);
-                js_env_t *saved = st->current;
-                st->current = scope;
-                for (size_t a = 0; a < fn->count; ++a) {
-                    pi_json *value = a < node->count ? js_eval(st, node->list[a]) : NULL;
-                    env_define(scope, fn->names[a], value);
-                    pi_json_free(value);
-                }
-                int saved_flow = st->flow;
-                st->flow = 0;
-                pi_json *saved_return = st->return_value;
-                st->return_value = NULL;
-                js_exec_stmt(st, fn->a);
-                pi_json *result = st->return_value;
-                st->return_value = saved_return;
-                st->flow = saved_flow;
-                st->current = saved;
-                env_free(scope);
+                pi_json **args = node->count > 0 ? pi_malloc(node->count * sizeof(pi_json *)) : NULL;
+                for (size_t a = 0; a < node->count; ++a) args[a] = js_eval(st, node->list[a]);
+                pi_json *result = js_invoke_ast(st, st->functions[i].node, args, node->count);
+                for (size_t a = 0; a < node->count; ++a) pi_json_free(args[a]);
+                free(args);
                 return result;
             }
         }
         return js_call_builtin(st, name, node->list, node->count);
     }
     if (callee->kind == N_FUNC) {
-        js_env_t *scope = env_new(st->global);
-        js_env_t *saved = st->current;
-        st->current = scope;
-        for (size_t a = 0; a < callee->count; ++a) {
-            pi_json *value = a < node->count ? js_eval(st, node->list[a]) : NULL;
-            env_define(scope, callee->names[a], value);
-            pi_json_free(value);
-        }
-        int saved_flow = st->flow;
-        st->flow = 0;
-        pi_json *saved_return = st->return_value;
-        st->return_value = NULL;
-        js_exec_stmt(st, callee->a);
-        pi_json *result = st->return_value;
-        st->return_value = saved_return;
-        st->flow = saved_flow;
-        st->current = saved;
-        env_free(scope);
+        pi_json **args = node->count > 0 ? pi_malloc(node->count * sizeof(pi_json *)) : NULL;
+        for (size_t a = 0; a < node->count; ++a) args[a] = js_eval(st, node->list[a]);
+        pi_json *result = js_invoke_ast(st, callee, args, node->count);
+        for (size_t a = 0; a < node->count; ++a) pi_json_free(args[a]);
+        free(args);
         return result;
     }
     pi_json *callee_value = js_eval(st, callee);

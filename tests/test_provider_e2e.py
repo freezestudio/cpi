@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import select
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,6 +39,8 @@ class Handler(BaseHTTPRequestHandler):
         text = last.get("content", "")
         if isinstance(text, list):
             text = " ".join(b.get("text", "") for b in text if isinstance(b, dict))
+        if text == "slow":
+            time.sleep(0.6)
 
         if self.path.endswith("/messages"):
             tool_result = None
@@ -231,6 +235,62 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
         except Exception:
             pass
     check("rpc compact", comp is not None and comp.get("success") is True and "summary" in comp.get("data", {}), str(comp))
+
+    # Async RPC: steer while a prompt is streaming
+    proc = subprocess.Popen(
+        [binary, "--mode", "rpc", "--no-session", "--provider", "myapi", "--model", "mymodel"],
+        env={**os.environ, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(json.dumps({"id": "p", "type": "prompt", "message": "slow"}).encode() + b"\n")
+    proc.stdin.flush()
+    time.sleep(0.15)
+    proc.stdin.write(json.dumps({"id": "s", "type": "get_state"}).encode() + b"\n")
+    proc.stdin.write(json.dumps({"id": "t", "type": "steer", "message": "steer-async"}).encode() + b"\n")
+    proc.stdin.flush()
+    buffer = b""
+    async_records = []
+    deadline = time.time() + 10
+    settled = False
+    while time.time() < deadline and not settled:
+        ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+        if not ready:
+            continue
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        buffer += chunk
+        while b"\n" in buffer:
+            raw_line, buffer = buffer.split(b"\n", 1)
+            if not raw_line.strip():
+                continue
+            try:
+                record = json.loads(raw_line)
+            except Exception:
+                continue
+            async_records.append(record)
+            if record.get("type") == "agent_settled":
+                settled = True
+    async_responses = {r.get("id"): r for r in async_records if r.get("type") == "response"}
+    check("rpc async state streaming", async_responses.get("s", {}).get("success") is True and
+          async_responses.get("s", {}).get("data", {}).get("isStreaming") is True,
+          str(async_responses.get("s")))
+    check("rpc async steer", async_responses.get("t", {}).get("success") is True and
+          async_responses.get("t", {}).get("data", {}).get("disposition") == "queued",
+          str(async_responses.get("t")))
+    check("rpc async queue update", any(r.get("type") == "queue_update" and "steer-async" in r.get("steering", []) for r in async_records),
+          str([r for r in async_records if r.get("type") == "queue_update"][:2]))
+    check("rpc async settled", settled, str([r.get("type") for r in async_records][-10:]))
+    steer_delivered = any(r.get("type") == "message_end" and r.get("message", {}).get("role") == "user" and
+                          r.get("message", {}).get("content") == "steer-async" for r in async_records)
+    check("rpc async steer delivered", steer_delivered, str([r.get("type") for r in async_records][-10:]))
+    if proc.stdin:
+        proc.stdin.close()
+    proc.wait(timeout=5)
+    if proc.stderr:
+        proc.stderr.close()
+    if proc.stdout:
+        proc.stdout.close()
 
 server.shutdown()
 if failures:

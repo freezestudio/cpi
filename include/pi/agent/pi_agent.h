@@ -66,6 +66,7 @@ bool pi_agent_is_streaming(const pi_agent_t *agent);
 void pi_agent_steer(pi_agent_t *agent, const char *text);
 void pi_agent_follow_up(pi_agent_t *agent, const char *text);
 pi_json *pi_agent_clear_queue(pi_agent_t *agent);
+pi_json *pi_agent_get_queue(const pi_agent_t *agent);
 size_t pi_agent_pending_count(const pi_agent_t *agent);
 int pi_agent_set_queue_modes(pi_agent_t *agent, const char *steering, const char *follow_up);
 const char *pi_agent_get_last_assistant_text(const pi_agent_t *agent);

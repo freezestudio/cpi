@@ -228,8 +228,10 @@ pi_codemode_run("const r = await tools.read({path: 'x'}); return r;",
 ```
 
 The JavaScript subset supports variables, expressions, objects/arrays, member
-and index access, calls, `await`, `const`/`let`/`var`, `return`, conditionals,
-loops, `if`/`else`, `try`/`catch`/`throw`, template literals, and functions.
+and index access, calls, arrow functions, array callbacks (`map`, `filter`,
+`forEach`, `find`, `some`, `every`, `reduce`), `await`, `const`/`let`/`var`,
+`return`, conditionals, loops, `if`/`else`, `try`/`catch`/`throw`, template
+literals, and function declarations.
 Globals include `tools.<name>`, `text()`, `image()`, `console.*`, `store()`,
 `load()`, `Promise.allSettled`, `Promise.all`, `JSON`, `Object`, `Array`,
 `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isNaN`,

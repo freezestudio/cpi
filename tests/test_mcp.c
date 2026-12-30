@@ -43,6 +43,18 @@ int main(void) {
     CHECK(content != NULL && pi_json_array_count(content) == 1 && strstr(pi_json_value_string(pi_json_array_get(content, 0), "text", ""), "ECHO:hello") != NULL, "tool result");
     pi_json_free(call_args);
     pi_json_free(result);
+    pi_json *resources = NULL;
+    CHECK(pi_mcp_client_list_resources(client, &resources, &error) == 0 && pi_json_array_count(resources) == 1, "list resources");
+    pi_json_free(resources);
+    pi_json *templates = NULL;
+    CHECK(pi_mcp_client_list_resource_templates(client, &templates, &error) == 0 && pi_json_array_count(templates) == 1, "list resource templates");
+    pi_json_free(templates);
+    pi_json *resource_result = NULL;
+    CHECK(pi_mcp_client_read_resource(client, "file:///demo.txt", &resource_result, &error) == 0, "read resource");
+    char *resource_dump = pi_json_dump(resource_result, -1, NULL);
+    CHECK(resource_dump != NULL && strstr(resource_dump, "RESOURCE:file:///demo.txt") != NULL, "resource content");
+    free(resource_dump);
+    pi_json_free(resource_result);
     pi_json_free(tools);
     pi_mcp_client_free(client);
     free(error);

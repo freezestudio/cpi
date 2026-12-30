@@ -5,6 +5,7 @@
 #include "pi/agent/pi_agent.h"
 #include "pi/base/pi_util.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +25,9 @@ struct pi_agent {
     pi_json *last_assistant_message;
     pi_ai_usage_t last_usage;
     bool streaming;
-    bool aborted;
+    volatile bool aborted;
     bool force_abort;
+    pthread_mutex_t lock;
 };
 
 static void emit_event(pi_agent_t *agent, const char *type, pi_json *event) {
@@ -63,6 +65,7 @@ pi_agent_t *pi_agent_new(const pi_ai_model_t *model, const pi_agent_options_t *o
     agent->steering_mode = pi_strdup("one-at-a-time");
     agent->follow_up_mode = pi_strdup("one-at-a-time");
     agent->thinking_level = pi_strdup(options != NULL && options->thinking_level != NULL ? options->thinking_level : "off");
+    pthread_mutex_init(&agent->lock, NULL);
     return agent;
 }
 
@@ -79,6 +82,7 @@ void pi_agent_free(pi_agent_t *agent) {
     free(agent->follow_up_mode);
     free(agent->last_assistant_text);
     pi_json_free(agent->last_assistant_message);
+    pthread_mutex_destroy(&agent->lock);
     free(agent);
 }
 
@@ -228,7 +232,7 @@ static bool is_retryable_error(const char *message) {
 }
 
 static void pop_queued(pi_agent_t *agent, pi_json *queue, bool all, pi_json *out_messages) {
-    (void)agent;
+    pthread_mutex_lock(&agent->lock);
     while (queue->u.array.count > 0) {
         pi_json *item = queue->u.array.items[0];
         for (size_t i = 1; i < queue->u.array.count; ++i) queue->u.array.items[i - 1] = queue->u.array.items[i];
@@ -236,6 +240,19 @@ static void pop_queued(pi_agent_t *agent, pi_json *queue, bool all, pi_json *out
         pi_json_array_push(out_messages, item);
         if (!all) break;
     }
+    pthread_mutex_unlock(&agent->lock);
+}
+
+static void emit_queue_state(pi_agent_t *agent) {
+    pi_json *queue = pi_agent_get_queue(agent);
+    emit_event(agent, "queue_update", queue);
+}
+
+static size_t queue_count(pi_agent_t *agent, pi_json *queue) {
+    pthread_mutex_lock(&agent->lock);
+    size_t count = queue->u.array.count;
+    pthread_mutex_unlock(&agent->lock);
+    return count;
 }
 
 static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
@@ -470,9 +487,10 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                 pi_json_array_push(run_messages, pi_json_copy(msg));
             }
             pi_json_free(queued);
+            emit_queue_state(agent);
             pi_json_free(tool_results);
         } else {
-            if (agent->steering->u.array.count > 0) {
+            if (queue_count(agent, agent->steering) > 0) {
                 pi_json *queued = pi_json_new_array();
                 bool all = agent->steering_mode != NULL && strcmp(agent->steering_mode, "all") == 0;
                 pop_queued(agent, agent->steering, all, queued);
@@ -484,8 +502,9 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_array_push(run_messages, pi_json_copy(msg));
                 }
                 pi_json_free(queued);
+                emit_queue_state(agent);
                 pi_json_free(tool_results);
-            } else if (agent->follow_up->u.array.count > 0) {
+            } else if (queue_count(agent, agent->follow_up) > 0) {
                 pi_json *queued = pi_json_new_array();
                 bool all = agent->follow_up_mode != NULL && strcmp(agent->follow_up_mode, "all") == 0;
                 pop_queued(agent, agent->follow_up, all, queued);
@@ -497,6 +516,7 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_array_push(run_messages, pi_json_copy(msg));
                 }
                 pi_json_free(queued);
+                emit_queue_state(agent);
                 pi_json_free(tool_results);
             } else {
                 pi_json_free(tool_results);
@@ -550,7 +570,10 @@ int pi_agent_continue(pi_agent_t *agent) {
 }
 
 void pi_agent_abort(pi_agent_t *agent) {
+    if (agent == NULL) return;
+    pthread_mutex_lock(&agent->lock);
     agent->aborted = true;
+    pthread_mutex_unlock(&agent->lock);
 }
 
 bool pi_agent_is_streaming(const pi_agent_t *agent) {
@@ -562,11 +585,17 @@ static void queue_text(pi_json *queue, const char *text) {
 }
 
 void pi_agent_steer(pi_agent_t *agent, const char *text) {
+    if (agent == NULL) return;
+    pthread_mutex_lock(&agent->lock);
     queue_text(agent->steering, text);
+    pthread_mutex_unlock(&agent->lock);
 }
 
 void pi_agent_follow_up(pi_agent_t *agent, const char *text) {
+    if (agent == NULL) return;
+    pthread_mutex_lock(&agent->lock);
     queue_text(agent->follow_up, text);
+    pthread_mutex_unlock(&agent->lock);
 }
 
 static pi_json *queue_texts_json(const pi_json *queue) {
@@ -582,31 +611,55 @@ static pi_json *queue_texts_json(const pi_json *queue) {
 }
 
 pi_json *pi_agent_clear_queue(pi_agent_t *agent) {
+    if (agent == NULL) return pi_json_new_object();
     pi_json *result = pi_json_new_object();
+    pthread_mutex_lock(&agent->lock);
     pi_json_object_set(result, "steering", queue_texts_json(agent->steering));
     pi_json_object_set(result, "followUp", queue_texts_json(agent->follow_up));
     pi_json_free(agent->steering);
     pi_json_free(agent->follow_up);
     agent->steering = pi_json_new_array();
     agent->follow_up = pi_json_new_array();
+    pthread_mutex_unlock(&agent->lock);
+    return result;
+}
+
+pi_json *pi_agent_get_queue(const pi_agent_t *agent) {
+    pi_json *result = pi_json_new_object();
+    if (agent == NULL) {
+        pi_json_object_set(result, "steering", pi_json_new_array());
+        pi_json_object_set(result, "followUp", pi_json_new_array());
+        return result;
+    }
+    pthread_mutex_lock((pthread_mutex_t *)&agent->lock);
+    pi_json_object_set(result, "steering", queue_texts_json(agent->steering));
+    pi_json_object_set(result, "followUp", queue_texts_json(agent->follow_up));
+    pthread_mutex_unlock((pthread_mutex_t *)&agent->lock);
     return result;
 }
 
 size_t pi_agent_pending_count(const pi_agent_t *agent) {
-    return agent->steering->u.array.count + agent->follow_up->u.array.count;
+    if (agent == NULL) return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&agent->lock);
+    size_t count = agent->steering->u.array.count + agent->follow_up->u.array.count;
+    pthread_mutex_unlock((pthread_mutex_t *)&agent->lock);
+    return count;
 }
 
 int pi_agent_set_queue_modes(pi_agent_t *agent, const char *steering, const char *follow_up) {
+    if (agent == NULL) return -1;
+    if (steering != NULL && strcmp(steering, "all") != 0 && strcmp(steering, "one-at-a-time") != 0) return -1;
+    if (follow_up != NULL && strcmp(follow_up, "all") != 0 && strcmp(follow_up, "one-at-a-time") != 0) return -1;
+    pthread_mutex_lock(&agent->lock);
     if (steering != NULL) {
-        if (strcmp(steering, "all") != 0 && strcmp(steering, "one-at-a-time") != 0) return -1;
         free(agent->steering_mode);
         agent->steering_mode = pi_strdup(steering);
     }
     if (follow_up != NULL) {
-        if (strcmp(follow_up, "all") != 0 && strcmp(follow_up, "one-at-a-time") != 0) return -1;
         free(agent->follow_up_mode);
         agent->follow_up_mode = pi_strdup(follow_up);
     }
+    pthread_mutex_unlock(&agent->lock);
     return 0;
 }
 

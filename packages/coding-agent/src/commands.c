@@ -221,12 +221,16 @@ static char *resolve_credential_for(const pi_ca_cli_options_t *options, const ch
     pi_ca_catalog_init(&catalog, agent_dir);
     free(agent_dir);
     char *effective_provider = provider != NULL ? pi_strdup(provider) : NULL;
-    if (effective_provider == NULL && model != NULL) {
-        pi_ai_model_t *found = pi_ca_catalog_find(&catalog, model, NULL, NULL, NULL, NULL);
-        if (found != NULL) {
-            effective_provider = pi_strdup(found->provider);
-            pi_ai_model_free(found);
+    if (model != NULL) {
+        pi_ai_model_t *found = pi_ca_catalog_find(&catalog, model, provider, options->api_key, NULL, error);
+        if (found == NULL) {
+            free(effective_provider);
+            pi_ca_catalog_free(&catalog);
+            return NULL;
         }
+        free(effective_provider);
+        effective_provider = pi_strdup(found->provider);
+        pi_ai_model_free(found);
     }
     if (effective_provider == NULL) {
         if (error != NULL) *error = pi_strdup("--provider or --model is required");
@@ -234,16 +238,6 @@ static char *resolve_credential_for(const pi_ca_cli_options_t *options, const ch
         return NULL;
     }
     char *key = pi_ca_catalog_api_key(&catalog, effective_provider, options->api_key);
-    if ((key == NULL || key[0] == '\0') && model != NULL) {
-        pi_ai_model_t *found = pi_ca_catalog_find(&catalog, model, effective_provider, NULL, NULL, NULL);
-        if (found == NULL) {
-            if (error != NULL) *error = pi_asprintf("Model not found: %s", model);
-            free(effective_provider);
-            pi_ca_catalog_free(&catalog);
-            return NULL;
-        }
-        pi_ai_model_free(found);
-    }
     if (key == NULL || key[0] == '\0') {
         if (error != NULL) *error = pi_asprintf("No credentials found for provider: %s", effective_provider);
     }
@@ -351,6 +345,8 @@ static int auth_command(const pi_ca_cli_options_t *options, int argc, char **arg
             if (model != NULL) pi_json_object_set_cstr(object, "model", model);
             pi_json_object_set_cstr(object, "status", status);
             pi_json_object_set_bool(object, "ready", ready);
+            if (ready) pi_json_object_set_cstr(object, "authType", "api_key");
+            else pi_json_object_set_cstr(object, "reason", invalid ? "invalid_state" : "credentials_not_configured");
             if (!ready && error != NULL) pi_json_object_set_cstr(object, "error", error);
             if (ready && credentials && key != NULL) pi_json_object_set_cstr(object, "credential", key);
             char *dump = pi_json_dump(object, -1, NULL);

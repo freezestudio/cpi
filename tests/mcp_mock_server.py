@@ -13,7 +13,7 @@ for line in sys.stdin:
     if method == "initialize":
         result = {
             "protocolVersion": "2025-06-18",
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": {"name": "mock", "version": "1"},
         }
     elif method == "tools/list":
@@ -29,6 +29,12 @@ for line in sys.stdin:
                 }
             ]
         }
+    elif method == "resources/list":
+        result = {"resources": [{"uri": "file:///demo.txt", "name": "demo.txt", "description": "Demo resource"}]}
+    elif method == "resources/templates/list":
+        result = {"resourceTemplates": [{"uriTemplate": "file:///{name}", "name": "demo-template"}]}
+    elif method == "resources/read":
+        result = {"contents": [{"uri": message.get("params", {}).get("uri", ""), "text": "RESOURCE:" + str(message.get("params", {}).get("uri", ""))}]}
     elif method == "tools/call":
         arguments = message.get("params", {}).get("arguments", {})
         result = {

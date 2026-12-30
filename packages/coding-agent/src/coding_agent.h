@@ -11,6 +11,7 @@
 #include "pi/telemetry/pi_telemetry.h"
 #include "pi/tui/pi_tui.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -324,6 +325,7 @@ typedef struct pi_ca_runtime {
     char *steering_mode;
     char *follow_up_mode;
     pi_json *codemode_store;
+    pi_strlist_t loaded_tools;
     pi_ca_mcp_connection_t *mcp;
     size_t mcp_count;
     size_t mcp_cap;
@@ -334,6 +336,12 @@ typedef struct pi_ca_runtime {
     pi_json *last_assistant;
     pi_telemetry_t *telemetry;
     bool suppress_events;
+    pthread_mutex_t output_mutex;
+    pthread_mutex_t state_mutex;
+    pthread_cond_t state_cond;
+    bool rpc_worker_active;
+    bool rpc_worker_done;
+    bool rpc_worker_go;
 } pi_ca_runtime_t;
 
 void pi_ca_cli_options_init(pi_ca_cli_options_t *options);

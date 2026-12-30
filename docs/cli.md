@@ -148,8 +148,11 @@ session header. Subsequent records include `agent_start`, `turn_start`,
 `message_update` records carry `usage` and `assistantMessageEvent` deltas.
 
 **RPC mode** reads one JSON command per line and returns `response` records
-correlated by optional `id`, while streaming session events on stdout. Supported
-commands include:
+correlated by optional `id`, while streaming session events on stdout. Prompts
+run asynchronously so `steer`, `follow_up`, `abort`, `clear_queue`, and state
+queries are accepted while a run is active; steering/follow-up commands during
+streaming require `streamingBehavior` on `prompt` or their dedicated commands.
+Supported commands include:
 
 - Prompting: `prompt`, `steer`, `follow_up`, `abort`, `clear_queue`
 - Session: `new_session`, `switch_session`, `clone`, `fork`,
@@ -160,7 +163,7 @@ commands include:
   `get_available_models`, `set_thinking_level`, `cycle_thinking_level`,
   `get_available_thinking_levels`
 - Queue and compaction: `set_steering_mode`, `set_follow_up_mode`,
-  `compact`, `set_auto_compaction`, `set_retry`, `abort_retry`
+  `compact`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`
 - Shell: `bash`, `abort_bash`
 - Export: `export_html`
 

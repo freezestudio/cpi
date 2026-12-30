@@ -348,7 +348,13 @@ pi_ai_model_t *pi_ca_catalog_find(pi_ca_model_catalog_t *catalog, const char *pa
             result->base_url = pi_strdup(base);
         }
     } else {
-        result = pi_ca_catalog_custom(catalog, provider_hint, id_part, api_key, base_url_override);
+        const char *env_base_check = getenv("PITH_BASE_URL");
+        bool has_base_override = (base_url_override != NULL && base_url_override[0] != '\0') ||
+                                 (env_base_check != NULL && env_base_check[0] != '\0');
+        const char *default_base = provider_hint != NULL ? pi_ai_default_base_url(provider_hint) : NULL;
+        if (has_base_override || default_base == NULL) {
+            result = pi_ca_catalog_custom(catalog, provider_hint, id_part, api_key, base_url_override);
+        }
         if (result == NULL) {
             if (error != NULL) *error = pi_asprintf("Model not found: %s", pattern);
             free(provider_hint);

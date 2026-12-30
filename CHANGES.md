@@ -50,3 +50,20 @@
   tests covering print, JSON, RPC, tool loops, codemode, sessions, fork,
   export, compaction, package/auth/MCP commands, and Anthropic/OpenAI flows.
 - Verified Release, Debug ASan/UBSan, and warnings-as-errors builds.
+
+### Follow-up improvements
+
+- Async RPC prompt execution with steering/follow-up queueing, abort, queue
+  clearing, queue_update/thinking_level_changed events, and state reads during
+  active runs.
+- MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`,
+  `read_mcp_resource`) and client resource/template support.
+- `tool_search` loads matched tools into the active turn and persists loaded
+  tool names in session custom entries.
+- Codemode arrow functions and array callback methods (`map`, `filter`,
+  `reduce`, `forEach`, `find`, `some`, `every`).
+- Expanded built-in model catalog and stricter model lookup for unknown
+  built-in provider models; `--models` scope selection and model thinking-level
+  settings/clamping.
+- Additional auth check metadata, OpenAI Responses parsing tests, and broader
+  MCP/HTTP/concurrency test coverage.

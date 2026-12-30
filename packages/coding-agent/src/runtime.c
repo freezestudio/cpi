@@ -63,6 +63,10 @@ void pi_ca_cli_options_free(pi_ca_cli_options_t *options) {
 
 void pi_ca_runtime_init_struct(pi_ca_runtime_t *runtime) {
     memset(runtime, 0, sizeof(*runtime));
+    pthread_mutex_init(&runtime->output_mutex, NULL);
+    pthread_mutex_init(&runtime->state_mutex, NULL);
+    pthread_cond_init(&runtime->state_cond, NULL);
+    pi_strlist_init(&runtime->loaded_tools);
     runtime->auto_compaction = true;
     runtime->auto_retry = true;
     runtime->steering_mode = pi_strdup("one-at-a-time");
@@ -101,20 +105,24 @@ void pi_ca_runtime_emit(pi_ca_runtime_t *runtime, const char *type, pi_json *eve
     if (runtime != NULL && (runtime->json_events || runtime->rpc_events) && !runtime->suppress_events) {
         char *line = pi_json_dump(event, -1, NULL);
         if (line != NULL) {
+            pthread_mutex_lock(&runtime->output_mutex);
             printf("%s\n", line);
             fflush(stdout);
+            pthread_mutex_unlock(&runtime->output_mutex);
             free(line);
         }
     }
     pi_json_free(event);
 }
 
-static void emit_raw_json(pi_json *event) {
+static void emit_raw_json(pi_ca_runtime_t *runtime, pi_json *event) {
     if (event == NULL) return;
     char *line = pi_json_dump(event, -1, NULL);
     if (line != NULL) {
+        if (runtime != NULL) pthread_mutex_lock(&runtime->output_mutex);
         printf("%s\n", line);
         fflush(stdout);
+        if (runtime != NULL) pthread_mutex_unlock(&runtime->output_mutex);
         free(line);
     }
 }
@@ -147,6 +155,16 @@ static void runtime_load_codemode_store(pi_ca_runtime_t *runtime) {
         if (strcmp(pi_json_value_string(entry, "type", ""), "custom") == 0 &&
             strcmp(pi_json_value_string(entry, "customType", ""), "codemode-store") == 0) {
             runtime_apply_codemode_store(runtime, entry);
+        } else if (strcmp(pi_json_value_string(entry, "type", ""), "custom") == 0 &&
+                   strcmp(pi_json_value_string(entry, "customType", ""), "tool-search-loaded") == 0) {
+            pi_json *data = pi_json_object_get(entry, "data");
+            pi_json *tools = data != NULL ? pi_json_object_get(data, "tools") : NULL;
+            if (tools != NULL && tools->type == PI_JSON_ARRAY) {
+                for (size_t t = 0; t < tools->u.array.count; ++t) {
+                    const char *name = pi_json_value_string(tools->u.array.items[t], "", NULL);
+                    if (name != NULL && !pi_strlist_contains(&runtime->loaded_tools, name)) pi_strlist_push(&runtime->loaded_tools, name);
+                }
+            }
         }
     }
     pi_json_free(path);
@@ -294,6 +312,34 @@ static void runtime_ensure_agent(pi_ca_runtime_t *runtime, char **error) {
     }
 }
 
+static bool runtime_mcp_has_resources(const pi_ca_runtime_t *runtime) {
+    for (size_t i = 0; i < runtime->mcp_count; ++i) {
+        pi_json *caps = runtime->mcp[i].client != NULL ? runtime->mcp[i].client->capabilities : NULL;
+        if (caps != NULL && caps->type == PI_JSON_OBJECT && pi_json_object_get(caps, "resources") != NULL) return true;
+    }
+    return false;
+}
+
+static bool runtime_mcp_resource_tools_enabled(const pi_ca_runtime_t *runtime) {
+    if (runtime->options->no_mcp || runtime->options->no_tools) return false;
+    if (!runtime_mcp_has_resources(runtime)) return false;
+    if (runtime->options->exclude_tools != NULL) {
+        pi_strlist_t tokens = pi_str_split(runtime->options->exclude_tools, ",");
+        for (size_t i = 0; i < tokens.count; ++i) {
+            char *token = pi_str_trim(tokens.items[i]);
+            if (runtime_wildcard_match(token, "mcp__resources") ||
+                strcmp(token, "list_mcp_resources") == 0 ||
+                strcmp(token, "list_mcp_resource_templates") == 0 ||
+                strcmp(token, "read_mcp_resource") == 0) {
+                pi_strlist_free(&tokens);
+                return false;
+            }
+        }
+        pi_strlist_free(&tokens);
+    }
+    return true;
+}
+
 static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
     if (runtime->agent == NULL) return;
     pi_agent_clear_tools(runtime->agent);
@@ -320,6 +366,26 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
             pi_agent_set_tool(runtime->agent, full, description, schema != NULL ? schema : NULL);
             free(full);
         }
+    }
+    for (size_t i = 0; i < runtime->loaded_tools.count; ++i) {
+        const pi_ca_tool_def_t *def = pi_ca_tools_find(runtime->loaded_tools.items[i]);
+        if (def == NULL) continue;
+        char *perr = NULL;
+        pi_json *params = pi_json_parse(def->parameters_json, strlen(def->parameters_json), &perr);
+        free(perr);
+        pi_agent_set_tool(runtime->agent, def->name, def->description, params);
+        pi_json_free(params);
+    }
+    if (runtime_mcp_resource_tools_enabled(runtime)) {
+        const char *list_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"}}}";
+        const char *read_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"required\":[\"uri\"]}";
+        pi_json *s1 = pi_json_parse(list_schema, strlen(list_schema), NULL);
+        pi_json *s2 = pi_json_parse(read_schema, strlen(read_schema), NULL);
+        pi_agent_set_tool(runtime->agent, "list_mcp_resources", "List resources exposed by connected MCP servers", s1);
+        pi_agent_set_tool(runtime->agent, "list_mcp_resource_templates", "List resource templates exposed by connected MCP servers", s1);
+        pi_agent_set_tool(runtime->agent, "read_mcp_resource", "Read one MCP resource by server and URI", s2);
+        pi_json_free(s1);
+        pi_json_free(s2);
     }
 }
 
@@ -457,6 +523,73 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
             return 0;
         }
     }
+    if (strcmp(tool_name, "list_mcp_resources") == 0 ||
+        strcmp(tool_name, "list_mcp_resource_templates") == 0 ||
+        strcmp(tool_name, "read_mcp_resource") == 0) {
+        const char *wanted_server = pi_json_value_string(args, "server", NULL);
+        if (strcmp(tool_name, "read_mcp_resource") == 0) {
+            const char *uri = pi_json_value_string(args, "uri", NULL);
+            if (uri == NULL) {
+                *is_error = true;
+                *result_content = pi_json_new_array();
+                pi_json *block = pi_json_new_object();
+                pi_json_object_set_cstr(block, "type", "text");
+                pi_json_object_set_cstr(block, "text", "read_mcp_resource requires uri");
+                pi_json_array_push(*result_content, block);
+                return 0;
+            }
+            for (size_t i = 0; i < runtime->mcp_count; ++i) {
+                if (wanted_server != NULL && strcmp(runtime->mcp[i].name, wanted_server) != 0) continue;
+                pi_json *res = NULL;
+                char *error = NULL;
+                if (pi_mcp_client_read_resource(runtime->mcp[i].client, uri, &res, &error) == 0) {
+                    char *text = pi_json_dump(res, -1, NULL);
+                    *result_content = pi_json_new_array();
+                    pi_json *block = pi_json_new_object();
+                    pi_json_object_set_cstr(block, "type", "text");
+                    pi_json_object_set_cstr(block, "text", text != NULL ? text : "{}");
+                    pi_json_array_push(*result_content, block);
+                    free(text);
+                    pi_json_free(res);
+                    free(error);
+                    return 0;
+                }
+                free(error);
+            }
+            *is_error = true;
+            *result_content = pi_json_new_array();
+            pi_json *block = pi_json_new_object();
+            pi_json_object_set_cstr(block, "type", "text");
+            pi_json_object_set_cstr(block, "text", "MCP resource not found");
+            pi_json_array_push(*result_content, block);
+            return 0;
+        }
+        pi_json *all = pi_json_new_array();
+        for (size_t i = 0; i < runtime->mcp_count; ++i) {
+            if (wanted_server != NULL && strcmp(runtime->mcp[i].name, wanted_server) != 0) continue;
+            pi_json *items = NULL;
+            char *error = NULL;
+            int rc = strcmp(tool_name, "list_mcp_resources") == 0
+                ? pi_mcp_client_list_resources(runtime->mcp[i].client, &items, &error)
+                : pi_mcp_client_list_resource_templates(runtime->mcp[i].client, &items, &error);
+            if (rc == 0) {
+                pi_json *entry = pi_json_new_object();
+                pi_json_object_set_cstr(entry, "server", runtime->mcp[i].name);
+                pi_json_object_set(entry, "items", items != NULL ? items : pi_json_new_array());
+                pi_json_array_push(all, entry);
+            }
+            free(error);
+        }
+        char *text = pi_json_dump(all, -1, NULL);
+        pi_json_free(all);
+        *result_content = pi_json_new_array();
+        pi_json *block = pi_json_new_object();
+        pi_json_object_set_cstr(block, "type", "text");
+        pi_json_object_set_cstr(block, "text", text != NULL ? text : "[]");
+        pi_json_array_push(*result_content, block);
+        free(text);
+        return 0;
+    }
     pi_ca_tool_context_t context;
     memset(&context, 0, sizeof(context));
     context.cwd = runtime->cwd;
@@ -468,6 +601,37 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
     pi_ca_tool_result_t result;
     char *error = NULL;
     pi_ca_tools_execute(tool_name, args, &context, &result, &error);
+    if (strcmp(tool_name, "tool_search") == 0 && error == NULL) {
+        const char *query = pi_json_value_string(args, "query", "");
+        size_t tool_count = 0;
+        const pi_ca_tool_def_t *tools_list = pi_ca_tools_all(&tool_count);
+        bool changed = false;
+        char *lower_q = pi_str_lower(query);
+        for (size_t i = 0; i < tool_count; ++i) {
+            if (strcmp(tools_list[i].name, "tool_search") == 0) continue;
+            if (pi_strlist_contains(&runtime->loaded_tools, tools_list[i].name)) continue;
+            char *hay = pi_asprintf("%s %s", tools_list[i].name, tools_list[i].description);
+            char *lower_h = pi_str_lower(hay);
+            free(hay);
+            bool match = strstr(lower_h, lower_q) != NULL || pi_fuzzy_match(lower_q, lower_h).matches;
+            free(lower_h);
+            if (!match) continue;
+            pi_strlist_push(&runtime->loaded_tools, tools_list[i].name);
+            pi_json *params = pi_json_parse(tools_list[i].parameters_json, strlen(tools_list[i].parameters_json), NULL);
+            if (runtime->agent != NULL) pi_agent_set_tool(runtime->agent, tools_list[i].name, tools_list[i].description, params);
+            pi_json_free(params);
+            changed = true;
+        }
+        free(lower_q);
+        if (changed) {
+            pi_json *tools_json = pi_json_new_array();
+            for (size_t i = 0; i < runtime->loaded_tools.count; ++i) pi_json_array_push_cstr(tools_json, runtime->loaded_tools.items[i]);
+            pi_json *data = pi_json_new_object();
+            pi_json_object_set(data, "tools", tools_json);
+            pi_ca_session_append_custom(runtime->session, "tool-search-loaded", data);
+            pi_json_free(data);
+        }
+    }
     if (error != NULL && (result.content == NULL || result.content->u.array.count == 0)) {
         pi_json_free(result.content);
         result.content = pi_json_new_array();
@@ -522,6 +686,7 @@ static int runtime_agent_event(const char *event_type, const pi_json *event, voi
         pi_json *message = pi_json_object_get(event, "message");
         if (message != NULL) {
             const char *role = pi_json_value_string(message, "role", "");
+            pthread_mutex_lock(&runtime->state_mutex);
             if (strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0 || strcmp(role, "toolResult") == 0) {
                 pi_ca_session_append_message(runtime->session, message);
             }
@@ -534,6 +699,7 @@ static int runtime_agent_event(const char *event_type, const pi_json *event, voi
                     runtime->last_error = pi_strdup(pi_json_value_string(message, "errorMessage", "Provider error"));
                 }
             }
+            pthread_mutex_unlock(&runtime->state_mutex);
         }
     }
     if (strcmp(event_type, "tool_execution_start") == 0 || strcmp(event_type, "tool_execution_end") == 0 ||
@@ -970,6 +1136,7 @@ void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
     free(runtime->steering_mode);
     free(runtime->follow_up_mode);
     pi_json_free(runtime->codemode_store);
+    pi_strlist_free(&runtime->loaded_tools);
     for (size_t i = 0; i < runtime->mcp_count; ++i) {
         free(runtime->mcp[i].name);
         pi_mcp_client_free(runtime->mcp[i].client);
@@ -979,6 +1146,9 @@ void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
     free(runtime->last_error);
     pi_json_free(runtime->last_assistant);
     pi_telemetry_free(runtime->telemetry);
+    pthread_mutex_destroy(&runtime->output_mutex);
+    pthread_mutex_destroy(&runtime->state_mutex);
+    pthread_cond_destroy(&runtime->state_cond);
     memset(runtime, 0, sizeof(*runtime));
 }
 
@@ -1175,6 +1345,50 @@ int pi_ca_runtime_embed_messages(pi_ca_runtime_t *runtime, pi_json **messages_ou
 /* pick up callbacks: create agent anew when options changed? callbacks were passed in runtime_ensure_agent
    above; we need to set them there. */
 
+
+typedef struct rpc_prompt_job {
+    pi_ca_runtime_t *runtime;
+    pi_json *content;
+} rpc_prompt_job_t;
+
+static void *rpc_prompt_worker(void *arg) {
+    rpc_prompt_job_t *job = arg;
+    pi_ca_runtime_t *runtime = job->runtime;
+    pthread_mutex_lock(&runtime->state_mutex);
+    while (!runtime->rpc_worker_go) {
+        pthread_cond_wait(&runtime->state_cond, &runtime->state_mutex);
+    }
+    pthread_mutex_unlock(&runtime->state_mutex);
+    pi_json *last = NULL;
+    char *error = NULL;
+    pi_ca_runtime_prompt(runtime, job->content, &last, &error);
+    pi_json_free(last);
+    free(error);
+    pi_json_free(job->content);
+    free(job);
+    pthread_mutex_lock(&runtime->state_mutex);
+    runtime->rpc_worker_active = false;
+    runtime->rpc_worker_done = true;
+    pthread_cond_broadcast(&runtime->state_cond);
+    pthread_mutex_unlock(&runtime->state_mutex);
+    return NULL;
+}
+
+static void rpc_wait_for_worker(pi_ca_runtime_t *runtime) {
+    pthread_mutex_lock(&runtime->state_mutex);
+    while (runtime->rpc_worker_active) {
+        pthread_cond_wait(&runtime->state_cond, &runtime->state_mutex);
+    }
+    pthread_mutex_unlock(&runtime->state_mutex);
+}
+
+static void rpc_emit_queue_update(pi_ca_runtime_t *runtime) {
+    pi_json *queue = runtime->agent != NULL ? pi_agent_get_queue(runtime->agent) : pi_json_new_object();
+    if (pi_json_object_get(queue, "steering") == NULL) pi_json_object_set(queue, "steering", pi_json_new_array());
+    if (pi_json_object_get(queue, "followUp") == NULL) pi_json_object_set(queue, "followUp", pi_json_new_array());
+    pi_ca_runtime_emit(runtime, "queue_update", queue);
+}
+
 int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
     runtime->rpc_events = true;
     char *line = NULL;
@@ -1194,7 +1408,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             pi_json_object_set_cstr(response, "error", msg);
             free(msg);
             free(parse_error);
-            emit_raw_json(response);
+            emit_raw_json(runtime, response);
             pi_json_free(response);
             continue;
         }
@@ -1205,6 +1419,8 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
         pi_json *data = NULL;
         char *error = NULL;
         bool send_response = true;
+        rpc_prompt_job_t *pending_job = NULL;
+        bool queue_changed = false;
         if (strcmp(type, "prompt") == 0) {
             const char *message = pi_json_value_string(command, "message", NULL);
             if (message == NULL) {
@@ -1216,65 +1432,103 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             } else {
                 char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, message, NULL);
                 const char *effective = expanded_text != NULL ? expanded_text : message;
-                pi_json *images = pi_json_object_get(command, "images");
-                pi_json *content = NULL;
-                if (images != NULL && images->type == PI_JSON_ARRAY && images->u.array.count > 0) {
-                    content = pi_json_new_array();
-                    pi_json *text_block = pi_json_new_object();
-                    pi_json_object_set_cstr(text_block, "type", "text");
-                    pi_json_object_set_cstr(text_block, "text", effective);
-                    pi_json_array_push(content, text_block);
-                    for (size_t i = 0; i < images->u.array.count; ++i) {
-                        const pi_json *img = images->u.array.items[i];
-                        pi_json *block = pi_json_new_object();
-                        pi_json_object_set_cstr(block, "type", "image");
-                        pi_json_object_set_cstr(block, "data", pi_json_value_string(img, "data", ""));
-                        pi_json_object_set_cstr(block, "mimeType", pi_json_value_string(img, "mimeType", "image/png"));
-                        pi_json_array_push(content, block);
+                pthread_mutex_lock(&runtime->state_mutex);
+                bool active = runtime->rpc_worker_active;
+                pthread_mutex_unlock(&runtime->state_mutex);
+                if (active) {
+                    const char *behavior = pi_json_value_string(command, "streamingBehavior", NULL);
+                    if (behavior == NULL) {
+                        success = false;
+                        error = pi_strdup("Agent is already streaming; specify streamingBehavior");
+                    } else if (strcmp(behavior, "steer") == 0 || strcmp(behavior, "followUp") == 0) {
+                        if (runtime->agent != NULL) {
+                            if (strcmp(behavior, "steer") == 0) pi_agent_steer(runtime->agent, effective);
+                            else pi_agent_follow_up(runtime->agent, effective);
+                        }
+                        data = pi_json_new_object();
+                        pi_json_object_set_cstr(data, "disposition", "queued");
+                        queue_changed = true;
+                    } else {
+                        success = false;
+                        error = pi_strdup("Invalid streamingBehavior");
                     }
                 } else {
-                    content = pi_json_new_cstr(effective);
+                    pi_json *images = pi_json_object_get(command, "images");
+                    pi_json *content = NULL;
+                    if (images != NULL && images->type == PI_JSON_ARRAY && images->u.array.count > 0) {
+                        content = pi_json_new_array();
+                        pi_json *text_block = pi_json_new_object();
+                        pi_json_object_set_cstr(text_block, "type", "text");
+                        pi_json_object_set_cstr(text_block, "text", effective);
+                        pi_json_array_push(content, text_block);
+                        for (size_t i = 0; i < images->u.array.count; ++i) {
+                            const pi_json *img = images->u.array.items[i];
+                            pi_json *block = pi_json_new_object();
+                            pi_json_object_set_cstr(block, "type", "image");
+                            pi_json_object_set_cstr(block, "data", pi_json_value_string(img, "data", ""));
+                            pi_json_object_set_cstr(block, "mimeType", pi_json_value_string(img, "mimeType", "image/png"));
+                            pi_json_array_push(content, block);
+                        }
+                    } else {
+                        content = pi_json_new_cstr(effective);
+                    }
+                    rpc_prompt_job_t *job = pi_malloc(sizeof(*job));
+                    job->runtime = runtime;
+                    job->content = content;
+                    pthread_mutex_lock(&runtime->state_mutex);
+                    runtime->rpc_worker_active = true;
+                    runtime->rpc_worker_done = false;
+                    runtime->rpc_worker_go = false;
+                    pthread_mutex_unlock(&runtime->state_mutex);
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    pthread_t thread;
+                    if (pthread_create(&thread, &attr, rpc_prompt_worker, job) != 0) {
+                        pthread_attr_destroy(&attr);
+                        pthread_mutex_lock(&runtime->state_mutex);
+                        runtime->rpc_worker_active = false;
+                        runtime->rpc_worker_done = true;
+                        pthread_mutex_unlock(&runtime->state_mutex);
+                        pi_json_free(job->content);
+                        free(job);
+                        success = false;
+                        error = pi_strdup("Could not start prompt worker");
+                    } else {
+                        pthread_attr_destroy(&attr);
+                        pending_job = job;
+                        data = pi_json_new_object();
+                        pi_json_object_set_cstr(data, "disposition", "started");
+                    }
                 }
-                data = pi_json_new_object();
-                pi_json_object_set_cstr(data, "disposition", "started");
-                pi_json *response = pi_json_new_object();
-                pi_json_object_set_cstr(response, "type", "response");
-                if (id != NULL) pi_json_object_set_cstr(response, "id", id);
-                pi_json_object_set_cstr(response, "command", "prompt");
-                pi_json_object_set_bool(response, "success", 1);
-                pi_json_object_set(response, "data", pi_json_copy(data));
-                emit_raw_json(response);
-                pi_json_free(response);
-                pi_json_free(data);
-                data = NULL;
-                send_response = false;
-                pi_json *last = NULL;
-                char *run_error = NULL;
-                pi_ca_runtime_prompt(runtime, content, &last, &run_error);
-                pi_json_free(last);
-                free(run_error);
-                pi_json_free(content);
                 free(expanded_text);
             }
         } else if (strcmp(type, "steer") == 0) {
             const char *message = pi_json_value_string(command, "message", NULL);
             if (message == NULL) { success = false; error = pi_strdup("Missing message"); }
             else {
-                if (runtime->agent != NULL) pi_agent_steer(runtime->agent, message);
+                char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, message, NULL);
+                if (runtime->agent != NULL) pi_agent_steer(runtime->agent, expanded_text != NULL ? expanded_text : message);
+                free(expanded_text);
                 data = pi_json_new_object();
                 pi_json_object_set_cstr(data, "disposition", "queued");
+                queue_changed = true;
             }
         } else if (strcmp(type, "follow_up") == 0) {
             const char *message = pi_json_value_string(command, "message", NULL);
             if (message == NULL) { success = false; error = pi_strdup("Missing message"); }
             else {
-                if (runtime->agent != NULL) pi_agent_follow_up(runtime->agent, message);
+                char *expanded_text = pi_ca_expand_prompt_template(&runtime->resources, message, NULL);
+                if (runtime->agent != NULL) pi_agent_follow_up(runtime->agent, expanded_text != NULL ? expanded_text : message);
+                free(expanded_text);
                 data = pi_json_new_object();
                 pi_json_object_set_cstr(data, "disposition", "queued");
+                queue_changed = true;
             }
         } else if (strcmp(type, "abort") == 0) {
             runtime->abort_requested = true;
             if (runtime->agent != NULL) pi_agent_abort(runtime->agent);
+            rpc_wait_for_worker(runtime);
         } else if (strcmp(type, "clear_queue") == 0) {
             if (runtime->agent != NULL) data = pi_agent_clear_queue(runtime->agent);
             else {
@@ -1282,7 +1536,9 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 pi_json_object_set(data, "steering", pi_json_new_array());
                 pi_json_object_set(data, "followUp", pi_json_new_array());
             }
+            queue_changed = true;
         } else if (strcmp(type, "new_session") == 0) {
+            rpc_wait_for_worker(runtime);
             pi_ca_session_options_t sopts;
             memset(&sopts, 0, sizeof(sopts));
             sopts.no_session = !runtime->persist_session;
@@ -1303,7 +1559,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             data = pi_json_new_object();
             if (runtime->model != NULL) pi_json_object_set(data, "model", pi_ai_model_to_json(runtime->model));
             pi_json_object_set_cstr(data, "thinkingLevel", runtime->thinking_level != NULL ? runtime->thinking_level : "off");
-            pi_json_object_set_bool(data, "isStreaming", runtime->agent != NULL && pi_agent_is_streaming(runtime->agent));
+            pi_json_object_set_bool(data, "isStreaming", runtime->rpc_worker_active || (runtime->agent != NULL && pi_agent_is_streaming(runtime->agent)));
             pi_json_object_set_bool(data, "isCompacting", 0);
             pi_json_object_set_cstr(data, "steeringMode", runtime->steering_mode);
             pi_json_object_set_cstr(data, "followUpMode", runtime->follow_up_mode);
@@ -1375,6 +1631,9 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 runtime->thinking_level = pi_strdup(level);
                 if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, level);
                 pi_ca_session_append_thinking_change(runtime->session, level);
+                pi_json *ev = pi_json_new_object();
+                pi_json_object_set_cstr(ev, "level", level);
+                pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
             }
         } else if (strcmp(type, "cycle_thinking_level") == 0) {
             if (runtime->model == NULL || !runtime->model->reasoning) data = pi_json_new_null();
@@ -1582,6 +1841,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 free(out);
             }
         } else if (strcmp(type, "switch_session") == 0) {
+            rpc_wait_for_worker(runtime);
             const char *session_path = pi_json_value_string(command, "sessionPath", NULL);
             if (session_path == NULL) { success = false; error = pi_strdup("Missing sessionPath"); }
             else {
@@ -1596,6 +1856,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 }
             }
         } else if (strcmp(type, "fork") == 0) {
+            rpc_wait_for_worker(runtime);
             const char *entry_id = pi_json_value_string(command, "entryId", NULL);
             pi_json *entry = pi_ca_session_get_entry(runtime->session, entry_id);
             if (entry == NULL) { success = false; error = pi_strdup("Invalid entry ID for forking"); }
@@ -1622,6 +1883,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 }
             }
         } else if (strcmp(type, "clone") == 0) {
+            rpc_wait_for_worker(runtime);
             const char *leaf = pi_ca_session_leaf(runtime->session);
             if (leaf[0] == '\0') {
                 success = false;
@@ -1750,13 +2012,21 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             if (success && data != NULL) pi_json_object_set(response, "data", data);
             else pi_json_free(data);
             if (!success && error != NULL) pi_json_object_set_cstr(response, "error", error);
-            emit_raw_json(response);
+            emit_raw_json(runtime, response);
             pi_json_free(response);
         }
+        if (pending_job != NULL) {
+            pthread_mutex_lock(&runtime->state_mutex);
+            runtime->rpc_worker_go = true;
+            pthread_cond_broadcast(&runtime->state_cond);
+            pthread_mutex_unlock(&runtime->state_mutex);
+        }
+        if (queue_changed) rpc_emit_queue_update(runtime);
         free(error);
         pi_json_free(command);
     }
     free(line);
+    rpc_wait_for_worker(runtime);
     return 0;
 }
 

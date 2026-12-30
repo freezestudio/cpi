@@ -17,6 +17,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(CTest)
+find_package(Threads REQUIRED)
 
 option(PI_BUILD_TESTS "Build tests" "${BUILD_TESTING}")
 option(PI_ENABLE_SANITIZERS "Enable sanitizers in Debug builds" OFF)
@@ -59,7 +60,7 @@ add_library(pi_ai STATIC
 target_link_libraries(pi_ai PUBLIC pi_base m)
 
 add_library(pi_agent STATIC packages/agent/src/agent.c)
-target_link_libraries(pi_agent PUBLIC pi_ai)
+target_link_libraries(pi_agent PUBLIC pi_ai Threads::Threads)
 
 add_library(pi_mcp STATIC packages/mcp/src/mcp.c)
 target_link_libraries(pi_mcp PUBLIC pi_base)
@@ -97,7 +98,7 @@ add_library(pi_coding_agent STATIC
   packages/coding-agent/src/runtime.c
   packages/coding-agent/src/commands.c
 )
-target_link_libraries(pi_coding_agent PUBLIC pi_base pi_ai pi_agent pi_mcp pi_tui pi_codemode pi_durable pi_telemetry pi_schema pi_chord pi_evals)
+target_link_libraries(pi_coding_agent PUBLIC pi_base pi_ai pi_agent pi_mcp pi_tui pi_codemode pi_durable pi_telemetry pi_schema pi_chord pi_evals Threads::Threads)
 
 add_executable(pi packages/coding-agent/src/cli_entry.c)
 target_link_libraries(pi PRIVATE pi_coding_agent)

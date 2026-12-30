@@ -33,6 +33,9 @@ int main(void) {
     rc = pi_codemode_run("const r = await Promise.allSettled([tools.echo({text:'ok'}), tools.fail({})]); return r[0].status + ':' + r[1].status;", &ctx, &result, &error);
     CHECK(rc == 0 && strstr(result.text, "fulfilled:rejected") != NULL, "allSettled");
     pi_codemode_result_free(&result);
+    rc = pi_codemode_run("return [1,2,3].map(x => x * 2).join(',') + '|' + [1,2,3,4].filter(x => x % 2 == 0).length + '|' + [1,2,3].reduce((a, b) => a + b, 0);", &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "2,4,6|2|6") != NULL, "arrow and array methods");
+    pi_codemode_result_free(&result);
     rc = pi_codemode_run("const loaded = load('k'); return loaded + 1;", &ctx, &result, &error);
     CHECK(rc == 0 && strstr(result.text, "43") != NULL, "load");
     pi_codemode_result_free(&result);
