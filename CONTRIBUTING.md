@@ -8,7 +8,7 @@ Thank you for your interest in contributing to Pith-C! This document outlines th
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/freezestudio/pith-c.git
+   git clone https://github.com/freezestudio/cpi.git
    cd <project-directory>
    ```
 
@@ -35,22 +35,6 @@ Thank you for your interest in contributing to Pith-C! This document outlines th
 - **Standard**: C11 (use C23 when available)
 - **Style**: [clang-format](https://clang.llvm.org/docs/ClangFormat.html)
 - **Documentation**: Doxygen-style comments
-
-### File Organization
-
-```
-.
-├── include/pith/           # Public headers
-│   ├── base/json.h         # JSON API
-│   ├── pith.h              # Main header
-│   └── pith_*.h            # Module headers
-├── src/
-│   ├── base/json.c         # JSON implementation
-│   ├── lib/                # Core library
-│   ├── cli/                # CLI commands
-│   └── main.c              # Program entry point
-└── tests/                  # Unit tests
-```
 
 ### Comment Style
 
@@ -236,7 +220,3 @@ By contributing, you agree that your contributions will be licensed under the MI
 
 - Open an issue for bugs or feature requests
 - Join the discussion on GitHub
-
-## Acknowledgments
-
-This project is a C port of [pith](https://github.com/freezestudio/pith). All contributions should maintain compatibility with the original implementation's goals and design.

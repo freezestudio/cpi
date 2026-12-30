@@ -30,23 +30,3 @@ remain outside this scope.
 The default session directory follows Pi's `--<cwd-path>--` naming convention and
 session files use `<timestamp>_<session-id>.jsonl`. The implementation uses ordered
 JSON objects rather than parsing JSON with substring searches.
-
-## Remaining differences
-
-- No interactive Pi TUI, session picker, or tree navigation.
-- Provider responses are non-streaming; there is no incremental text/tool-call event stream.
-- Tool calls execute sequentially; Pi's parallel tool execution and extension pre/post hooks are not implemented.
-- Extended thinking/reasoning blocks and image tool results are not replayed to providers.
-- No compaction, context edits, branch summaries, or complete Pi context projection.
-- MCP/plugin behavior is only partial; `--mode json` is accepted but is not Pi's
-  complete RPC/event protocol, and `--mode rpc` is unavailable.
-- Some Pi compatibility flags (approval, offline, `--no-mcp`, and context-file
-  controls) are accepted as no-ops.
-- Text `@file` content is substituted raw instead of being wrapped in Pi's
-  `<file name="...">...</file>` form. Image `@file` inputs and complete context
-  projection are not implemented; later ordinary positional messages are supported
-  as separate prompts.
-- The interactive cross-project session fork/missing-cwd prompts are not implemented.
-
-These limitations are explicit rather than silently presenting the C core as a
-complete Pi replacement.

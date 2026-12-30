@@ -1,20 +1,20 @@
 # Pith-C CLI reference
 
-The root build produces `pith`. The C core supports direct built-in tool execution, configuration/tool-selection options, provider-backed agent execution for positional prompts (including a non-streaming tool-call loop), and Pi-style JSONL v3 session persistence. MCP command execution, streaming responses, and the interactive TUI remain placeholders. A positional prompt without a configured provider exits with a configuration diagnostic; the public C API and the no-argument placeholder REPL retain their legacy behavior.
+The root build produces `cpi`. The C core supports direct built-in tool execution, configuration/tool-selection options, provider-backed agent execution for positional prompts (including a non-streaming tool-call loop), and Pi-style JSONL v3 session persistence. MCP command execution, streaming responses, and the interactive TUI remain placeholders. A positional prompt without a configured provider exits with a configuration diagnostic; the public C API and the no-argument placeholder REPL retain their legacy behavior.
 
 ## Usage
 
 ```text
-pith [options] [prompt]
-pith [options] tool NAME [JSON_ARGS]
+cpi [options] [prompt]
+cpi [options] tool NAME [JSON_ARGS]
 ```
 
 `tool` accepts `read`, `write`, `edit`, `bash`, `grep`, `find`, and `ls`, subject to the active tool selection. Arguments are normally a JSON object, for example:
 
 ```sh
-pith tool read '{"path":"README.md"}'
-pith tool bash '{"command":"printf hello","timeout":5}'
-pith --cwd /tmp tool ls '{}'
+cpi tool read '{"path":"README.md"}'
+cpi tool bash '{"command":"printf hello","timeout":5}'
+cpi --cwd /tmp tool ls '{}'
 ```
 
 Legacy raw-string arguments remain available for applicable tools. Direct tool commands return `0` on success, `1` on an error/disabled tool, and `2` on timeout. `--print-json` emits a JSON object containing `status`, `output`, `error`, and `duration_ms`.
@@ -77,11 +77,11 @@ A positional prompt is always a model request in this CLI. It is sent to the con
 
 ```sh
 export OPENAI_API_KEY=...
-pith --provider openai --model gpt-4o "hello"
-pith --provider anthropic --model claude-sonnet-4-5 "hello"
+cpi --provider openai --model gpt-4o "hello"
+cpi --provider anthropic --model claude-sonnet-4-5 "hello"
 # OpenAI-compatible endpoint or local mock:
-PITH_BASE_URL=http://127.0.0.1:8080/v1 pith --provider myapi --model mymodel "hello"
-pith --provider openai --model test-model --print-json "hello"
+PITH_BASE_URL=http://127.0.0.1:8080/v1 cpi --provider myapi --model mymodel "hello"
+cpi --provider openai --model test-model --print-json "hello"
 ```
 
 API keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `PITH_API_KEY`. `PITH_BASE_URL` overrides the default endpoint. The agent sends the default system prompt, conversation turns, and enabled built-in tool definitions, executes returned tool calls (persisting `toolCall`/`toolResult` session messages), and repeats until a final text response. Responses are non-streaming. Without an API key the command fails with a diagnostic instead of silently using the placeholder response.

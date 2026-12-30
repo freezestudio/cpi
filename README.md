@@ -1,6 +1,6 @@
 # CPI / Pith-C
 
-Pure C implementation of the pi agent harness, together with an ordered JSON library. The project uses a **flat, single-root layout**: there is no nested `pith-c/` source directory.
+Pure C implementation of the pi agent harness, together with an ordered JSON library. 
 
 ## Components
 
@@ -9,26 +9,6 @@ Pure C implementation of the pi agent harness, together with an ordered JSON lib
 - `pith`: command-line executable (`src/main.c`, `src/cli/main.c`).
 
 Both components are built by the same top-level CMake project.
-
-## Directory structure
-
-```text
-.
-├── CMakeLists.txt
-├── include/pith/
-│   ├── base/json.h       # JSON public API
-│   └── pith*.h           # Pith-C public API
-├── src/
-│   ├── base/json.c       # JSON implementation
-│   ├── lib/              # Core library modules
-│   ├── cli/main.c        # CLI implementation
-│   └── main.c            # Program entry point
-├── tests/                # JSON, Pith-C, and provider tests
-├── docs/                 # API and CLI documentation
-├── scripts/              # Build and test helpers
-├── cmake/                # CMake package template
-└── README.md
-```
 
 ## Build and test
 
@@ -84,6 +64,5 @@ ctest --test-dir build-debug --output-on-failure
 - [CLI reference](docs/cli.md)
 - [Pi alignment and remaining differences](docs/pi-alignment.md)
 - [Contributing guide](CONTRIBUTING.md)
-- [Refactoring summary](REFACTORING_SUMMARY.md)
 
 See [NOTICE](NOTICE) for license information.
