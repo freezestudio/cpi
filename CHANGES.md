@@ -29,6 +29,12 @@ This document tracks changes made during the C port of pith.
   Path-like session arguments (including bare `.jsonl` names) resolve against the
   invocation cwd, exact IDs take priority over prefix matches, and `--no-session`
   does not create a session directory. Forks continue to use the target cwd.
+- **Session lookup and path boundaries**: Default-storage ID lookup now searches
+  project session directories globally after local lookup, with exact IDs ahead of
+  prefixes. `~`, `~/`, and dot segments are normalized for CLI paths. Explicit
+  session paths distinguish missing IDs, new paths, empty files, and malformed
+  nonempty files without modifying rejected files. Forking copies the complete
+  stored non-header history, including abandoned branches.
 
 ### Compatibility notes
 

@@ -323,11 +323,21 @@ def main():
 
                 # A bare .jsonl argument is a path, not an ID looked up in
                 # --session-dir. Pi resolves it against the invocation cwd.
+                launch = Path(session_dir) / "launch"
+                launch.mkdir()
                 run(
                     session_args + ["--session", source_path.name, "not loaded"],
-                    openai_env, 1, expect_err="Could not load session",
-                    cwd=str(Path(session_dir).parent),
+                    openai_env, 0, expect_out="mock response: not loaded",
+                    cwd=str(launch),
                 )
+                explicit_path = launch / source_path.name
+                if not explicit_path.exists():
+                    failures.append("missing bare .jsonl path was not created at invocation cwd")
+                else:
+                    messages = requests_seen[-1][1].get("messages", [])
+                    contents = [m.get("content") for m in messages]
+                    if "first" in contents or "second" in contents:
+                        failures.append("bare .jsonl path incorrectly fell back to session-dir lookup")
                 run(
                     session_args + ["--fork", str(source_path),
                                     "--session-id", "fork_id", "forked"],
@@ -424,8 +434,8 @@ def main():
                 # The restored session uses target's cwd; stdin, @file, and the
                 # ordinary prompt are joined without an added newline.
                 run(
-                    relative_args + ["--session", "relative_cwd", "@relative.txt",
-                                     "prompt"],
+                    relative_args + ["--cwd", "../target", "--session",
+                                     "relative_cwd", "@relative.txt", "prompt"],
                     openai_env, 0, expect_out="mock response: infileprompt",
                     cwd=str(launch), input_text="in",
                 )
@@ -568,7 +578,194 @@ def main():
                     if "exact prompt" not in contents or "prefix prompt" in contents:
                         failures.append("exact ID did not beat newer prefix match: %r" % contents)
 
-        # Anthropic-compatible endpoint and x-api-key header.
+        # Explicit session paths distinguish missing IDs, new paths, empty
+        # files, and malformed nonempty files. Missing IDs never fall back to a
+        # new session; malformed files are rejected without modification.
+        with tempfile.TemporaryDirectory(prefix="pith-explicit-test-") as root:
+            root_path = Path(root)
+            launch = root_path / "launch"
+            launch.mkdir()
+            explicit_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--session-dir", str(root_path / "explicit-sessions"),
+            ]
+            before = len(requests_seen)
+            run(
+                explicit_args + ["--session", "missing-id", "prompt"],
+                openai_env, 1, expect_err="No session found matching 'missing-id'",
+                cwd=str(launch),
+            )
+            if len(requests_seen) != before:
+                failures.append("missing explicit session ID reached the provider")
+            run(
+                explicit_args + ["--fork", "missing-id", "fork prompt"],
+                openai_env, 1, expect_err="No session found matching 'missing-id'",
+                cwd=str(launch),
+            )
+            if len(requests_seen) != before:
+                failures.append("missing fork source reached the provider")
+
+            empty_path = launch / "empty.jsonl"
+            empty_path.write_text("", encoding="utf-8")
+            run(
+                explicit_args + ["--session", "empty.jsonl", "empty prompt"],
+                openai_env, 0, expect_out="mock response: empty prompt",
+                cwd=str(launch),
+            )
+            if not empty_path.exists():
+                failures.append("empty explicit session file was not initialized")
+            else:
+                header = json.loads(empty_path.read_text(encoding="utf-8").splitlines()[0])
+                if header.get("type") != "session" or not header.get("id"):
+                    failures.append("empty explicit session file has no valid header: %r" % header)
+
+            malformed_path = launch / "bad.jsonl"
+            malformed_path.write_text("not a session\n", encoding="utf-8")
+            original = malformed_path.read_bytes()
+            before = len(requests_seen)
+            run(
+                explicit_args + ["--session", "bad.jsonl", "bad prompt"],
+                openai_env, 1, expect_err="not a valid session",
+                cwd=str(launch),
+            )
+            if malformed_path.read_bytes() != original:
+                failures.append("malformed explicit session file was modified")
+            if len(requests_seen) != before:
+                failures.append("malformed explicit session reached the provider")
+
+        # Tilde expansion applies to session directories, explicit session
+        # paths, agent directories, and --cwd. Dot segments are normalized
+        # without requiring the final path to exist.
+        with tempfile.TemporaryDirectory(prefix="pith-path-test-") as root:
+            root_path = Path(root)
+            launch = root_path / "launch"
+            home = root_path / "home"
+            launch.mkdir()
+            home.mkdir()
+            home_env = dict(openai_env)
+            home_env["HOME"] = str(home)
+            run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--session-dir", "~/sessions", "--session", "~/new.jsonl",
+                 "tilde prompt"],
+                home_env, 0, expect_out="mock response: tilde prompt",
+                cwd=str(launch),
+            )
+            if not (home / "new.jsonl").exists():
+                failures.append("~/ explicit session path was not expanded")
+            if not (home / "sessions").is_dir():
+                failures.append("~/ session directory was not expanded")
+            run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--agent-dir", "~/agent", "--cwd", "~",
+                 "--session-id", "home_cwd", "home prompt"],
+                home_env, 0, expect_out="mock response: home prompt",
+                cwd=str(launch),
+            )
+            agent_files = list((home / "agent").rglob("*.jsonl"))
+            if len(agent_files) != 1:
+                failures.append("~/ agent directory or --cwd expansion failed")
+            else:
+                header = json.loads(agent_files[0].read_text(encoding="utf-8").splitlines()[0])
+                if header.get("cwd") != str(home):
+                    failures.append("--cwd ~ did not select the home directory: %r" % header)
+            run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--session-dir", str(root_path / "dot-sessions"),
+                 "--session", "../normalized/../normalized.jsonl", "dot prompt"],
+                openai_env, 0, expect_out="mock response: dot prompt",
+                cwd=str(launch),
+            )
+            if not (root_path / "normalized.jsonl").exists():
+                failures.append("explicit session path dot segments were not normalized")
+
+        # With default storage, an ID not present in the target project is
+        # searched across immediate project directories. Exact IDs beat prefix
+        # matches globally, even when the prefix session has a newer file mtime.
+        with tempfile.TemporaryDirectory(prefix="pith-global-test-") as root:
+            root_path = Path(root)
+            agent_dir = root_path / "agent"
+            project_a = root_path / "project-a"
+            project_b = root_path / "project-b"
+            target = root_path / "target"
+            for project in (project_a, project_b, target):
+                project.mkdir()
+            global_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--agent-dir", str(agent_dir),
+            ]
+            for session_id, prompt, project in (
+                ("global", "exact global prompt", project_a),
+                ("global-extra", "prefix global prompt", project_b),
+            ):
+                run(
+                    global_args + ["--session-id", session_id, prompt],
+                    openai_env, 0, expect_out="mock response: " + prompt,
+                    cwd=str(project),
+                )
+
+            def global_path_for_id(session_id):
+                for path in agent_dir.rglob("*.jsonl"):
+                    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+                    if header.get("id") == session_id:
+                        return path
+                return None
+
+            exact_path = global_path_for_id("global")
+            prefix_path = global_path_for_id("global-extra")
+            if exact_path is None or prefix_path is None:
+                failures.append("could not locate global sessions")
+            else:
+                os.utime(exact_path, (100, 100))
+                os.utime(prefix_path, (200, 200))
+                run(
+                    global_args + ["--fork", "global", "--session-id",
+                                   "forked_global", "fork prompt"],
+                    openai_env, 0, expect_out="mock response: fork prompt",
+                    cwd=str(target),
+                )
+                fork_path = None
+                for path in (agent_dir / "sessions").rglob("*.jsonl"):
+                    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+                    if header.get("id") == "forked_global":
+                        fork_path = path
+                        break
+                if fork_path is None:
+                    failures.append("global fork did not create a target session")
+                else:
+                    header = json.loads(fork_path.read_text(encoding="utf-8").splitlines()[0])
+                    if header.get("parentSession") != str(exact_path):
+                        failures.append("global exact ID did not beat newer prefix match: %r" % header)
+                    messages = requests_seen[-1][1].get("messages", [])
+                    contents = [m.get("content") for m in messages]
+                    if "exact global prompt" not in contents or "prefix global prompt" in contents:
+                        failures.append("global fork restored the wrong source session: %r" % contents)
+                run(
+                    global_args + ["--session", "global", "prompt"],
+                    openai_env, 0, expect_out="mock response: prompt",
+                    cwd=str(project_a),
+                )
+                # A local prefix match wins before the global exact-ID search.
+                run(
+                    global_args + ["--session", "global", "prompt"],
+                    openai_env, 0, expect_out="mock response: prompt",
+                    cwd=str(project_b),
+                )
+                local_messages = requests_seen[-1][1].get("messages", [])
+                local_contents = [m.get("content") for m in local_messages]
+                if "prefix global prompt" not in local_contents:
+                    failures.append("local prefix did not precede global exact lookup: %r" % local_contents)
+                before = len(requests_seen)
+                run(
+                    global_args + ["--session", "global", "prompt"],
+                    openai_env, 1,
+                    expect_err="interactive fork confirmation is unavailable",
+                    cwd=str(target),
+                )
+                if len(requests_seen) != before:
+                    failures.append("cross-project explicit session reached the provider")
+
+        # Anthropic-compatible endpoint from the local mock server.
         run(
             ["--provider", "anthropic", "--model", "claude-test", "hello"],
             {"ANTHROPIC_API_KEY": "test-key", "PITH_BASE_URL": base_url},

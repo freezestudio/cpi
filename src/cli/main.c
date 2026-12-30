@@ -503,6 +503,113 @@ static char *cli_path_join(const char *left, const char *right) {
     return result;
 }
 
+/* Lexically normalize an absolute POSIX path without requiring the target to
+ * exist. This matches path.resolve() for dot segments and repeated separators;
+ * it deliberately does not resolve symlinks. */
+static char *cli_path_normalize(const char *path) {
+    if (path == NULL) {
+        return NULL;
+    }
+#ifdef _WIN32
+    char *copy = (char *)malloc(strlen(path) + 1U);
+    if (copy != NULL) {
+        strcpy(copy, path);
+    }
+    return copy;
+#else
+    size_t len = strlen(path);
+    if (len > (SIZE_MAX / sizeof(char *)) - 1U) {
+        return NULL;
+    }
+    char *work = (char *)malloc(len + 1U);
+    char **parts = (char **)malloc((len + 1U) * sizeof(*parts));
+    char *result = (char *)malloc(len + 2U);
+    if (work == NULL || parts == NULL || result == NULL) {
+        free(work);
+        free(parts);
+        free(result);
+        return NULL;
+    }
+    strcpy(work, path);
+    int absolute = path[0] == '/';
+    size_t part_count = 0U;
+    char *cursor = work;
+    while (*cursor != '\0') {
+        while (*cursor == '/') {
+            ++cursor;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+        char *part = cursor;
+        while (*cursor != '\0' && *cursor != '/') {
+            ++cursor;
+        }
+        if (*cursor == '/') {
+            *cursor++ = '\0';
+        }
+        if (strcmp(part, ".") == 0) {
+            continue;
+        }
+        if (strcmp(part, "..") == 0) {
+            if (part_count > 0U) {
+                --part_count;
+            } else if (!absolute) {
+                parts[part_count++] = part;
+            }
+            continue;
+        }
+        parts[part_count++] = part;
+    }
+    size_t output = 0U;
+    if (absolute) {
+        result[output++] = '/';
+    }
+    for (size_t i = 0U; i < part_count; ++i) {
+        size_t part_len = strlen(parts[i]);
+        if (output > 0U && result[output - 1U] != '/') {
+            result[output++] = '/';
+        }
+        memcpy(result + output, parts[i], part_len);
+        output += part_len;
+    }
+    if (output == 0U) {
+        result[output++] = absolute ? '/' : '.';
+    }
+    result[output] = '\0';
+    free(work);
+    free(parts);
+    return result;
+#endif
+}
+
+static char *cli_path_expand_tilde(const char *path) {
+    if (path == NULL) {
+        return NULL;
+    }
+    int bare = strcmp(path, "~") == 0;
+    int prefixed = path[0] == '~' &&
+                   (path[1] == '/' ||
+#ifdef _WIN32
+                    path[1] == '\\'
+#else
+                    0
+#endif
+                   );
+    if (!bare && !prefixed) {
+        char *copy = (char *)malloc(strlen(path) + 1U);
+        if (copy != NULL) {
+            strcpy(copy, path);
+        }
+        return copy;
+    }
+    char home[4096];
+    if (pith_get_home_dir(home, sizeof(home)) != PITH_OK) {
+        return NULL;
+    }
+    return bare ? cli_path_join(home, "") : cli_path_join(home, path + 2);
+}
+
 static char *cli_path_absolute(const char *path) {
     if (path == NULL) {
         return NULL;
@@ -511,11 +618,7 @@ static char *cli_path_absolute(const char *path) {
     if (pith_path_make_absolute(path, absolute, sizeof(absolute)) != PITH_OK) {
         return NULL;
     }
-    char *copy = (char *)malloc(strlen(absolute) + 1U);
-    if (copy != NULL) {
-        strcpy(copy, absolute);
-    }
-    return copy;
+    return cli_path_normalize(absolute);
 }
 
 /* Path arguments are resolved before --cwd or a restored session changes the
@@ -525,14 +628,17 @@ static char *cli_path_absolute_at(const char *path, const char *base) {
     if (path == NULL || base == NULL) {
         return NULL;
     }
-    if (pith_path_is_absolute(path)) {
-        char *copy = (char *)malloc(strlen(path) + 1U);
-        if (copy != NULL) {
-            strcpy(copy, path);
-        }
-        return copy;
+    char *expanded = cli_path_expand_tilde(path);
+    if (expanded == NULL) {
+        return NULL;
     }
-    char *joined = cli_path_join(base, path);
+    if (pith_path_is_absolute(expanded)) {
+        char *absolute = cli_path_absolute(expanded);
+        free(expanded);
+        return absolute;
+    }
+    char *joined = cli_path_join(base, expanded);
+    free(expanded);
     if (joined == NULL) {
         return NULL;
     }
@@ -728,97 +834,210 @@ static int cli_compare_mtime(const struct stat *left, const struct stat *right) 
     return 0;
 }
 
-/* Find a matching JSONL session. Prefix lookup prefers an exact ID, then the
- * newest file by mtime; --continue uses the same mtime ordering without an ID. */
-static char *cli_find_session(const char *directory, const char *wanted_id,
-                              const char *cwd, int exact_id) {
-    DIR *dir = opendir(directory);
-    if (dir == NULL) {
-        return NULL;
-    }
-    char *best_name = NULL;
+/* Find a matching JSONL session across one or more directories. Exact IDs are
+ * prioritized over prefixes; other matches use descending file mtime. */
+static char *cli_find_session_in_dirs(char *const *directories,
+                                      size_t directory_count, const char *wanted_id,
+                                      const char *cwd, int exact_id) {
+    char *best_path = NULL;
     struct stat best_stat = {0};
     int have_best = 0;
     int best_exact = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        const char *name = entry->d_name;
-        size_t len = strlen(name);
-        if (len < 7U || strcmp(name + len - 6U, ".jsonl") != 0) {
+    for (size_t d = 0U; d < directory_count; ++d) {
+        DIR *dir = opendir(directories[d]);
+        if (dir == NULL) {
             continue;
         }
-        char *candidate = cli_path_join(directory, name);
-        struct stat candidate_stat;
-        int exact_match = 0;
-        int matches = 0;
-        if (candidate != NULL && stat(candidate, &candidate_stat) == 0) {
-            if (wanted_id != NULL && !exact_id) {
-                exact_match = cli_session_header_matches(candidate, wanted_id, 1, cwd);
-                matches = exact_match ||
-                    cli_session_header_matches(candidate, wanted_id, 0, cwd);
-            } else {
-                matches = cli_session_header_matches(candidate, wanted_id, exact_id, cwd);
-                exact_match = matches && wanted_id != NULL;
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            const char *name = entry->d_name;
+            size_t len = strlen(name);
+            if (len < 7U || strcmp(name + len - 6U, ".jsonl") != 0) {
+                continue;
             }
-        }
-        free(candidate);
-        if (!matches) {
-            continue;
-        }
-        int prioritized_exact = wanted_id != NULL && exact_match;
-        int replace = !have_best;
-        if (!replace && prioritized_exact != best_exact) {
-            replace = prioritized_exact;
-        } else if (!replace) {
-            int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
-            replace = comparison > 0 ||
-                      (comparison == 0 && strcmp(name, best_name) > 0);
-        }
-        if (replace) {
-            char *copy = (char *)malloc(len + 1U);
-            if (copy == NULL) {
-                free(best_name);
-                closedir(dir);
-                return NULL;
+            char *candidate = cli_path_join(directories[d], name);
+            struct stat candidate_stat;
+            int exact_match = 0;
+            int matches = 0;
+            if (candidate != NULL && stat(candidate, &candidate_stat) == 0) {
+                if (wanted_id != NULL && !exact_id) {
+                    exact_match = cli_session_header_matches(candidate, wanted_id, 1, cwd);
+                    matches = exact_match ||
+                        cli_session_header_matches(candidate, wanted_id, 0, cwd);
+                } else {
+                    matches = cli_session_header_matches(candidate, wanted_id, exact_id, cwd);
+                    exact_match = matches && wanted_id != NULL;
+                }
             }
-            strcpy(copy, name);
-            free(best_name);
-            best_name = copy;
-            best_stat = candidate_stat;
-            best_exact = prioritized_exact;
-            have_best = 1;
+            if (!matches) {
+                free(candidate);
+                continue;
+            }
+            int prioritized_exact = wanted_id != NULL && exact_match;
+            int replace = !have_best;
+            const char *best_name = NULL;
+            if (have_best) {
+                best_name = strrchr(best_path, '/');
+                best_name = best_name != NULL ? best_name + 1 : best_path;
+            }
+            if (!replace && prioritized_exact != best_exact) {
+                replace = prioritized_exact;
+            } else if (!replace) {
+                int comparison = cli_compare_mtime(&candidate_stat, &best_stat);
+                replace = comparison > 0 ||
+                          (comparison == 0 && strcmp(name, best_name) > 0);
+            }
+            if (replace) {
+                free(best_path);
+                best_path = candidate;
+                candidate = NULL;
+                best_stat = candidate_stat;
+                best_exact = prioritized_exact;
+                have_best = 1;
+            }
+            free(candidate);
         }
+        closedir(dir);
     }
-    closedir(dir);
-    if (best_name == NULL) {
-        return NULL;
-    }
-    char *result = cli_path_join(directory, best_name);
-    free(best_name);
-    if (result == NULL) {
+    if (best_path == NULL) {
         return NULL;
     }
     /* A restored session may change cwd before it is saved. Keep its path
      * anchored to the directory where the path was resolved. */
-    char *absolute = cli_path_absolute(result);
-    free(result);
+    char *absolute = cli_path_absolute(best_path);
+    free(best_path);
     return absolute;
 }
 
-static char *cli_resolve_session(const char *directory, const char *value,
-                                 const char *invocation_cwd) {
+static char *cli_find_session(const char *directory, const char *wanted_id,
+                              const char *cwd, int exact_id) {
+    char *directories[1] = {(char *)directory};
+    return cli_find_session_in_dirs(directories, 1U, wanted_id, cwd, exact_id);
+}
+
+/* Pi's global default-storage lookup scans immediate project directories and
+ * symlinks below <agent-dir>/sessions. A custom session directory is searched
+ * directly, without a project-cwd filter. */
+static char **cli_global_session_dirs(const char *agent_dir,
+                                      int custom_session_dir,
+                                      const char *local_directory,
+                                      size_t *directory_count) {
+    *directory_count = 0U;
+    char **directories = NULL;
+    size_t capacity = 0U;
+    if (custom_session_dir) {
+        directories = (char **)malloc(sizeof(*directories));
+        if (directories == NULL) {
+            return NULL;
+        }
+        directories[0] = (char *)malloc(strlen(local_directory) + 1U);
+        if (directories[0] == NULL) {
+            free(directories);
+            return NULL;
+        }
+        strcpy(directories[0], local_directory);
+        *directory_count = 1U;
+        return directories;
+    }
+    char *sessions = cli_path_join(agent_dir, "sessions");
+    DIR *dir = sessions != NULL ? opendir(sessions) : NULL;
+    free(sessions);
+    if (dir == NULL) {
+        return NULL;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        char *sessions_path = cli_path_join(agent_dir, "sessions");
+        char *candidate = sessions_path != NULL ?
+                          cli_path_join(sessions_path, name) : NULL;
+        free(sessions_path);
+        struct stat candidate_stat;
+        if (candidate == NULL || stat(candidate, &candidate_stat) != 0 ||
+            !S_ISDIR(candidate_stat.st_mode)) {
+            free(candidate);
+            continue;
+        }
+        if (*directory_count == capacity) {
+            size_t new_capacity = capacity == 0U ? 8U : capacity * 2U;
+            if (new_capacity < capacity ||
+                new_capacity > SIZE_MAX / sizeof(*directories)) {
+                free(candidate);
+                closedir(dir);
+                goto fail;
+            }
+            char **grown = (char **)realloc(directories,
+                                             new_capacity * sizeof(*directories));
+            if (grown == NULL) {
+                free(candidate);
+                closedir(dir);
+                goto fail;
+            }
+            directories = grown;
+            capacity = new_capacity;
+        }
+        directories[(*directory_count)++] = candidate;
+    }
+    closedir(dir);
+    return directories;
+
+fail:
+    for (size_t i = 0U; i < *directory_count; ++i) {
+        free(directories[i]);
+    }
+    free(directories);
+    *directory_count = 0U;
+    return NULL;
+}
+
+static int cli_session_arg_is_path(const char *value) {
+    if (value == NULL) {
+        return 0;
+    }
+    size_t value_len = strlen(value);
+    return strchr(value, '/') != NULL || strchr(value, '\\') != NULL ||
+           (value_len >= 6U && strcmp(value + value_len - 6U, ".jsonl") == 0);
+}
+
+static char *cli_resolve_session(const char *directory, const char *agent_dir,
+                                 int custom_session_dir, const char *target_cwd,
+                                 const char *value, const char *invocation_cwd,
+                                 int *global_match) {
+    if (global_match != NULL) {
+        *global_match = 0;
+    }
     if (value == NULL) {
         return NULL;
     }
-    size_t value_len = strlen(value);
     /* Pi treats every path-like argument as a path, including a bare .jsonl
      * filename. It does not fall back to looking in --session-dir. Resolve
      * relative paths against the startup cwd, before --cwd changes process cwd. */
-    if (strchr(value, '/') != NULL || strchr(value, '\\') != NULL ||
-        (value_len >= 6U && strcmp(value + value_len - 6U, ".jsonl") == 0)) {
+    if (cli_session_arg_is_path(value)) {
         return cli_path_absolute_at(value, invocation_cwd);
     }
-    return cli_find_session(directory, value, NULL, 0);
+    const char *filter_cwd = custom_session_dir ? target_cwd : NULL;
+    char *result = cli_find_session(directory, value, filter_cwd, 0);
+    if (result != NULL) {
+        return result;
+    }
+    size_t directory_count = 0U;
+    char **directories = cli_global_session_dirs(agent_dir, custom_session_dir,
+                                                 directory, &directory_count);
+    if (directories != NULL) {
+        result = cli_find_session_in_dirs(directories, directory_count,
+                                          value, NULL, 0);
+        if (global_match != NULL) {
+            *global_match = result != NULL;
+        }
+        for (size_t i = 0U; i < directory_count; ++i) {
+            free(directories[i]);
+        }
+        free(directories);
+    }
+    return result;
 }
 
 static char *cli_read_stream(FILE *fp) {
@@ -864,6 +1083,66 @@ static char *cli_read_file(const char *path) {
     char *content = cli_read_stream(fp);
     fclose(fp);
     return content;
+}
+
+typedef enum {
+    CLI_SESSION_FILE_MISSING,
+    CLI_SESSION_FILE_EMPTY,
+    CLI_SESSION_FILE_VALID,
+    CLI_SESSION_FILE_INVALID
+} cli_session_file_state_t;
+
+/* Match Pi's explicit-path validation: blank and malformed lines are skipped,
+ * but the first parsed entry of a nonempty file must be a session header with
+ * a string id. Empty files may be initialized; malformed nonempty files are
+ * rejected without being migrated or rewritten. */
+static cli_session_file_state_t cli_session_file_state(const char *path) {
+    struct stat file_stat;
+    if (stat(path, &file_stat) != 0) {
+        return CLI_SESSION_FILE_MISSING;
+    }
+    if (file_stat.st_size == 0) {
+        return CLI_SESSION_FILE_EMPTY;
+    }
+    char *content = cli_read_file(path);
+    if (content == NULL) {
+        return CLI_SESSION_FILE_INVALID;
+    }
+    int valid = 0;
+    char *cursor = content;
+    while (*cursor != '\0') {
+        char *line_end = strchr(cursor, '\n');
+        if (line_end != NULL) {
+            *line_end = '\0';
+        }
+        char *start = cursor;
+        while (*start != '\0' && isspace((unsigned char)*start)) {
+            ++start;
+        }
+        if (*start != '\0') {
+            char *parse_error = NULL;
+            pi_json *entry = pi_json_parse(start, strlen(start), &parse_error);
+            free(parse_error);
+            if (entry != NULL) {
+                const char *type = NULL;
+                size_t type_len = 0U;
+                const char *id = NULL;
+                size_t id_len = 0U;
+                valid = entry->type == PI_JSON_OBJECT &&
+                        pi_json_get_string(entry, "type", &type, &type_len) &&
+                        type_len == 7U && memcmp(type, "session", 7U) == 0 &&
+                        pi_json_get_string(entry, "id", &id, &id_len);
+                pi_json_free(entry);
+                break;
+            }
+        }
+        if (line_end == NULL) {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    free(content);
+    return valid ? CLI_SESSION_FILE_VALID : CLI_SESSION_FILE_INVALID;
 }
 
 /* Pi applies JavaScript's trim() to redirected stdin before combining it with
@@ -1417,10 +1696,15 @@ int cli_main(int argc, char *argv[]) {
         config_cwd[0] != '\0') {
         effective_cwd = config_cwd;
     }
-    if (effective_cwd != NULL && chdir(effective_cwd) != 0) {
-        fprintf(stderr, "Cannot change working directory to %s\n", effective_cwd);
-        pith_config_free(config);
-        return 1;
+    if (effective_cwd != NULL) {
+        char *resolved_cwd = cli_path_absolute_at(effective_cwd, invocation_cwd);
+        if (resolved_cwd == NULL || chdir(resolved_cwd) != 0) {
+            fprintf(stderr, "Cannot change working directory to %s\n", effective_cwd);
+            free(resolved_cwd);
+            pith_config_free(config);
+            return 1;
+        }
+        free(resolved_cwd);
     }
 
     if (optind < argc && strcmp(argv[optind], "tool") == 0) {
@@ -1503,6 +1787,7 @@ int cli_main(int argc, char *argv[]) {
     char *new_path = NULL;
     int created = 0;
     int restore_session_cwd = 0;
+    int keep_explicit_path = 0;
     if (!no_session) {
         if (fork_source != NULL) {
             if (session_id != NULL) {
@@ -1519,9 +1804,19 @@ int cli_main(int argc, char *argv[]) {
                     return 1;
                 }
             }
-            source_path = cli_resolve_session(owned_session_dir, fork_source,
-                                               invocation_cwd);
-            pith_session_t *source = source_path != NULL ?
+            source_path = cli_resolve_session(
+                owned_session_dir, owned_agent_dir, custom_session_dir,
+                target_cwd, fork_source, invocation_cwd, NULL);
+            if (source_path == NULL) {
+                fprintf(stderr, "No session found matching '%s'\n", fork_source);
+                free(owned_agent_dir);
+                free(owned_session_dir);
+                free(prompt);
+                pith_config_free(config);
+                return 1;
+            }
+            pith_session_t *source = cli_session_file_state(source_path) ==
+                                     CLI_SESSION_FILE_VALID ?
                                      pith_session_load(source_path) : NULL;
             if (source == NULL) {
                 fprintf(stderr, "Could not load fork source: %s\n", fork_source);
@@ -1545,13 +1840,62 @@ int cli_main(int argc, char *argv[]) {
             /* Pi gives an explicit --session priority over --continue and
              * --resume. Keep that ordering so a combined command cannot
              * silently select a different project's newest session. */
-            source_path = cli_resolve_session(owned_session_dir, session_arg,
-                                               invocation_cwd);
-            session = source_path != NULL ? pith_session_load(source_path) : NULL;
-            if (session != NULL) {
-                restore_session_cwd = 1;
-            } else {
-                fprintf(stderr, "Could not load session: %s\n", session_arg);
+            int global_match = 0;
+            source_path = cli_resolve_session(
+                owned_session_dir, owned_agent_dir, custom_session_dir,
+                target_cwd, session_arg, invocation_cwd, &global_match);
+            if (global_match) {
+                fprintf(stderr,
+                        "Session found in a different project; interactive fork confirmation is unavailable. Use --fork to copy it\n");
+                free(source_path);
+                free(owned_agent_dir);
+                free(owned_session_dir);
+                free(prompt);
+                pith_config_free(config);
+                return 1;
+            }
+            if (source_path == NULL) {
+                fprintf(stderr, "No session found matching '%s'\n", session_arg);
+                free(owned_agent_dir);
+                free(owned_session_dir);
+                free(prompt);
+                pith_config_free(config);
+                return 1;
+            }
+            cli_session_file_state_t file_state = cli_session_file_state(source_path);
+            if (file_state == CLI_SESSION_FILE_VALID) {
+                session = pith_session_load(source_path);
+                if (session != NULL) {
+                    restore_session_cwd = 1;
+                }
+            } else if (file_state == CLI_SESSION_FILE_MISSING ||
+                       file_state == CLI_SESSION_FILE_EMPTY) {
+                /* A nonexistent explicit path is preserved. Pi initializes an
+                 * existing empty file immediately, but creates a missing file
+                 * only when the new session is persisted. */
+                session = pith_session_new(NULL, name);
+                if (session != NULL &&
+                    pith_session_set_path(session, source_path) == PITH_OK) {
+                    created = 1;
+                    keep_explicit_path = 1;
+                    if (file_state == CLI_SESSION_FILE_EMPTY &&
+                        pith_session_save(session, source_path) != PITH_OK) {
+                        pith_session_free(session);
+                        session = NULL;
+                    }
+                } else if (session != NULL) {
+                    pith_session_free(session);
+                    session = NULL;
+                }
+            }
+            if (session == NULL) {
+                if (file_state == CLI_SESSION_FILE_INVALID) {
+                    fprintf(stderr, "Session file is not a valid session: %s\n",
+                            source_path);
+                } else {
+                    fprintf(stderr, "Could not load or initialize session: %s\n",
+                            session_arg);
+                }
                 free(source_path);
                 free(owned_agent_dir);
                 free(owned_session_dir);
@@ -1621,7 +1965,7 @@ int cli_main(int argc, char *argv[]) {
                 return 1;
             }
         }
-        if (created) {
+        if (created && !keep_explicit_path) {
             const char *id = pith_session_get_id(session);
             char safe_id[256];
             size_t id_len = strlen(id);
@@ -1666,10 +2010,14 @@ int cli_main(int argc, char *argv[]) {
      * exception: its new session belongs to the target cwd captured above. */
     if (restore_session_cwd) {
         const char *session_cwd = pith_session_get_cwd(session);
-        if (session_cwd != NULL && session_cwd[0] != '\0' &&
-            chdir(session_cwd) != 0) {
-            fprintf(stderr, "Cannot change working directory to %s\n", session_cwd);
-            goto cleanup;
+        if (session_cwd != NULL && session_cwd[0] != '\0') {
+            char *resolved_cwd = cli_path_absolute_at(session_cwd, target_cwd);
+            if (resolved_cwd == NULL || chdir(resolved_cwd) != 0) {
+                fprintf(stderr, "Cannot change working directory to %s\n", session_cwd);
+                free(resolved_cwd);
+                goto cleanup;
+            }
+            free(resolved_cwd);
         }
     }
 

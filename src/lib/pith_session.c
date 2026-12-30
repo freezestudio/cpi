@@ -1003,27 +1003,28 @@ pith_session_t *pith_session_fork(const pith_session_t *session,
         (void)session_json_set(forked->header, "parentSession",
                                session_json_string(session->path));
     }
-    size_t path_count = 0U;
-    pi_json **path = session_active_path(session, &path_count);
-    if (session->entry_count != 0U && path == NULL) {
-        pith_session_free(forked);
-        return NULL;
-    }
-    for (size_t i = 0U; i < path_count; ++i) {
-        pi_json *copy = pi_json_copy(path[i]);
+    /* Pi's forkFrom copies the complete stored history in file order, including
+     * abandoned branches. It skips every session header and rebuilds the leaf
+     * from the last stored non-header entry. */
+    for (size_t i = 0U; i < session->entry_count; ++i) {
+        const char *entry_type = NULL;
+        size_t entry_type_len = 0U;
+        if (pi_json_get_string(session->entries[i], "type", &entry_type,
+                               &entry_type_len) &&
+            entry_type_len == 7U && memcmp(entry_type, "session", 7U) == 0) {
+            continue;
+        }
+        pi_json *copy = pi_json_copy(session->entries[i]);
         if (copy == NULL) {
-            free(path);
             pith_session_free(forked);
             return NULL;
         }
         if (session_add_entry(forked, copy) != PITH_OK) {
             /* session_add_entry has already released copy on failure. */
-            free(path);
             pith_session_free(forked);
             return NULL;
         }
     }
-    free(path);
     const char *new_title = title != NULL ? title : session->title;
     if (new_title != NULL && pith_session_set_title(forked, new_title) != PITH_OK) {
         pith_session_free(forked);

@@ -4,6 +4,7 @@
  */
 
 #include "pith/pith.h"
+#include "pith/base/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,6 +119,85 @@ static int test_session_fork(void) {
     return 0;
 }
 
+static int file_has_entry_id(const char *path, const char *wanted_id) {
+    char contents[16384];
+    if (pith_file_read(path, contents, sizeof(contents), NULL) != PITH_OK) {
+        return 0;
+    }
+    int found = 0;
+    char *cursor = contents;
+    while (*cursor != '\0') {
+        char *line_end = strchr(cursor, '\n');
+        if (line_end != NULL) {
+            *line_end = '\0';
+        }
+        char *error = NULL;
+        pi_json *entry = pi_json_parse(cursor, strlen(cursor), &error);
+        free(error);
+        if (entry != NULL) {
+            const char *id = NULL;
+            size_t id_len = 0U;
+            if (pi_json_get_string(entry, "id", &id, &id_len) &&
+                id_len == strlen(wanted_id) &&
+                memcmp(id, wanted_id, id_len) == 0) {
+                found = 1;
+            }
+            pi_json_free(entry);
+        }
+        if (found || line_end == NULL) {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    return found;
+}
+
+static int test_session_fork_full_history(void) {
+    const char *source_path = "test-session-branches.jsonl";
+    const char *fork_path = "test-session-full-fork.jsonl";
+    const char *fixture =
+        "{\"type\":\"session\",\"version\":3,\"id\":\"branch-source\","
+        "\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n"
+        "{\"type\":\"message\",\"id\":\"root\",\"parentId\":null,"
+        "\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":"
+        "{\"role\":\"user\",\"content\":\"root\",\"timestamp\":1}}\n"
+        "{\"type\":\"message\",\"id\":\"active\",\"parentId\":\"root\","
+        "\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"message\":"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\","
+        "\"text\":\"active\"}],\"timestamp\":2}}\n"
+        "{\"type\":\"message\",\"id\":\"abandoned\",\"parentId\":\"root\","
+        "\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"message\":"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\","
+        "\"text\":\"abandoned\"}],\"timestamp\":3}}\n";
+    pith_file_remove(source_path);
+    pith_file_remove(fork_path);
+    pith_session_t *source = NULL;
+    pith_session_t *forked = NULL;
+    int ret = 1;
+    if (pith_file_write(source_path, fixture) == PITH_OK) {
+        source = pith_session_load(source_path);
+    }
+    if (source != NULL) {
+        forked = pith_session_fork(source, "full-fork", "Full fork");
+    }
+    if (forked != NULL && pith_session_save(forked, fork_path) == PITH_OK &&
+        file_has_entry_id(fork_path, "root") &&
+        file_has_entry_id(fork_path, "active") &&
+        file_has_entry_id(fork_path, "abandoned")) {
+        ret = 0;
+    } else {
+        fprintf(stderr, "FAIL: Fork did not preserve all stored branches\n");
+    }
+    pith_session_free(forked);
+    pith_session_free(source);
+    pith_file_remove(source_path);
+    pith_file_remove(fork_path);
+    if (ret == 0) {
+        printf("PASS: Fork preserves the complete stored history\n");
+    }
+    return ret;
+}
+
 static int test_session_persistence(void) {
     const char *path = "test-session-persist.jsonl";
     const char *fork_path = "test-session-fork-persist.jsonl";
@@ -200,6 +280,7 @@ static int run_tests(void) {
     failures += test_session_append();
     failures += test_session_set_title();
     failures += test_session_fork();
+    failures += test_session_fork_full_history();
     failures += test_session_persistence();
     
     printf("\n");
