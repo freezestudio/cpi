@@ -5,6 +5,7 @@
 #include "pi/ai/pi_ai.h"
 #include "pi/base/pi_process.h"
 #include "pi/base/pi_util.h"
+#include "models_generated.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -27,6 +28,8 @@ static void model_free_fields(pi_ai_model_t *model) {
     pi_json_free(model->headers);
     pi_json_free(model->thinking_level_map);
     pi_json_free(model->compat);
+    pi_json_free(model->input_limits);
+    free(model->type);
 }
 
 void pi_ai_model_free(pi_ai_model_t *model) {
@@ -63,6 +66,8 @@ pi_ai_model_t *pi_ai_model_copy(const pi_ai_model_t *model) {
     copy->headers = model->headers != NULL ? pi_json_copy(model->headers) : NULL;
     copy->thinking_level_map = model->thinking_level_map != NULL ? pi_json_copy(model->thinking_level_map) : NULL;
     copy->compat = model->compat != NULL ? pi_json_copy(model->compat) : NULL;
+    copy->input_limits = model->input_limits != NULL ? pi_json_copy(model->input_limits) : NULL;
+    copy->type = model->type != NULL ? pi_strdup(model->type) : NULL;
     return copy;
 }
 
@@ -83,26 +88,12 @@ int pi_ai_model_list_add(pi_ai_model_list_t *list, const pi_ai_model_t *model) {
     return pi_ai_model_list_add_owned(list, copy);
 }
 
-static void add_builtin(pi_ai_model_list_t *list, const char *provider, const char *id,
-                        const char *name, const char *api, const char *base_url,
-                        int reasoning, int image, long context, long max_tokens,
-                        double cost_in, double cost_out, double cost_read, double cost_write) {
-    pi_ai_model_t model;
-    memset(&model, 0, sizeof(model));
-    model.provider = (char *)provider;
-    model.id = (char *)id;
-    model.name = (char *)name;
-    model.api = (char *)api;
-    model.base_url = (char *)base_url;
-    model.reasoning = reasoning != 0;
-    model.image_input = image != 0;
-    model.context_window = context;
-    model.max_tokens = max_tokens;
-    model.cost.input = cost_in;
-    model.cost.output = cost_out;
-    model.cost.cache_read = cost_read;
-    model.cost.cache_write = cost_write;
-    pi_ai_model_list_add(list, &model);
+static pi_json *parse_optional_json(const char *text) {
+    if (text == NULL || text[0] == '\0') return NULL;
+    char *error = NULL;
+    pi_json *value = pi_json_parse(text, strlen(text), &error);
+    free(error);
+    return value;
 }
 
 const char *pi_ai_provider_env_var(const char *provider) {
@@ -181,6 +172,16 @@ const char *pi_ai_default_base_url(const char *provider) {
         {"zai-coding-cn", "https://open.bigmodel.cn/api/coding/paas/v4"},
         {"opencode", "https://opencode.ai/zen/v1"},
         {"opencode-go", "https://opencode.ai/zen/go/v1"},
+        {"qwen-token-plan", "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"},
+        {"qwen-token-plan-cn", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"},
+        {"qwen-token-plan-individual", "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"},
+        {"qwen-token-plan-individual-cn", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"},
+        {"xiaomi", "https://api.xiaomimimo.com/v1"},
+        {"xiaomi-token-plan-cn", "https://token-plan-cn.xiaomimimo.com/v1"},
+        {"xiaomi-token-plan-ams", "https://token-plan-ams.xiaomimimo.com/v1"},
+        {"xiaomi-token-plan-sgp", "https://token-plan-sgp.xiaomimimo.com/v1"},
+        {"meta", "https://api.meta.ai/v1"},
+        {"cloudflare-workers-ai", "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"},
         {"radius", "https://radius.earendil.com/api/v1"},
         {"huggingface", "https://router.huggingface.co/v1"},
         {"fireworks", "https://api.fireworks.ai/inference/v1"},
@@ -193,7 +194,6 @@ const char *pi_ai_default_base_url(const char *provider) {
         {"moonshotai-cn", "https://api.moonshot.cn/v1"},
         {"ant-ling", "https://api.antling.ai/v1"},
         {"typesafe", "https://api.typesafe.ai/v1"},
-        {"opencode-go", "https://opencode.ai/zen/go/v1"},
         {NULL, NULL}
     };
     for (size_t i = 0; table[i].provider != NULL; ++i) {
@@ -203,109 +203,30 @@ const char *pi_ai_default_base_url(const char *provider) {
 }
 
 void pi_ai_models_load_builtin(pi_ai_model_list_t *list) {
-    const char *openai = "https://api.openai.com/v1";
-    const char *anthropic = "https://api.anthropic.com";
-    const char *google = "https://generativelanguage.googleapis.com";
-    add_builtin(list, "anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-sonnet-4-5-20250929", "Claude Sonnet 4.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-opus-4-5", "Claude Opus 4.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 5, 25, 0.5, 6.25);
-    add_builtin(list, "anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 1, 5, 0.1, 1.25);
-    add_builtin(list, "anthropic", "claude-opus-4-1", "Claude Opus 4.1", "anthropic-messages", anthropic, 1, 1, 200000, 32000, 15, 75, 1.5, 18.75);
-    add_builtin(list, "anthropic", "claude-opus-4-0", "Claude Opus 4", "anthropic-messages", anthropic, 1, 1, 200000, 32000, 15, 75, 1.5, 18.75);
-    add_builtin(list, "anthropic", "claude-sonnet-4-0", "Claude Sonnet 4", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-3-7-sonnet-20250219", "Claude Sonnet 3.7", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-3-5-haiku-20241022", "Claude Haiku 3.5", "anthropic-messages", anthropic, 0, 1, 200000, 8192, 0.8, 4, 0.08, 1);
-    add_builtin(list, "anthropic", "claude-opus-5-5", "Claude Opus 5.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 5, 25, 0.5, 6.25);
-    add_builtin(list, "anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-opus-4-5-20251101", "Claude Opus 4.5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 5, 25, 0.5, 6.25);
-    add_builtin(list, "anthropic", "claude-opus-4-6", "Claude Opus 4.6", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 5, 25, 0.5, 6.25);
-    add_builtin(list, "anthropic", "claude-opus-4-8", "Claude Opus 4.8", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 5, 25, 0.5, 6.25);
-    add_builtin(list, "anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-sonnet-4-20250514", "Claude Sonnet 4", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-sonnet-5", "Claude Sonnet 5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-fable-5", "Claude Fable 5", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "anthropic", "claude-fable-5-1", "Claude Fable 5.1", "anthropic-messages", anthropic, 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-
-    add_builtin(list, "openai", "gpt-4o", "GPT-4o", "openai-completions", openai, 0, 1, 128000, 16384, 2.5, 10, 1.25, 0);
-    add_builtin(list, "openai", "gpt-4o-mini", "GPT-4o mini", "openai-completions", openai, 0, 1, 128000, 16384, 0.15, 0.6, 0.075, 0);
-    add_builtin(list, "openai", "gpt-4.1", "GPT-4.1", "openai-completions", openai, 0, 1, 1047576, 32768, 2, 8, 0.5, 0);
-    add_builtin(list, "openai", "gpt-4.1-mini", "GPT-4.1 mini", "openai-completions", openai, 0, 1, 1047576, 32768, 0.4, 1.6, 0.1, 0);
-    add_builtin(list, "openai", "gpt-4.1-nano", "GPT-4.1 nano", "openai-completions", openai, 0, 1, 1047576, 32768, 0.1, 0.4, 0.025, 0);
-    add_builtin(list, "openai", "gpt-5", "GPT-5", "openai-responses", openai, 1, 1, 400000, 128000, 1.25, 10, 0.125, 0);
-    add_builtin(list, "openai", "gpt-5-mini", "GPT-5 mini", "openai-responses", openai, 1, 1, 400000, 128000, 0.25, 2, 0.025, 0);
-    add_builtin(list, "openai", "gpt-5-nano", "GPT-5 nano", "openai-responses", openai, 1, 1, 400000, 128000, 0.05, 0.4, 0.005, 0);
-    add_builtin(list, "openai", "gpt-5-codex", "GPT-5 Codex", "openai-responses", openai, 1, 1, 400000, 128000, 1.25, 10, 0.125, 0);
-    add_builtin(list, "openai", "gpt-5.2", "GPT-5.2", "openai-responses", openai, 1, 1, 400000, 128000, 1.75, 14, 0.175, 0);
-    add_builtin(list, "openai", "o3", "o3", "openai-responses", openai, 1, 1, 200000, 100000, 2, 8, 0.5, 0);
-    add_builtin(list, "openai", "o4-mini", "o4-mini", "openai-responses", openai, 1, 1, 200000, 100000, 1.1, 4.4, 0.275, 0);
-    add_builtin(list, "openai", "gpt-5.4", "GPT-5.4", "openai-responses", openai, 1, 1, 400000, 128000, 2.5, 15, 0.25, 0);
-    add_builtin(list, "openai", "gpt-5.6-sol", "GPT-5.6 Sol", "openai-responses", openai, 1, 1, 400000, 128000, 2.5, 15, 0.25, 0);
-    add_builtin(list, "openai", "gpt-6-sol", "GPT-6 Sol", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6-luna", "GPT-6 Luna", "openai-responses", openai, 1, 1, 400000, 128000, 1.5, 9, 0.15, 0);
-    add_builtin(list, "openai", "gpt-5.1", "GPT-5.1", "openai-responses", openai, 1, 1, 400000, 128000, 1.25, 10, 0.125, 0);
-    add_builtin(list, "openai", "gpt-5.1-codex", "GPT-5.1 Codex", "openai-responses", openai, 1, 1, 400000, 128000, 1.25, 10, 0.125, 0);
-    add_builtin(list, "openai", "gpt-5.2-codex", "GPT-5.2 Codex", "openai-responses", openai, 1, 1, 400000, 128000, 1.75, 14, 0.175, 0);
-    add_builtin(list, "openai", "gpt-5.3-codex", "GPT-5.3 Codex", "openai-responses", openai, 1, 1, 400000, 128000, 1.75, 14, 0.175, 0);
-    add_builtin(list, "openai", "gpt-5.4-mini", "GPT-5.4 mini", "openai-responses", openai, 1, 1, 400000, 128000, 0.25, 2, 0.025, 0);
-    add_builtin(list, "openai", "gpt-5.4-nano", "GPT-5.4 nano", "openai-responses", openai, 1, 1, 400000, 128000, 0.05, 0.4, 0.005, 0);
-    add_builtin(list, "openai", "gpt-5.5", "GPT-5.5", "openai-responses", openai, 1, 1, 400000, 128000, 2.5, 15, 0.25, 0);
-    add_builtin(list, "openai", "gpt-5.6-terra", "GPT-5.6 Terra", "openai-responses", openai, 1, 1, 400000, 128000, 2.5, 15, 0.25, 0);
-    add_builtin(list, "openai", "gpt-5.6-luna", "GPT-5.6 Luna", "openai-responses", openai, 1, 1, 400000, 128000, 1.5, 9, 0.15, 0);
-    add_builtin(list, "openai", "gpt-6.1-sol", "GPT-6.1 Sol", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6.1-terra", "GPT-6.1 Terra", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6.2-sol", "GPT-6.2 Sol", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6.2-astra", "GPT-6.2 Astra", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6.3-astra", "GPT-6.3 Astra", "openai-responses", openai, 1, 1, 400000, 128000, 3.5, 20, 0.35, 0);
-    add_builtin(list, "openai", "gpt-6-astra", "GPT-6 Astra", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-    add_builtin(list, "openai", "gpt-6-terra", "GPT-6 Terra", "openai-responses", openai, 1, 1, 400000, 128000, 3, 18, 0.3, 0);
-
-    add_builtin(list, "google", "gemini-2.5-pro", "Gemini 2.5 Pro", "google-generative-ai", google, 1, 1, 1048576, 65536, 1.25, 10, 0.31, 0);
-    add_builtin(list, "google", "gemini-2.5-flash", "Gemini 2.5 Flash", "google-generative-ai", google, 1, 1, 1048576, 65536, 0.3, 2.5, 0.075, 0);
-    add_builtin(list, "google", "gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", "google-generative-ai", google, 1, 1, 1048576, 65536, 0.1, 0.4, 0.025, 0);
-    add_builtin(list, "google", "gemini-2.0-flash", "Gemini 2.0 Flash", "google-generative-ai", google, 0, 1, 1048576, 8192, 0.1, 0.4, 0.025, 0);
-    add_builtin(list, "google", "gemini-3-pro-preview", "Gemini 3 Pro", "google-generative-ai", google, 1, 1, 1048576, 65536, 2, 12, 0.5, 0);
-    add_builtin(list, "google", "gemini-3-flash-preview", "Gemini 3 Flash", "google-generative-ai", google, 1, 1, 1048576, 65536, 0.5, 3, 0.125, 0);
-
-    add_builtin(list, "deepseek", "deepseek-chat", "DeepSeek Chat", "openai-completions", "https://api.deepseek.com", 0, 0, 128000, 8192, 0.27, 1.1, 0.07, 0);
-    add_builtin(list, "deepseek", "deepseek-reasoner", "DeepSeek Reasoner", "openai-completions", "https://api.deepseek.com", 1, 0, 128000, 65536, 0.55, 2.19, 0.14, 0);
-    add_builtin(list, "deepseek", "deepseek-v4-flash", "DeepSeek V4 Flash", "openai-completions", "https://api.deepseek.com", 1, 0, 256000, 65536, 0.5, 2, 0.1, 0);
-    add_builtin(list, "deepseek", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "openai-completions", "https://api.deepseek.com", 1, 0, 256000, 65536, 0.5, 2, 0.1, 0);
-    add_builtin(list, "deepseek", "deepseek-v4-flash-0731", "DeepSeek V4 Flash", "openai-completions", "https://api.deepseek.com", 1, 0, 256000, 65536, 0.5, 2, 0.1, 0);
-
-    add_builtin(list, "groq", "llama-3.3-70b-versatile", "Llama 3.3 70B", "openai-completions", "https://api.groq.com/openai/v1", 0, 0, 131072, 32768, 0.59, 0.79, 0, 0);
-    add_builtin(list, "groq", "openai/gpt-oss-120b", "GPT OSS 120B", "openai-completions", "https://api.groq.com/openai/v1", 1, 0, 131072, 65536, 0.15, 0.75, 0, 0);
-    add_builtin(list, "groq", "openai/gpt-oss-20b", "GPT OSS 20B", "openai-completions", "https://api.groq.com/openai/v1", 1, 0, 131072, 32768, 0.075, 0.3, 0, 0);
-    add_builtin(list, "mistral", "mistral-large-latest", "Mistral Large", "openai-completions", "https://api.mistral.ai/v1", 0, 1, 128000, 32768, 2, 6, 0.2, 0);
-    add_builtin(list, "mistral", "mistral-small-latest", "Mistral Small", "openai-completions", "https://api.mistral.ai/v1", 0, 1, 128000, 32768, 0.1, 0.3, 0.03, 0);
-    add_builtin(list, "mistral", "devstral-medium-latest", "Devstral Medium", "openai-completions", "https://api.mistral.ai/v1", 0, 0, 128000, 32768, 0.4, 2, 0.04, 0);
-    add_builtin(list, "xai", "grok-4", "Grok 4", "openai-completions", "https://api.x.ai/v1", 1, 1, 256000, 65536, 3, 15, 0.75, 0);
-    add_builtin(list, "xai", "grok-4-fast", "Grok 4 Fast", "openai-completions", "https://api.x.ai/v1", 1, 1, 2000000, 65536, 0.2, 0.5, 0.05, 0);
-    add_builtin(list, "xai", "grok-code-fast-1", "Grok Code Fast", "openai-completions", "https://api.x.ai/v1", 0, 0, 256000, 32768, 0.2, 1.5, 0.02, 0);
-    add_builtin(list, "xai", "grok-4.7", "Grok 4.7", "openai-completions", "https://api.x.ai/v1", 1, 1, 256000, 65536, 3, 15, 0.75, 0);
-    add_builtin(list, "xai", "grok-4-fast-non-reasoning", "Grok 4 Fast", "openai-completions", "https://api.x.ai/v1", 0, 1, 2000000, 65536, 0.2, 0.5, 0.05, 0);
-    add_builtin(list, "cerebras", "gpt-oss-120b", "GPT OSS 120B", "openai-completions", "https://api.cerebras.ai/v1", 1, 0, 131072, 65536, 0.35, 0.75, 0, 0);
-    add_builtin(list, "cerebras", "qwen-3-coder-480b", "Qwen 3 Coder 480B", "openai-completions", "https://api.cerebras.ai/v1", 0, 0, 262144, 65536, 2, 2, 0, 0);
-
-    add_builtin(list, "openrouter", "anthropic/claude-sonnet-4.5", "Claude Sonnet 4.5", "openai-completions", "https://openrouter.ai/api/v1", 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
-    add_builtin(list, "openrouter", "anthropic/claude-opus-4.1", "Claude Opus 4.1", "openai-completions", "https://openrouter.ai/api/v1", 1, 1, 200000, 32000, 15, 75, 1.5, 18.75);
-    add_builtin(list, "openrouter", "openai/gpt-5", "GPT-5", "openai-completions", "https://openrouter.ai/api/v1", 1, 1, 400000, 128000, 1.25, 10, 0.125, 0);
-    add_builtin(list, "openrouter", "google/gemini-2.5-pro", "Gemini 2.5 Pro", "openai-completions", "https://openrouter.ai/api/v1", 1, 1, 1048576, 65536, 1.25, 10, 0.31, 0);
-    add_builtin(list, "openrouter", "deepseek/deepseek-chat", "DeepSeek Chat", "openai-completions", "https://openrouter.ai/api/v1", 0, 0, 128000, 8192, 0.27, 1.1, 0.07, 0);
-
-    add_builtin(list, "together", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "Llama 3.3 70B", "openai-completions", "https://api.together.xyz/v1", 0, 0, 131072, 8192, 0.88, 0.88, 0, 0);
-    add_builtin(list, "fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct", "Llama 3.3 70B", "openai-completions", "https://api.fireworks.ai/inference/v1", 0, 0, 131072, 8192, 0.9, 0.9, 0, 0);
-    add_builtin(list, "nvidia", "meta/llama-3.3-70b-instruct", "Llama 3.3 70B", "openai-completions", "https://integrate.api.nvidia.com/v1", 0, 0, 131072, 8192, 0, 0, 0, 0);
-    add_builtin(list, "moonshotai", "kimi-k2-thinking", "Kimi K2 Thinking", "openai-completions", "https://api.moonshot.ai/v1", 1, 0, 262144, 65536, 0.6, 2.5, 0.15, 0);
-    add_builtin(list, "minimax", "MiniMax-M2", "MiniMax M2", "openai-completions", "https://api.minimax.io/v1", 1, 0, 204800, 65536, 0.3, 1.2, 0, 0);
-    add_builtin(list, "zai", "glm-4.6", "GLM 4.6", "openai-completions", "https://api.z.ai/api/paas/v4", 1, 1, 200000, 128000, 0.6, 2.2, 0.11, 0);
-    add_builtin(list, "huggingface", "Qwen/Qwen3-Coder-480B-A35B-Instruct", "Qwen3 Coder 480B", "openai-completions", "https://router.huggingface.co/v1", 0, 0, 262144, 65536, 0.9, 0.9, 0, 0);
-
-    add_builtin(list, "github-copilot", "gpt-4o", "GPT-4o", "openai-completions", "https://api.githubcopilot.com", 0, 1, 128000, 16384, 0, 0, 0, 0);
-    add_builtin(list, "github-copilot", "claude-sonnet-4.5", "Claude Sonnet 4.5", "anthropic-messages", "https://api.githubcopilot.com", 1, 1, 200000, 64000, 0, 0, 0, 0);
-    add_builtin(list, "opencode", "grok-code", "Grok Code", "openai-completions", "https://opencode.ai/zen/v1", 1, 0, 256000, 65536, 0, 0, 0, 0);
-    add_builtin(list, "vercel-ai-gateway", "anthropic/claude-sonnet-4.5", "Claude Sonnet 4.5", "openai-completions", "https://ai-gateway.vercel.sh/v1", 1, 1, 200000, 64000, 3, 15, 0.3, 3.75);
+    for (size_t i = 0; i < pi_ai_builtin_models_count; ++i) {
+        const pi_ai_builtin_model_t *entry = &pi_ai_builtin_models[i];
+        pi_ai_model_t *model = pi_malloc(sizeof(*model));
+        memset(model, 0, sizeof(*model));
+        model->provider = pi_strdup(entry->provider);
+        model->id = pi_strdup(entry->id);
+        model->name = pi_strdup(entry->name);
+        model->api = pi_strdup(entry->api);
+        model->base_url = pi_strdup(entry->base_url);
+        model->reasoning = entry->reasoning != 0;
+        model->image_input = entry->image_input != 0;
+        model->context_window = entry->context_window;
+        model->max_tokens = entry->max_tokens;
+        model->cost.input = entry->cost_in;
+        model->cost.output = entry->cost_out;
+        model->cost.cache_read = entry->cost_read;
+        model->cost.cache_write = entry->cost_write;
+        model->type = pi_strdup(entry->type != NULL ? entry->type : "chat");
+        model->compat = parse_optional_json(entry->compat_json);
+        model->thinking_level_map = parse_optional_json(entry->thinking_level_map_json);
+        model->input_limits = parse_optional_json(entry->input_limits_json);
+        pi_ai_model_list_add_owned(list, model);
+    }
 }
-
 static pi_json *json_or_null(pi_json *value) {
     return value;
 }
@@ -339,6 +260,7 @@ int pi_ai_models_load_json(const pi_json *config, pi_ai_model_list_t *list) {
                 model.name = (char *)pi_json_value_string(entry, "name", id);
                 model.api = (char *)pi_json_value_string(entry, "api", provider_api != NULL ? provider_api : "openai-completions");
                 model.base_url = (char *)pi_json_value_string(entry, "baseUrl", provider_base);
+                model.type = (char *)type;
                 model.reasoning = pi_json_value_bool(entry, "reasoning", 0);
                 pi_json *input = pi_json_object_get(entry, "input");
                 if (input != NULL && input->type == PI_JSON_ARRAY) {
@@ -371,10 +293,13 @@ int pi_ai_models_load_json(const pi_json *config, pi_ai_model_list_t *list) {
                 if (tlm != NULL) model.thinking_level_map = pi_json_copy(tlm);
                 pi_json *compat = pi_json_object_get(entry, "compat");
                 if (compat != NULL) model.compat = pi_json_copy(compat);
+                pi_json *input_limits = pi_json_object_get(entry, "inputLimits");
+                if (input_limits != NULL) model.input_limits = pi_json_copy(input_limits);
                 pi_ai_model_list_add_owned(list, pi_ai_model_copy(&model));
                 pi_json_free(model.headers);
                 pi_json_free(model.thinking_level_map);
                 pi_json_free(model.compat);
+                pi_json_free(model.input_limits);
                 added++;
             }
         }
@@ -590,5 +515,15 @@ pi_json *pi_ai_model_to_json(const pi_ai_model_t *model) {
     pi_json_object_set_double(cost, "cacheRead", model->cost.cache_read);
     pi_json_object_set_double(cost, "cacheWrite", model->cost.cache_write);
     pi_json_object_set(object, "cost", cost);
+    if (model->thinking_level_map != NULL) {
+        pi_json_object_set(object, "thinkingLevelMap", pi_json_copy(model->thinking_level_map));
+    }
+    if (model->compat != NULL) {
+        pi_json_object_set(object, "compat", pi_json_copy(model->compat));
+    }
+    if (model->input_limits != NULL) {
+        pi_json_object_set(object, "inputLimits", pi_json_copy(model->input_limits));
+    }
+    pi_json_object_set_cstr(object, "type", model->type != NULL && model->type[0] != '\0' ? model->type : "chat");
     return object;
 }

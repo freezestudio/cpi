@@ -36,7 +36,7 @@ static int run_tool(const char *name, const char *json, const char *cwd, char **
 }
 
 int main(void) {
-    char temp[] = "/tmp/opencode/pi-tools-XXXXXX";
+    char temp[] = "/tmp/pi-tools-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
     char *out = NULL;
     bool is_error = false;

@@ -3,11 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
 int main(void) {
-    char temp[] = "/tmp/opencode/pi-config-XXXXXX";
+    char temp[] = "/tmp/pi-config-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
     char *agent = pi_path_join(temp, "agent");
     char *project = pi_path_join(temp, "project");

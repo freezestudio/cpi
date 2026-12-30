@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
@@ -19,7 +20,7 @@ int main(void) {
     CHECK(pi_env_frame_decode(frame, frame_len, &type, &id, &json, &out_payload, &out_len, &consumed) == 1, "decode frame");
     CHECK(type == 1 && id == 42 && out_len == 5 && memcmp(out_payload, "bytes", 5) == 0 && strstr(json, "hello"), "frame fields");
     free(frame); free(json); free(out_payload);
-    char temp[] = "/tmp/opencode/pi-env-XXXXXX";
+    char temp[] = "/tmp/pi-env-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
     pi_env_t *local = pi_env_local_new(temp);
     char *error = NULL;

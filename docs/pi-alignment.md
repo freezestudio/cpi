@@ -9,7 +9,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 | --- | --- |
 | `@earendil-works/pi-schema` | JSON Schema validator with drafts 7/2020-12 keywords, `$ref`, formats, and JSON Pointer errors |
 | `@earendil-works/pi-telemetry` | Spans/traces/events/links/metrics store, query helpers, renderer |
-| `@earendil-works/pi-ai` | Built-in model catalog + `models.json`, auth resolution, OpenAI completions/responses, Anthropic messages, Google generative AI, streaming SSE and JSON parsing, tool calls, reasoning/thinking, images, cost calculation |
+| `@earendil-works/pi-ai` | Generated Pi 1.12.0 built-in model catalog (1422 models for the four implemented wire APIs) + `models.json`, auth resolution, OpenAI completions/responses, Anthropic messages, Google generative AI, streaming SSE and JSON parsing, tool calls, reasoning/thinking, images, cost calculation, compat/thinking-map/input-limit metadata |
 | `@earendil-works/pi-agent-core` | Agent loop, streaming deltas, tool execution, steering/follow-up queues, queue modes, retries, abort, finalized messages |
 | `@earendil-works/pi-mcp` | JSON-RPC MCP client over stdio and streamable HTTP, initialize/list/call tools, resources, prompts, config editing |
 | `@earendil-works/pi-tui` | Raw terminal, alternate screen, differential screen flush, key parsing, input/editor/select/scroll/loader components, themes, markdown, syntax highlighting, fuzzy matcher |
@@ -39,6 +39,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - `pi auth` matches Pi's help, validation, check JSON fields
   (`status`/`provider`/`reason`/`authType`/`credentials`), ready/credential
   output, logout messages, and provider error reporting.
+- `pi install`, `remove`, `uninstall`, `update`, `list`, and `config` match Pi's
+  subcommand help text and accept the `--approve`, `--no-approve`, and
+  `--extension` package flags. Main help lists the supported Qwen and Xiaomi
+  provider environment variables and bearer-token auth example.
 - `pi list` reports user and project package sections; `pi mcp` matches Pi's
   add/remove/list messages, JSON report shape, and project-scope handling.
 - Session files are JSONL v3 with complete entry types, initial
@@ -56,6 +60,14 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Available-model/thinking-level responses are credential- and model-aware,
   thinking levels clamp like Pi, model cycling uses available/scoped models,
   and session entry/name/message synchronization matches Pi's response shapes.
+  `get_state` always returns a model object (Pi's `unknown` placeholder when
+  none is selected), `set_thinking_level` accepts and clamps arbitrary levels,
+  `get_last_assistant_text` omits missing text, invalid queue modes are
+  no-ops, `get_commands` includes the built-in `mcp` command, and RPC bash
+  executions update both session entries and agent message state.
+  Context token estimates follow Pi's per-message rules (image blocks count as
+  4800 characters, `excludeFromContext` is respected, and the last assistant
+  usage anchors trailing-message estimates).
 - Built-in tools implement Pi's truncation limits (2000 lines / 50KB), tail
   truncation for bash with temp-file saving, exact unique edit replacements
   against original content, `.gitignore`-aware grep/find, ls formatting, image
@@ -83,7 +95,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   simplified.
 - Microsoft Bedrock, Google Vertex, Azure-native, and Mistral-native wire APIs
   are not separately implemented; cloud payloads can target supported APIs
-  through `models.json`.
+  through `models.json`. The generated built-in catalog currently contains the
+  1422 Pi 1.12.0 models that target the four implemented wire APIs; models
+  exclusive to unsupported wire APIs are omitted until those providers exist.
+- The built-in `llama.cpp` extension (including the `llama` slash/RPC command)
+  is not implemented; `get_commands` exposes the built-in `mcp` command only.
 - In-process TypeScript extension loading is not supported; built-in extension
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.

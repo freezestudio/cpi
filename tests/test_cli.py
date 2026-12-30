@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -89,10 +90,11 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     check("version", result.returncode == 0 and "1.12.0" in result.stdout, result.stderr)
     result = run(["--help"], env)
     check("help", result.returncode == 0 and "--mode" in result.stdout, result.stderr)
+    check("help auth example and env vars", "print-bearer-token" in result.stdout and "QWEN_TOKEN_PLAN_TEAM_API_KEY" in result.stdout and "XIAOMI_API_KEY" in result.stdout, result.stdout)
     result = run(["--list-models", "claude"], env)
     check("list models empty", result.returncode == 0 and "No models available." in result.stdout, result.stdout + result.stderr)
     result = run(["--list-models", "claude"], {**env, "ANTHROPIC_API_KEY": "sk-test"})
-    check("list models", result.returncode == 0 and "provider" in result.stdout and "claude-sonnet-4-5" in result.stdout and "anthropic" in result.stdout, result.stdout + result.stderr)
+    check("list models", result.returncode == 0 and "provider" in result.stdout and "claude-sonnet-4-6" in result.stdout and "anthropic" in result.stdout, result.stdout + result.stderr)
     result = run(["--list-models", "sonnet"], {**env, "OPENAI_API_KEY": "sk-test"})
     check("list models no match", result.returncode == 0 and 'No models matching "sonnet"' in result.stdout, result.stdout + result.stderr)
 
@@ -104,9 +106,65 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     result = run(["install", "npm:@scope/pkg"], env)
     listed = run(["list"], env)
     check("package install", result.returncode == 0 and "User packages:" in listed.stdout and "  npm:@scope/pkg" in listed.stdout, listed.stderr)
+    result = run(["install", "--approve", "npm:@scope/flag-pkg"], env)
+    check("package approve flag", result.returncode == 0 and "Installed npm:@scope/flag-pkg" in result.stdout, result.stdout + result.stderr)
+    result = run(["remove", "--no-approve", "npm:@scope/flag-pkg"], env)
+    check("package remove approve flag", result.returncode == 0 and "Removed npm:@scope/flag-pkg" in result.stdout, result.stdout + result.stderr)
     result = run(["remove", "npm:@scope/pkg"], env)
     check("package remove", result.returncode == 0, result.stderr)
+    for command, expected in (("install", "Install a package and add it to settings."),
+                              ("remove", "Alias: pi uninstall <source> [-l]"),
+                              ("update", "Refresh model catalogs only"),
+                              ("list", "List installed packages from user and project settings."),
+                              ("config", "Open the resource configuration TUI")):
+        result = run([command, "--help"], env)
+        check(f"{command} help", result.returncode == 0 and expected in result.stdout, result.stdout + result.stderr)
 
+    rpc_commands = [
+        {"id": "state", "type": "get_state"},
+        {"id": "levels", "type": "get_available_thinking_levels"},
+        {"id": "think-high", "type": "set_thinking_level", "level": "high"},
+        {"id": "state2", "type": "get_state"},
+        {"id": "think-bogus", "type": "set_thinking_level", "level": "bogus"},
+        {"id": "last-text", "type": "get_last_assistant_text"},
+        {"id": "commands", "type": "get_commands"},
+        {"id": "steer-bogus", "type": "set_steering_mode", "mode": "bogus"},
+        {"id": "state3", "type": "get_state"},
+        {"id": "bash", "type": "bash", "command": "printf rpc-conformance"},
+        {"id": "state4", "type": "get_state"},
+        {"id": "stats", "type": "get_session_stats"},
+    ]
+    result = run(["--mode", "rpc", "--no-session", "--offline"], env,
+                 input_text="\n".join(json.dumps(command) for command in rpc_commands) + "\n")
+    records = []
+    for line in result.stdout.splitlines():
+        try:
+            records.append(json.loads(line))
+        except Exception:
+            pass
+    responses = {record.get("id"): record for record in records if record.get("type") == "response"}
+    state = responses.get("state", {}).get("data", {})
+    check("rpc unknown model state", state.get("model", {}).get("name") == "unknown" and state["model"].get("provider") == "unknown" and state["model"].get("input") == [], str(state))
+    check("rpc no-model thinking levels", responses.get("levels", {}).get("data", {}).get("levels") == ["off"], str(responses.get("levels")))
+    check("rpc clamp thinking without model", responses.get("think-high", {}).get("success") is True and responses.get("state2", {}).get("data", {}).get("thinkingLevel") == "off", str(responses.get("think-high")) + str(responses.get("state2")))
+    check("rpc accept arbitrary thinking level", responses.get("think-bogus", {}).get("success") is True, str(responses.get("think-bogus")))
+    check("rpc missing assistant text omitted", responses.get("last-text", {}).get("success") is True and responses["last-text"].get("data") == {}, str(responses.get("last-text")))
+    commands = responses.get("commands", {}).get("data", {}).get("commands", [])
+    check("rpc builtin mcp command", any(command.get("name") == "mcp" and command.get("source") == "extension" and command.get("sourceInfo", {}).get("path") == "builtin:mcp" for command in commands), str(commands))
+    check("rpc invalid queue mode ignored", responses.get("steer-bogus", {}).get("success") is True and responses.get("state3", {}).get("data", {}).get("steeringMode") == "one-at-a-time", str(responses.get("steer-bogus")) + str(responses.get("state3")))
+    check("rpc bash syncs state", responses.get("bash", {}).get("success") is True and responses.get("state4", {}).get("data", {}).get("messageCount") == 1, str(responses.get("state4")))
+    stats = responses.get("stats", {}).get("data", {})
+    check("rpc bash stats", stats.get("totalMessages") == 1 and stats.get("userMessages") == 0 and stats.get("contextUsage") is None, str(stats))
+    result = run(["--mode", "rpc", "--no-session", "--offline", "--no-mcp"], env,
+                 input_text=json.dumps({"id": "c", "type": "get_commands"}) + "\n")
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    commands = next((record.get("data", {}).get("commands", []) for record in records if record.get("id") == "c"), [])
+    check("rpc no-mcp commands", not any(command.get("name") == "mcp" for command in commands), str(commands))
+    result = run(["--mode", "rpc", "--no-session", "--offline", "--no-extensions"], env,
+                 input_text=json.dumps({"id": "c", "type": "get_commands"}) + "\n")
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    commands = next((record.get("data", {}).get("commands", []) for record in records if record.get("id") == "c"), [])
+    check("rpc no-extension commands", not any(command.get("name") == "mcp" for command in commands), str(commands))
     result = run(["auth", "login", "openai", "--api-key"], env, input_text="sk-test\n")
     check("auth login", result.returncode == 0 and (agent / "auth.json").exists(), result.stderr)
     result = run(["auth", "check", "--provider", "openai"], env)

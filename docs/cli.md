@@ -207,6 +207,9 @@ included when `--credentials` is passed. `auth logout` and `auth print-api-key`
 report unknown providers, unstored credentials, and missing keys with Pi-style
 messages. Credentials are stored in `<agent-dir>/auth.json` with mode 0600.
 `pi install|remove|list` report user and project packages from `settings.json`.
+Package subcommands accept Pi's `-a`/`--approve` and `-na`/`--no-approve`
+trust flags, and `update` accepts `--extension <source>`; their `--help`
+output matches Pi 1.12.0.
 
 MCP management:
 

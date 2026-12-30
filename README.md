@@ -15,7 +15,7 @@ Every other package in the Pi monorepo is represented under `packages/`.
 | `packages/base` | shared foundation | Ordered JSON, dynamic strings, paths, filesystem, process execution, HTTP (through the `curl` executable), base64, UUID, time |
 | `packages/schema` | `@earendil-works/pi-schema` | JSON Schema 2020-12 / draft-7 validation with JSON Pointer error paths and format checks |
 | `packages/telemetry` | `@earendil-works/pi-telemetry` | Spans, events, links, trace queries, metrics, and trace rendering |
-| `packages/ai` | `@earendil-works/pi-ai` | Model catalog, auth resolution, OpenAI-compatible completions, OpenAI Responses, Anthropic Messages, Google Generative AI, SSE and JSON parsing, tool calls, usage and cost |
+| `packages/ai` | `@earendil-works/pi-ai` | Pi 1.12.0 generated model catalog (supported wire APIs), auth resolution, OpenAI-compatible completions, OpenAI Responses, Anthropic Messages, Google Generative AI, SSE and JSON parsing, tool calls, usage and cost |
 | `packages/agent` | `@earendil-works/pi-agent-core` | Agent loop, streaming events, tool execution, steering and follow-up queues, retries |
 | `packages/mcp` | `@earendil-works/pi-mcp` | Model Context Protocol JSON-RPC client over stdio and streamable HTTP, tools/resources/prompts, configuration |
 | `packages/tui` | `@earendil-works/pi-tui` | Terminal control, differential screen rendering, key parsing, fuzzy matching, input/editor/select/scroll components, themes, markdown and syntax highlighting |

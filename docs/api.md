@@ -144,11 +144,15 @@ Supported APIs:
   tool results, cache usage)
 - `google-generative-ai` (Gemini content/parts, function calls, usage)
 
-The built-in catalog covers the major providers with pricing metadata;
-`models.json` adds providers/models and overrides base URLs, costs, limits, and
-thinking maps. Usage cost is calculated per million tokens. API keys resolve
-from explicit values, provider environment variables, `auth.json`, and
-`PI_API_KEY` / `PITH_API_KEY` fallbacks.
+The built-in catalog is generated from Pi 1.12.0 and contains 1422 models that
+target the four implemented wire APIs, including provider/base URL, pricing,
+context/output limits, image input, compat flags, thinking-level maps and input
+limits. `models.json` adds providers/models and overrides base URLs, costs,
+limits, thinking maps and input limits. Usage cost is calculated per million
+tokens. API keys resolve from explicit values, provider environment variables,
+`auth.json`, and `PI_API_KEY` / `PITH_API_KEY` fallbacks. Base URLs with
+`{CLOUDFLARE_ACCOUNT_ID}` / `{CLOUDFLARE_GATEWAY_ID}` placeholders resolve from
+the environment at request time.
 
 ## Agent core (`pi_agent`)
 

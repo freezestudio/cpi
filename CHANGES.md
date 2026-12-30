@@ -92,3 +92,32 @@
   MCP tools, and deferred MCP tool loading via `tool_search`.
 - Discover `~/.agents/skills` and trusted project `.agents/skills`; added
   end-to-end MCP codemode exposure tests.
+
+### Model catalog and protocol alignment
+
+- Replaced the hand-maintained built-in model list with a generated catalog
+  from Pi 1.12.0: 1422 models whose wire API is implemented (OpenAI
+  completions/responses, Anthropic messages, Google generative AI), including
+  provider, pricing, context limits, compat flags, thinking-level maps and
+  input limits. Unsupported wire-API-only models remain out of the catalog.
+- Added `scripts/generate_models.mjs` to regenerate the catalog from an
+  installed `@earendil-works/pi-ai` package. Model JSON now carries `type`,
+  `compat`, `thinkingLevelMap` and `inputLimits`, and custom `models.json`
+  entries preserve `inputLimits`. Cloudflare base URL placeholders expand from
+  `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_GATEWAY_ID`; Qwen/Xiaomi/Meta and
+  Cloudflare provider defaults were added.
+- RPC `get_state` now always includes a model object (with Pi's `unknown`
+  placeholder when no model is selected), thinking levels and
+  `set_thinking_level` clamp against the active model and no longer reject
+  arbitrary input, invalid queue modes are ignored, `get_last_assistant_text`
+  omits missing text, and `get_commands` exposes the built-in `mcp` command.
+- RPC `bash` results synchronize the agent message state, and context token
+  estimation follows Pi's per-message chars/4 rules, image accounting,
+  `excludeFromContext`, and last-assistant-usage handling.
+- Package subcommands (`install`, `remove`, `uninstall`, `update`, `list`,
+  `config`) now match Pi's help text and accept `--approve`/`--no-approve` and
+  `--extension` flags. CLI help lists the supported Qwen and Xiaomi provider
+  environment variables and the bearer-token auth example.
+- Fixed macOS builds by exposing `mkdtemp` and sub-second `stat` fields,
+  including test feature definitions, and made C tests independent of the
+  nonexistent `/tmp/opencode` directory.

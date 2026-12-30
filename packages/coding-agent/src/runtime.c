@@ -85,9 +85,8 @@ static bool valid_thinking_level(const char *level) {
 
 static size_t available_thinking_levels(const pi_ai_model_t *model, const char **out, size_t max) {
     if (model == NULL) {
-        size_t count = 0;
-        for (size_t i = 0; THINKING_LEVELS[i] != NULL && count < max; ++i) out[count++] = THINKING_LEVELS[i];
-        return count;
+        if (max > 0) out[0] = "off";
+        return max > 0 ? 1 : 0;
     }
     if (!model->reasoning) {
         if (max > 0) out[0] = "off";
@@ -1463,10 +1462,123 @@ static char *estimate_context_text(pi_ca_runtime_t *runtime) {
     return pi_buf_steal(&text);
 }
 
+static size_t estimate_content_chars(const pi_json *content) {
+    if (content == NULL) return 0;
+    if (content->type == PI_JSON_STRING) return content->u.string.len;
+    if (content->type != PI_JSON_ARRAY) return 0;
+    size_t chars = 0;
+    for (size_t i = 0; i < content->u.array.count; ++i) {
+        const pi_json *block = content->u.array.items[i];
+        const char *type = pi_json_value_string(block, "type", "");
+        if (strcmp(type, "text") == 0) {
+            const pi_json *value = pi_json_object_get(block, "text");
+            if (value != NULL && value->type == PI_JSON_STRING) chars += value->u.string.len;
+        } else if (strcmp(type, "image") == 0) {
+            chars += 4800;
+        }
+    }
+    return chars;
+}
+
+static long long estimate_message_tokens(const pi_json *message) {
+    if (message == NULL || message->type != PI_JSON_OBJECT) return 0;
+    const char *role = pi_json_value_string(message, "role", "");
+    size_t chars = 0;
+    if (strcmp(role, "system") == 0) {
+        chars += estimate_content_chars(pi_json_object_get(message, "content"));
+        const pi_json *sections = pi_json_object_get(message, "sections");
+        if (sections != NULL && sections->type == PI_JSON_OBJECT) {
+            for (size_t i = 0; i < sections->u.object.count; ++i) {
+                const pi_json *value = sections->u.object.pairs[i].value;
+                if (value != NULL && value->type == PI_JSON_STRING) chars += value->u.string.len;
+            }
+        }
+        const pi_json *tools_added = pi_json_object_get(message, "toolsAdded");
+        if (tools_added != NULL) {
+            char *json = pi_json_dump(tools_added, 0, NULL);
+            if (json != NULL) {
+                chars += strlen(json);
+                free(json);
+            }
+        }
+    } else if (strcmp(role, "user") == 0 || strcmp(role, "custom") == 0 ||
+               strcmp(role, "toolResult") == 0) {
+        chars += estimate_content_chars(pi_json_object_get(message, "content"));
+    } else if (strcmp(role, "assistant") == 0) {
+        const pi_json *content = pi_json_object_get(message, "content");
+        if (content != NULL && content->type == PI_JSON_ARRAY) {
+            for (size_t i = 0; i < content->u.array.count; ++i) {
+                const pi_json *block = content->u.array.items[i];
+                const char *type = pi_json_value_string(block, "type", "");
+                if (strcmp(type, "text") == 0) {
+                    const pi_json *value = pi_json_object_get(block, "text");
+                    if (value != NULL && value->type == PI_JSON_STRING) chars += value->u.string.len;
+                } else if (strcmp(type, "thinking") == 0) {
+                    const pi_json *value = pi_json_object_get(block, "thinking");
+                    if (value != NULL && value->type == PI_JSON_STRING) chars += value->u.string.len;
+                } else if (strcmp(type, "toolCall") == 0) {
+                    const pi_json *name = pi_json_object_get(block, "name");
+                    if (name != NULL && name->type == PI_JSON_STRING) chars += name->u.string.len;
+                    const pi_json *arguments = pi_json_object_get(block, "arguments");
+                    if (arguments != NULL) {
+                        if (arguments->type == PI_JSON_STRING) {
+                            chars += arguments->u.string.len;
+                        } else {
+                            char *json = pi_json_dump(arguments, 0, NULL);
+                            if (json != NULL) {
+                                chars += strlen(json);
+                                free(json);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (strcmp(role, "bashExecution") == 0) {
+        if (pi_json_value_bool(message, "excludeFromContext", 0)) return 0;
+        const pi_json *command = pi_json_object_get(message, "command");
+        const pi_json *output = pi_json_object_get(message, "output");
+        if (command != NULL && command->type == PI_JSON_STRING) chars += command->u.string.len;
+        if (output != NULL && output->type == PI_JSON_STRING) chars += output->u.string.len;
+    } else if (strcmp(role, "branchSummary") == 0 || strcmp(role, "compactionSummary") == 0) {
+        const pi_json *summary = pi_json_object_get(message, "summary");
+        if (summary != NULL && summary->type == PI_JSON_STRING) chars += summary->u.string.len;
+    }
+    return (long long)((chars + 3) / 4);
+}
+
 static long long estimate_context_tokens(pi_ca_runtime_t *runtime) {
-    char *text = estimate_context_text(runtime);
-    long long tokens = text[0] == '\0' ? 0 : (long long)pi_token_estimate(text, strlen(text));
-    free(text);
+    pi_json *messages = pi_ca_session_context_messages(runtime->session);
+    long long usage_tokens = 0;
+    size_t usage_index = SIZE_MAX;
+    if (messages != NULL && messages->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < messages->u.array.count; ++i) {
+            const pi_json *message = messages->u.array.items[i];
+            if (message == NULL || strcmp(pi_json_value_string(message, "role", ""), "assistant") != 0) continue;
+            const char *stop = pi_json_value_string(message, "stopReason", "");
+            if (strcmp(stop, "aborted") == 0 || strcmp(stop, "error") == 0) continue;
+            const pi_json *usage = pi_json_object_get(message, "usage");
+            if (usage == NULL || usage->type != PI_JSON_OBJECT) continue;
+            long long total = pi_json_value_int(usage, "totalTokens", 0);
+            if (total <= 0) {
+                total = pi_json_value_int(usage, "input", 0) + pi_json_value_int(usage, "output", 0) +
+                        pi_json_value_int(usage, "cacheRead", 0) + pi_json_value_int(usage, "cacheWrite", 0);
+            }
+            if (total > 0) {
+                usage_tokens = total;
+                usage_index = i;
+            }
+        }
+    }
+    long long tokens = 0;
+    if (messages != NULL && messages->type == PI_JSON_ARRAY) {
+        size_t start = usage_index == SIZE_MAX ? 0 : usage_index + 1;
+        tokens = usage_index == SIZE_MAX ? 0 : usage_tokens;
+        for (size_t i = start; i < messages->u.array.count; ++i) {
+            tokens += estimate_message_tokens(messages->u.array.items[i]);
+        }
+    }
+    pi_json_free(messages);
     return tokens;
 }
 
@@ -1857,7 +1969,26 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             }
         } else if (strcmp(type, "get_state") == 0) {
             data = pi_json_new_object();
-            if (runtime->model != NULL) pi_json_object_set(data, "model", pi_ai_model_to_json(runtime->model));
+            if (runtime->model != NULL) {
+                pi_json_object_set(data, "model", pi_ai_model_to_json(runtime->model));
+            } else {
+                pi_json *unknown = pi_json_new_object();
+                pi_json_object_set_cstr(unknown, "name", "unknown");
+                pi_json_object_set_cstr(unknown, "api", "unknown");
+                pi_json_object_set_cstr(unknown, "provider", "unknown");
+                pi_json_object_set_cstr(unknown, "baseUrl", "");
+                pi_json_object_set_bool(unknown, "reasoning", 0);
+                pi_json_object_set(unknown, "input", pi_json_new_array());
+                pi_json *cost = pi_json_new_object();
+                pi_json_object_set_double(cost, "input", 0);
+                pi_json_object_set_double(cost, "output", 0);
+                pi_json_object_set_double(cost, "cacheRead", 0);
+                pi_json_object_set_double(cost, "cacheWrite", 0);
+                pi_json_object_set(unknown, "cost", cost);
+                pi_json_object_set_int(unknown, "contextWindow", 0);
+                pi_json_object_set_int(unknown, "maxTokens", 0);
+                pi_json_object_set(data, "model", unknown);
+            }
             pi_json_object_set_cstr(data, "thinkingLevel", runtime->thinking_level != NULL ? runtime->thinking_level : "off");
             pi_json_object_set_bool(data, "isStreaming", runtime->rpc_worker_active || (runtime->agent != NULL && pi_agent_is_streaming(runtime->agent)));
             pi_json_object_set_bool(data, "isCompacting", 0);
@@ -1868,7 +1999,15 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             pi_json_object_set_cstr(data, "sessionId", pi_ca_session_id(runtime->session));
             if (pi_ca_session_name(runtime->session)[0] != '\0') pi_json_object_set_cstr(data, "sessionName", pi_ca_session_name(runtime->session));
             pi_json_object_set_bool(data, "autoCompactionEnabled", runtime->auto_compaction);
-            pi_json_object_set_int(data, "messageCount", runtime->agent != NULL ? (long long)pi_agent_message_count(runtime->agent) : 0);
+            long long message_count = 0;
+            if (runtime->session != NULL) {
+                pi_json *session_messages = pi_ca_session_context_messages(runtime->session);
+                if (session_messages != NULL && session_messages->type == PI_JSON_ARRAY) {
+                    message_count = (long long)session_messages->u.array.count;
+                }
+                pi_json_free(session_messages);
+            }
+            pi_json_object_set_int(data, "messageCount", message_count);
             pi_json_object_set_int(data, "pendingMessageCount", runtime->agent != NULL ? (long long)pi_agent_pending_count(runtime->agent) : 0);
         } else if (strcmp(type, "get_messages") == 0) {
             data = pi_json_new_object();
@@ -1956,18 +2095,15 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             pi_json_object_set(data, "models", pi_ca_catalog_available_json_for(&runtime->catalog, runtime->options->api_key));
         } else if (strcmp(type, "set_thinking_level") == 0) {
             const char *level = pi_json_value_string(command, "level", NULL);
-            if (!valid_thinking_level(level)) { success = false; error = pi_strdup("Invalid thinking level"); }
-            else {
-                const char *effective = clamp_thinking_level(runtime->model, level);
-                if (runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0) {
-                    free(runtime->thinking_level);
-                    runtime->thinking_level = pi_strdup(effective);
-                    if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, effective);
-                    pi_ca_session_append_thinking_change(runtime->session, effective);
-                    pi_json *ev = pi_json_new_object();
-                    pi_json_object_set_cstr(ev, "level", effective);
-                    pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
-                }
+            const char *effective = clamp_thinking_level(runtime->model, level);
+            if (runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0) {
+                free(runtime->thinking_level);
+                runtime->thinking_level = pi_strdup(effective);
+                if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, effective);
+                pi_ca_session_append_thinking_change(runtime->session, effective);
+                pi_json *ev = pi_json_new_object();
+                pi_json_object_set_cstr(ev, "level", effective);
+                pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
             }
         } else if (strcmp(type, "cycle_thinking_level") == 0) {
             const char *levels[8];
@@ -1999,9 +2135,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
         } else if (strcmp(type, "set_steering_mode") == 0 || strcmp(type, "set_follow_up_mode") == 0) {
             const char *mode = pi_json_value_string(command, "mode", NULL);
             bool steering = strcmp(type, "set_steering_mode") == 0;
-            if (mode == NULL || (strcmp(mode, "all") != 0 && strcmp(mode, "one-at-a-time") != 0)) {
-                success = false; error = pi_strdup("Invalid queue mode");
-            } else {
+            if (mode != NULL && (strcmp(mode, "all") == 0 || strcmp(mode, "one-at-a-time") == 0)) {
                 char **target = steering ? &runtime->steering_mode : &runtime->follow_up_mode;
                 free(*target);
                 *target = pi_strdup(mode);
@@ -2060,6 +2194,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 pi_json_object_set_int(message, "timestamp", (long long)pi_now_ms());
                 pi_ca_session_append_message(runtime->session, message);
                 pi_json_free(message);
+                runtime_sync_agent_messages(runtime);
                 if (tool_result.details != NULL) {
                     const char *full_err = pi_json_value_string(structured, "full_output_error", NULL);
                     if (full_err != NULL) pi_json_object_set_cstr(data, "fullOutputError", full_err);
@@ -2299,7 +2434,6 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             }
             pi_json_free(context);
             if (text != NULL) pi_json_object_set_cstr(data, "text", text);
-            else pi_json_object_set(data, "text", pi_json_new_null());
             free(text);
         } else if (strcmp(type, "set_session_name") == 0) {
             const char *raw_name = pi_json_value_string(command, "name", "");
@@ -2317,6 +2451,19 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
         } else if (strcmp(type, "get_commands") == 0) {
             data = pi_json_new_object();
             pi_json *commands = pi_json_new_array();
+            if (!runtime->options->no_mcp && resource_has_extension(&runtime->resources, "builtin:mcp")) {
+                pi_json *entry = pi_json_new_object();
+                pi_json_object_set_cstr(entry, "name", "mcp");
+                pi_json_object_set_cstr(entry, "description", "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure");
+                pi_json_object_set_cstr(entry, "source", "extension");
+                pi_json *info = pi_json_new_object();
+                pi_json_object_set_cstr(info, "path", "builtin:mcp");
+                pi_json_object_set_cstr(info, "source", "builtin");
+                pi_json_object_set_cstr(info, "scope", "temporary");
+                pi_json_object_set_cstr(info, "origin", "top-level");
+                pi_json_object_set(entry, "sourceInfo", info);
+                pi_json_array_push(commands, entry);
+            }
             for (size_t i = 0; i < runtime->resources.template_count; ++i) {
                 const pi_ca_prompt_template_t *tpl = &runtime->resources.templates[i];
                 pi_json *entry = pi_json_new_object();

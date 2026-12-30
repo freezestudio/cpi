@@ -1821,6 +1821,35 @@ static char *trim_base_url(const char *url) {
     return pi_strndup(url, len);
 }
 
+static char *expand_base_url_env(const char *url, char **missing_env) {
+    if (missing_env != NULL) *missing_env = NULL;
+    pi_buf_t out;
+    pi_buf_init(&out);
+    size_t i = 0;
+    while (url[i] != '\0') {
+        if (url[i] == '{') {
+            const char *end = strchr(url + i + 1, '}');
+            if (end != NULL) {
+                char *name = pi_strndup(url + i + 1, (size_t)(end - (url + i + 1)));
+                const char *value = getenv(name);
+                if (value == NULL || value[0] == '\0') {
+                    if (missing_env != NULL) *missing_env = name;
+                    else free(name);
+                    pi_buf_free(&out);
+                    return NULL;
+                }
+                pi_buf_append(&out, value);
+                free(name);
+                i = (size_t)(end - url) + 1;
+                continue;
+            }
+        }
+        pi_buf_append_char(&out, url[i]);
+        i++;
+    }
+    return pi_buf_steal(&out);
+}
+
 static char *extract_error_message(const char *body, size_t len) {
     char *error = NULL;
     pi_json *parsed = pi_json_parse(body, len, &error);
@@ -1922,7 +1951,21 @@ int pi_ai_complete(const pi_ai_model_t *model, const pi_ai_request_t *request,
         response->stop_reason = pi_strdup("error");
         return -1;
     }
-    char *trimmed = trim_base_url(base);
+    char *missing_env = NULL;
+    char *expanded_base = expand_base_url_env(base, &missing_env);
+    if (expanded_base == NULL) {
+        response->error_message = pi_asprintf("Missing environment variable: %s",
+                                               missing_env != NULL ? missing_env : "unknown");
+        free(missing_env);
+        free(api_key);
+        free(body);
+        free(response->stop_reason);
+        response->stop_reason = pi_strdup("error");
+        return -1;
+    }
+    free(missing_env);
+    char *trimmed = trim_base_url(expanded_base);
+    free(expanded_base);
     char *url = NULL;
     const char *api = model->api;
     if (strcmp(api, "anthropic-messages") == 0) {

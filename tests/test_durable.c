@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
@@ -13,7 +14,7 @@ static void on_commit(const pi_json *commit, void *user) {
 }
 
 int main(void) {
-    char temp[] = "/tmp/opencode/pi-durable-XXXXXX";
+    char temp[] = "/tmp/pi-durable-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
     pi_durable_t *d = pi_durable_open(temp);
     CHECK(d != NULL && !pi_durable_is_read_only(d), "open durable");

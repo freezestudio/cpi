@@ -205,6 +205,7 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
         json.dumps({"id": "5", "type": "bash", "command": "printf rpc-bash"}),
         json.dumps({"id": "6", "type": "get_session_stats"}),
         json.dumps({"id": "7", "type": "get_commands"}),
+        json.dumps({"id": "8", "type": "get_state"}),
         "not json",
     ]) + "\n"
     result = run(["--mode", "rpc", "--no-session", "--provider", "myapi", "--model", "mymodel"], env, input_text=commands)
@@ -222,7 +223,11 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     check("rpc entries", responses.get("4", {}).get("success") is True and "entries" in responses["4"]["data"], str(responses.get("4")))
     check("rpc bash", responses.get("5", {}).get("success") is True and responses["5"]["data"]["output"] == "rpc-bash", str(responses.get("5")))
     check("rpc stats", responses.get("6", {}).get("success") is True and "contextUsage" in responses["6"]["data"], str(responses.get("6")))
+    expected_tokens = (len("printf rpc-bash") + len("rpc-bash") + 3) // 4
+    stats = responses.get("6", {}).get("data", {})
+    check("rpc stats tokens", stats.get("totalMessages") == 1 and stats.get("contextUsage", {}).get("tokens") == expected_tokens, str(stats))
     check("rpc commands", responses.get("7", {}).get("success") is True, str(responses.get("7")))
+    check("rpc state message count", responses.get("8", {}).get("data", {}).get("messageCount") == 1, str(responses.get("8")))
     check("rpc parse error", any(r.get("command") == "parse" and r.get("success") is False for r in records), str(records[-1] if records else ""))
 
     result = run(["--mode", "rpc", "--no-session", "--provider", "myapi", "--model", "mymodel"], env,

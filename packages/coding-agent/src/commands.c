@@ -58,6 +58,75 @@ static bool package_matches(const pi_json *entry, const char *source) {
     return false;
 }
 
+static void print_package_help(const char *command) {
+    if (strcmp(command, "install") == 0) {
+        printf("Usage:\n"
+               "  pi install <source> [-l] [--approve|--no-approve]\n\n"
+               "Install a package and add it to settings.\n\n"
+               "Options:\n"
+               "  -l, --local       Install project-locally (.pi/settings.json)\n"
+               "  -a, --approve     Trust project-local files for this command\n"
+               "  -na, --no-approve Ignore project-local files for this command\n\n"
+               "Examples:\n"
+               "  pi install npm:@foo/bar\n"
+               "  pi install git:github.com/user/repo\n"
+               "  pi install git:git@github.com:user/repo\n"
+               "  pi install https://github.com/user/repo\n"
+               "  pi install ssh://git@github.com/user/repo\n"
+               "  pi install ./local/path\n\n");
+    } else if (strcmp(command, "remove") == 0 || strcmp(command, "uninstall") == 0) {
+        printf("Usage:\n"
+               "  pi remove <source> [-l] [--approve|--no-approve]\n\n"
+               "Remove a package and its source from settings.\n"
+               "Alias: pi uninstall <source> [-l]\n\n"
+               "Options:\n"
+               "  -l, --local       Remove from project settings (.pi/settings.json)\n"
+               "  -a, --approve     Trust project-local files for this command\n"
+               "  -na, --no-approve Ignore project-local files for this command\n\n"
+               "Examples:\n"
+               "  pi remove npm:@foo/bar\n"
+               "  pi uninstall npm:@foo/bar\n\n");
+    } else if (strcmp(command, "update") == 0) {
+        printf("Usage:\n"
+               "  pi update [source|self|pi] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force]\n\n"
+               "Update pi, installed packages, or model catalogs.\n\n"
+               "Options:\n"
+               "  --self                  Update pi only (default when no target is given)\n"
+               "  --extensions            Update installed packages only\n"
+               "  --models                Refresh model catalogs only\n"
+               "  --all                   Update pi and installed packages\n"
+               "  --extension <source>    Update one package only\n"
+               "  -a, --approve           Trust project-local files for this command\n"
+               "  -na, --no-approve       Ignore project-local files for this command\n"
+               "  --force                 Reinstall pi even if the current version is latest\n\n"
+               "Short forms:\n"
+               "  pi update                Update pi only\n"
+               "  pi update --all          Update pi and all extensions\n"
+               "  pi update --models       Refresh model catalogs only\n"
+               "  pi update <source>       Update one package\n"
+               "  pi update pi             Update pi only (self works as alias to pi)\n\n");
+    } else if (strcmp(command, "list") == 0) {
+        printf("Usage:\n"
+               "  pi list [--approve|--no-approve]\n\n"
+               "List installed packages from user and project settings.\n\n"
+               "Options:\n"
+               "  -a, --approve      Trust project-local files for this command\n"
+               "  -na, --no-approve  Ignore project-local files for this command\n\n");
+    } else if (strcmp(command, "config") == 0) {
+        printf("Usage:\n"
+               "  pi config [-l] [--approve|--no-approve]\n\n"
+               "Open the resource configuration TUI to enable or disable package resources.\n"
+               "Without -l, starts in global settings (~/.pi/agent/settings.json).\n"
+               "Press Tab in the TUI to switch between global and project-local modes.\n\n"
+               "Options:\n"
+               "  -l, --local       Edit project overrides (.pi/settings.json)\n"
+               "  -a, --approve     Trust project-local files for this command with -l\n"
+               "  -na, --no-approve Ignore project-local files for this command with -l\n\n");
+    } else {
+        printf("Usage: pi %s [options]\n", command);
+    }
+}
+
 static int package_command(const pi_ca_cli_options_t *options, int argc, char **argv, int start) {
     const char *command = argv[start];
     bool local = false;
@@ -67,9 +136,12 @@ static int package_command(const pi_ca_cli_options_t *options, int argc, char **
         if (strcmp(argv[i], "--local") == 0 || strcmp(argv[i], "-l") == 0) { local = true; continue; }
         if (strcmp(argv[i], "--offline") == 0 || strcmp(argv[i], "--force") == 0 ||
             strcmp(argv[i], "--extensions") == 0 || strcmp(argv[i], "--models") == 0 ||
-            strcmp(argv[i], "--all") == 0 || strcmp(argv[i], "--self") == 0) continue;
+            strcmp(argv[i], "--all") == 0 || strcmp(argv[i], "--self") == 0 ||
+            strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--approve") == 0 ||
+            strcmp(argv[i], "-na") == 0 || strcmp(argv[i], "--no-approve") == 0) continue;
+        if (strcmp(argv[i], "--extension") == 0 && i + 1 < argc) { i++; continue; }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: pi %s [options]\n", command);
+            print_package_help(command);
             pi_strlist_free(&positional);
             return 0;
         }

@@ -32,6 +32,8 @@ typedef struct pi_ai_model {
     pi_json *headers;
     pi_json *thinking_level_map;
     pi_json *compat;
+    pi_json *input_limits;
+    char *type;
 } pi_ai_model_t;
 
 typedef struct pi_ai_model_list {

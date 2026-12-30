@@ -24,6 +24,10 @@ option(PI_BUILD_TESTS "Build tests" "${BUILD_TESTING}")
 option(PI_ENABLE_SANITIZERS "Enable sanitizers in Debug builds" OFF)
 option(PI_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 
+if(APPLE)
+  add_compile_definitions(_DARWIN_C_SOURCE=1)
+endif()
+
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wundef)
   if(PI_WARNINGS_AS_ERRORS)
@@ -59,6 +63,7 @@ target_link_libraries(pi_telemetry PUBLIC pi_base m)
 
 add_library(pi_ai STATIC
   packages/ai/src/models.c
+  packages/ai/src/models_generated.c
   packages/ai/src/providers.c
 )
 target_link_libraries(pi_ai PUBLIC pi_base m)

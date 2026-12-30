@@ -1,6 +1,9 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "coding_agent.h"
 
@@ -878,7 +881,11 @@ char *pi_ca_session_continue_path(const char *cwd, const char *agent_dir, const 
             }
             struct stat st;
             if (stat(path, &st) == 0) {
+#if defined(__APPLE__)
+                long long mtime = (long long)st.st_mtime * 1000LL + (long long)st.st_mtimespec.tv_nsec / 1000000LL;
+#else
                 long long mtime = (long long)st.st_mtime * 1000LL + (long long)st.st_mtim.tv_nsec / 1000000LL;
+#endif
                 if (mtime > best_time) {
                     best_time = mtime;
                     free(best);

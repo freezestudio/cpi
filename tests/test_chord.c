@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
@@ -40,7 +41,7 @@ static int on_watch(long long version, const char *path, const pi_json *value, v
 }
 
 int main(void) {
-    char temp[] = "/tmp/opencode/pi-chord-XXXXXX";
+    char temp[] = "/tmp/pi-chord-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
     char *path = pi_path_join(temp, "store.json");
     pi_chord_store_t *store = pi_chord_store_open(path);
