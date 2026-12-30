@@ -40,9 +40,8 @@ pi_base
 `pi_coding_agent` integrates all packages behind the `pi` command. The `pith`
 executable is a compatibility alias sharing the same entry point.
 
-Legacy `pith_*` headers under `include/pith/` and the `pith-core` target are
-kept as a source-compatible bridge for earlier C callers; new code should use
-the `pi/*` APIs.
+The former `pith` C API is removed so there is one implementation and one
+public namespace. The `pith` executable remains as a command alias only.
 
 ## Design rules
 

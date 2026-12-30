@@ -67,3 +67,12 @@
   settings/clamping.
 - Additional auth check metadata, OpenAI Responses parsing tests, and broader
   MCP/HTTP/concurrency test coverage.
+
+### Architecture cleanup
+
+- Removed the legacy `pith` C API, `compat/` sources, `include/pith/` headers,
+  and the `pith-core` target. The `pith` executable remains as a CLI alias.
+- Removed empty per-package `include` directories. Public headers use the
+  single `include/pi/` tree; package-private headers stay beside their sources.
+- Installed all static libraries with a CMake package export (`pi::` targets
+  and `pi-config.cmake`).

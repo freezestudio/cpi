@@ -21,7 +21,7 @@ ctest --test-dir build --output-on-failure
 Artifacts:
 
 - `build/pi` — main CLI
-- `build/pith` — compatibility alias with identical behavior
+- `build/pith` — command alias for the same CLI binary
 - `build/pi-env` — remote execution environment daemon (`pi-env serve --token <hex>`, `pi-env paths`)
 
 ## Build options

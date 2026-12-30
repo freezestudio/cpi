@@ -17,6 +17,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(CTest)
+include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 
 option(PI_BUILD_TESTS "Build tests" "${BUILD_TESTING}")
@@ -45,7 +46,10 @@ add_library(pi_base STATIC
   packages/base/src/process.c
   packages/base/src/http.c
 )
-target_include_directories(pi_base PUBLIC include)
+target_include_directories(pi_base PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
 
 add_library(pi_schema STATIC packages/schema/src/schema.c)
 target_link_libraries(pi_schema PUBLIC pi_base m)
@@ -106,24 +110,6 @@ target_link_libraries(pi PRIVATE pi_coding_agent)
 add_executable(pith packages/coding-agent/src/cli_entry.c)
 target_link_libraries(pith PRIVATE pi_coding_agent)
 
-add_library(pith_base_json ALIAS pi_base)
-
-add_library(pith-core STATIC
-  compat/src/pith.c
-  compat/src/pith_agent.c
-  compat/src/pith_config.c
-  compat/src/pith_fuzzy.c
-  compat/src/pith_mcp.c
-  compat/src/pith_platform.c
-  compat/src/pith_plugin.c
-  compat/src/pith_provider.c
-  compat/src/pith_session.c
-  compat/src/pith_tool.c
-  compat/src/pith_util.c
-)
-target_include_directories(pith-core PUBLIC include)
-target_link_libraries(pith-core PUBLIC pi_base pi_tui m)
-
 if(PI_BUILD_TESTS)
   enable_testing()
 
@@ -169,7 +155,29 @@ if(PI_BUILD_TESTS)
   endif()
 endif()
 
+set(PI_LIBRARY_TARGETS
+  pi_base pi_schema pi_telemetry pi_ai pi_agent pi_mcp pi_tui
+  pi_codemode pi_durable pi_env pi_chord pi_evals pi_coding_agent
+)
+
+install(TARGETS ${PI_LIBRARY_TARGETS}
+  EXPORT piTargets
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
 install(TARGETS pi pith pi-env RUNTIME DESTINATION bin)
+install(EXPORT piTargets
+  FILE pi-targets.cmake
+  NAMESPACE pi::
+  DESTINATION lib/cmake/pi
+)
+configure_package_config_file(
+  cmake/pi-config.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/pi-config.cmake"
+  INSTALL_DESTINATION lib/cmake/pi
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/pi-config.cmake" DESTINATION lib/cmake/pi)
 install(DIRECTORY include/pi DESTINATION include)
 
 message(STATUS "Building pi ${PROJECT_VERSION} with ${CMAKE_C_COMPILER}")

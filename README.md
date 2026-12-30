@@ -64,8 +64,13 @@ Every other package in the Pi monorepo is represented under `packages/`.
 ```
 
 Each package compiles to its own `pi_<name>` static library. `pi_coding_agent`
-links the libraries and is consumed by the `pi` and `pith` executables. The
-`pi-env` executable implements the remote environment daemon and path helper.
+links the libraries and is consumed by the `pi` executable; `pith` is built from
+the same entry point as a command-name alias. The `pi-env` executable
+implements the remote environment daemon and path helper.
+
+All public headers live in the single `include/pi/` tree; implementations and
+package-private headers live under `packages/<package>/src/`. See
+[architecture notes](docs/architecture.md) for the layout rationale.
 
 ## Build and test
 
@@ -129,6 +134,7 @@ PITH_BASE_URL=http://127.0.0.1:8080/v1 \
 - [Build guide](BUILDING.md)
 - [CLI reference](docs/cli.md)
 - [Package guide](docs/packages.md)
+- [Architecture notes](docs/architecture.md)
 - [C API reference](docs/api.md)
 - [Pi alignment notes](docs/pi-alignment.md)
 - [Contributing guide](CONTRIBUTING.md)
