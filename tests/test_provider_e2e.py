@@ -310,8 +310,19 @@ def main():
             )
             run(
                 cwd_args + ["--session", str(source_path), "@relative.txt"],
-                openai_env, 0, expect_out="mock response: stdin\nfrom-a",
+                openai_env, 0, expect_out="mock response: stdinfrom-a",
                 cwd=str(project_b), input_text="stdin",
+            )
+            # An explicit session wins over continuation/resume flags, as in Pi.
+            # Otherwise these combinations could select a different project's
+            # newest session and read @relative.txt from project-b.
+            run(
+                cwd_args + ["--session", str(source_path), "--continue", "@relative.txt"],
+                openai_env, 0, expect_out="mock response: from-a", cwd=str(project_b),
+            )
+            run(
+                cwd_args + ["--session", str(source_path), "--resume", "@relative.txt"],
+                openai_env, 0, expect_out="mock response: from-a", cwd=str(project_b),
             )
             run(
                 cwd_args + ["--fork", str(source_path), "--session-id", "cwd_fork",
@@ -326,6 +337,102 @@ def main():
             fork_header = json.loads(fork_path.read_text(encoding="utf-8").splitlines()[0])
             if fork_header.get("cwd") != str(project_b):
                 failures.append("fork did not use the target cwd: %r" % fork_header)
+
+        # Relative agent/session directories stay anchored to the invocation
+        # cwd, even when --cwd or a restored session changes the process cwd.
+        with tempfile.TemporaryDirectory(prefix="pith-relative-dir-test-") as root:
+            root_path = Path(root)
+            launch = root_path / "launch"
+            target = root_path / "target"
+            launch.mkdir()
+            target.mkdir()
+            (target / "relative.txt").write_text("file", encoding="utf-8")
+            relative_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--session-dir", "sessions",
+            ]
+            run(
+                relative_args + ["--cwd", "../target", "--session-id",
+                                 "relative_cwd", "create"],
+                openai_env, 0, expect_out="mock response: create", cwd=str(launch),
+            )
+            relative_files = list((launch / "sessions").glob("*.jsonl"))
+            if len(relative_files) != 1:
+                failures.append("relative --session-dir was not anchored at invocation cwd")
+            else:
+                # The restored session uses target's cwd; stdin, @file, and the
+                # ordinary prompt are joined without an added newline.
+                run(
+                    relative_args + ["--session", "relative_cwd", "@relative.txt",
+                                     "prompt"],
+                    openai_env, 0, expect_out="mock response: infileprompt",
+                    cwd=str(launch), input_text="in",
+                )
+
+            run(
+                ["--provider", "openai", "--model", "test-model",
+                 "--agent-dir", "agent", "--cwd", "../target",
+                 "--session-id", "agent_cwd", "agent prompt"],
+                openai_env, 0, expect_out="mock response: agent prompt", cwd=str(launch),
+            )
+            agent_files = list((launch / "agent").rglob("*.jsonl"))
+            if len(agent_files) != 1:
+                failures.append("relative --agent-dir was not anchored at invocation cwd")
+            if (target / "agent").exists():
+                failures.append("--agent-dir was incorrectly resolved after --cwd")
+
+        # --continue chooses by mtime, then filters custom-directory sessions by
+        # the target cwd. The lexicographically newest file is not necessarily
+        # the newest session, and another project's newer file must be ignored.
+        with tempfile.TemporaryDirectory(prefix="pith-recent-test-") as root:
+            root_path = Path(root)
+            project_a = root_path / "project-a"
+            project_b = root_path / "project-b"
+            recent_session_dir = root_path / "sessions"
+            project_a.mkdir()
+            project_b.mkdir()
+            recent_args = [
+                "--provider", "openai", "--model", "test-model",
+                "--session-dir", str(recent_session_dir),
+            ]
+            for session_id, prompt, project in (
+                ("old", "old prompt", project_a),
+                ("new", "new prompt", project_a),
+                ("other", "other prompt", project_b),
+            ):
+                run(
+                    recent_args + ["--session-id", session_id, prompt],
+                    openai_env, 0, expect_out="mock response: " + prompt,
+                    cwd=str(project),
+                )
+
+            def path_for_id(session_id):
+                for path in recent_session_dir.glob("*.jsonl"):
+                    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+                    if header.get("id") == session_id:
+                        return path
+                return None
+
+            old_path = path_for_id("old")
+            new_path = path_for_id("new")
+            other_path = path_for_id("other")
+            if old_path is None or new_path is None or other_path is None:
+                failures.append("could not locate sessions for recent-selection test")
+            else:
+                os.utime(old_path, (300, 300))
+                os.utime(new_path, (200, 200))
+                os.utime(other_path, (400, 400))
+                proc = run(
+                    recent_args + ["--continue", "continued"],
+                    openai_env, 0, expect_out="mock response: continued",
+                    cwd=str(project_a),
+                )
+                if proc.returncode == 0:
+                    messages = requests_seen[-1][1].get("messages", [])
+                    contents = [m.get("content") for m in messages]
+                    if ("old prompt" not in contents or "new prompt" in contents or
+                            "other prompt" in contents):
+                        failures.append("--continue did not select newest matching cwd session: %r" % contents)
 
         # Anthropic-compatible endpoint and x-api-key header.
         run(

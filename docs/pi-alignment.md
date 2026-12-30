@@ -12,10 +12,11 @@ MCP/plugins, and the TUI remain outside this phase.
 
 | Area | Pi behavior | C implementation |
 | --- | --- | --- |
-| Prompt arguments | Positional text is the prompt; `@file` reads a file and redirected stdin can supply text | Implemented |
+| Prompt arguments | Positional text is the prompt; `@file` reads a file and redirected stdin can supply text | Initial text is implemented: redirected stdin, raw text `@file` content, and the prompt are joined without an added newline. Image inputs and Pi's `<file name="...">` wrapping are not implemented |
 | One-shot output | `--print` runs non-interactive agent mode | Implemented; a positional prompt without a provider exits with a configuration error. The public C API retains its legacy placeholder for compatibility |
 | Output modes | `--mode text`, `--mode json`, and `--mode rpc` are parsed by Pi | `text` and `json` are accepted with the C CLI's simplified output; `rpc` reports that it is unavailable |
-| Session continuation | `--continue` resumes the newest session for the current directory | Implemented; creates a session if the directory is empty and keeps the current directory |
+| Directory resolution | Relative agent/session directories are anchored to the invocation cwd | Resolved before `--cwd` or a restored session changes cwd |
+| Session continuation | `--continue` resumes the newest session for the current directory | Implemented; selects by descending file mtime, filters custom directories by header cwd, creates a session if none exists, and keeps the target directory |
 | Session selection | `--resume`, `--session`, `--session-id`, `--name` | `--resume` falls back to newest-session continuation because the picker is unavailable; restored sessions use their recorded `cwd` |
 | Forking | `--fork` copies the active branch into the target directory | Implemented, including `parentSession` metadata and target-`cwd` handling |
 | Storage | Append-only JSONL v3 entries linked by `id`/`parentId` | Implemented with active-branch reconstruction, escaped JSON strings, session headers, and `session_info` entries |
@@ -35,6 +36,9 @@ JSON objects rather than parsing JSON with substring searches.
   complete RPC/event protocol, and `--mode rpc` is unavailable.
 - Some Pi compatibility flags (approval, offline, `--no-mcp`, and context-file
   controls) are accepted as no-ops.
+- Text `@file` content is substituted raw instead of being wrapped in Pi's
+  `<file name="...">...</file>` form. Image `@file` inputs and complete handling
+  of additional initial messages/context projection are not implemented.
 - The interactive cross-project session fork/missing-cwd prompts are not implemented.
 
 These limitations are explicit rather than silently presenting the C core as a

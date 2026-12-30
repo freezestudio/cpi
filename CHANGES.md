@@ -16,6 +16,15 @@ This document tracks changes made during the C port of pith.
   new turn and save new sessions after provider execution.
 - **Persistence tests**: Added round-trip coverage for escaping, save/load, and
   forks; provider-backed CLI tests now exercise `--print` as one-shot mode.
+- **Session selection audit**: Explicit `--session` now takes precedence over
+  `--continue` and `--resume`, matching Pi 1.12.0. `--continue` selects by
+  descending file mtime and, for a custom session directory, filters by the
+  session header's cwd. End-to-end tests cover these combinations and
+  restored-session cwd handling.
+- **CLI boundary handling**: Relative agent/session directories are anchored to
+  the invocation cwd before `--cwd` or a restored session changes cwd. Redirected
+  stdin, text `@file` content, and the initial prompt are concatenated without
+  inserting an extra newline; forks continue to use the target cwd.
 
 ### Compatibility notes
 

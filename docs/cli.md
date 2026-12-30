@@ -57,7 +57,9 @@ Legacy raw-string arguments remain available for applicable tools. Direct tool c
 
 The multi-character aliases `-nt`, `-nbt`, and `-xt` are normalized to their long options. `-xt` still requires a list argument. The old short `-c` cwd spelling is not retained because Pi assigns it to `--continue`; use `--cwd` for that setting.
 
-Session-option constraints match the Pi CLI: `--fork` cannot be combined with `--session`, `--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined with `--session`, `--continue`, or `--resume`. These checks happen before provider execution. Direct `tool` commands remain separate from positional-prompt provider execution.
+Relative `--agent-dir` and `--session-dir` values, including values from the environment or settings file, are resolved against the invocation cwd before `--cwd` or a restored session changes the process cwd.
+
+Session-option constraints match the Pi CLI: `--fork` cannot be combined with `--session`, `--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined with `--session`, `--continue`, or `--resume`. An explicit `--session` takes precedence over `--continue` and `--resume`, matching Pi. These checks happen before provider execution. Direct `tool` commands remain separate from positional-prompt provider execution.
 
 ## Sessions and Pi compatibility
 
@@ -65,7 +67,7 @@ Sessions are append-only JSONL files with a v3 session header and `id`/`parentId
 
 The CLI supports positional prompts, `--print`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--name`, `--session-dir`, and `--no-session`. New sessions are saved after agent turns; continued sessions restore the active conversation before the next request. Forking copies the source active path and records `parentSession` in the fork header.
 
-Working-directory behavior follows Pi's session rules: `--continue` uses the current directory, while `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the session's working directory. The interactive resume picker and cross-project fork confirmation are not implemented.
+Working-directory behavior follows Pi's session rules: `--continue` selects the newest matching session by file mtime, filtering custom session directories by the target cwd's header entry; `--resume`, `--session`, and an existing `--session-id` use the session's recorded `cwd`. A fork uses the target invocation's working directory and records that directory in its header. `@file` and redirected stdin are processed after this selection, so relative paths resolve in the selected working directory. Redirected stdin, text `@file` content, and the initial prompt are concatenated without an inserted newline or other delimiter. The interactive resume picker and cross-project fork confirmation are not implemented.
 
 This is not yet a complete Pi implementation: there is no interactive TUI/session picker, streaming tool-call loop, compaction/context-edit projection, full MCP transport, or Pi RPC/event protocol. The remaining differences are listed in [Pi alignment](pi-alignment.md).
 
