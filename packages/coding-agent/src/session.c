@@ -987,6 +987,7 @@ typedef struct session_list_item {
     char *id;
     char *name;
     char *cwd;
+    char *parent_session;
     char *first_message;
     long long modified;
     size_t message_count;
@@ -1051,6 +1052,9 @@ pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool
             item->id = pi_strdup(pi_ca_session_id(loaded));
             item->name = pi_strdup(pi_ca_session_name(loaded));
             item->cwd = pi_strdup(pi_ca_session_cwd(loaded));
+            const pi_json *header = pi_ca_session_header(loaded);
+            const char *parent = header != NULL ? pi_json_value_string(header, "parentSession", NULL) : NULL;
+            item->parent_session = parent != NULL && parent[0] != '\0' ? pi_strdup(parent) : NULL;
             item->modified = (long long)st.st_mtime * 1000LL;
             pi_json *messages = pi_ca_session_context_messages(loaded);
             item->message_count = messages->u.array.count;
@@ -1074,6 +1078,9 @@ pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool
         pi_json_object_set_cstr(object, "id", items[i].id);
         pi_json_object_set_cstr(object, "cwd", items[i].cwd);
         if (items[i].name != NULL && items[i].name[0] != '\0') pi_json_object_set_cstr(object, "name", items[i].name);
+        if (items[i].parent_session != NULL && items[i].parent_session[0] != '\0') {
+            pi_json_object_set_cstr(object, "parentSession", items[i].parent_session);
+        }
         if (items[i].first_message != NULL) pi_json_object_set_cstr(object, "firstMessage", items[i].first_message);
         pi_json_object_set_int(object, "messageCount", (long long)items[i].message_count);
         pi_json_object_set_int(object, "modified", items[i].modified);
@@ -1082,6 +1089,7 @@ pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool
         free(items[i].id);
         free(items[i].name);
         free(items[i].cwd);
+        free(items[i].parent_session);
         free(items[i].first_message);
     }
     free(items);

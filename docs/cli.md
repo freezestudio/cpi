@@ -186,11 +186,17 @@ enables all available models. The same scope can be configured through the
 provider/model IDs matched exactly.
 
 The `/resume` picker opens in the current folder; `Tab` switches to all
-projects and shows each session's cwd. Selecting a cross-project session
-reloads settings, context resources, tools, and MCP connections for that
-project. If the stored cwd no longer exists, the picker offers Continue in
-the current directory (asks again next time), Fork into the current directory
-with a new session ID, or Cancel.
+projects and shows each session's cwd. `Ctrl+S` cycles Threaded (parent/child
+order), Recent (modification time), and Relevance (fuzzy score, applied while
+searching). `Ctrl+N` shows named sessions only, `Ctrl+P` toggles the session
+file path, `Ctrl+R` renames the selected session, and `Ctrl+D` asks for
+confirmation before deleting it; the active session cannot be deleted.
+Searching matches the displayed name, first message, message count, and cwd
+(and the file path when it is shown). Selecting a cross-project session reloads
+settings, context resources, tools, and MCP connections for that project. If
+the stored cwd no longer exists, the picker offers Continue in the current
+directory (asks again next time), Fork into the current directory with a new
+session ID, or Cancel.
 
 Fullscreen mode enables Kitty keyboard reporting when supported and SGR mouse
 tracking. Modified keys such as Shift+Enter/Shift+Tab and Ctrl+Shift+P report

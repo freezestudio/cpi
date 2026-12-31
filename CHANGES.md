@@ -283,3 +283,20 @@
   `/reload`.
 - Added PTY coverage for custom keys, Kitty Super, suppressed defaults, and a
   session action with no default binding.
+
+### Session picker advanced operations
+
+- The `/resume` picker now defaults to threaded order using session
+  `parentSession` headers and indents forked children. `Ctrl+S` cycles
+  Threaded, Recent, and Relevance; Relevance sorts matches by fuzzy score
+  against the displayed name, first message, and cwd.
+- `Ctrl+N` restricts the list to named sessions and `Ctrl+P` toggles session
+  file path display. Search matches labels plus secondary text (first message,
+  message count, and cwd, plus the path when it is shown) and does not
+  descend into the stored file path detail.
+- `Ctrl+R` renames the selected session by appending a `session_info` entry.
+  `Ctrl+D` opens a Delete Session? confirmation, protects the active session,
+  and removes the file only after confirmation.
+- Added PTY coverage for path/named/sort notes, named-only filtering,
+  secondary-text search, rename persistence, delete confirmation/cancel, and
+  relevance ordering.

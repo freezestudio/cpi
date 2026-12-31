@@ -120,6 +120,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Fork / Cancel flow. Resuming a session from another project rebinds the
   runtime cwd and refreshes settings, resources, tools, MCP, session state,
   and UI-cached settings before applying the session.
+- The `/resume` picker offers threaded (parentSession), recent, and relevance
+  sorting, named-only filtering, a session path toggle, in-place rename,
+  and confirmation-guarded delete. Search covers the displayed label and
+  secondary text rather than the internal stored-path field.
 - Fullscreen mode enables Kitty keyboard protocol flags 7 and SGR mouse
   tracking. The parser consumes key releases and protocol responses, handles
   alternate/Unicode/modified keys (including Shift+Tab, Shift+Enter, Super and
@@ -166,8 +170,6 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - The scoped-model selector does not yet model per-model thinking-level pins,
   reorder entries, or show unavailable configured IDs; `--models`/glob
   matching remains cpi's simple matcher rather than Pi's minimatch resolver.
-- The session picker does not yet offer Pi's threaded/recent/relevance sort
-  modes, named-only filtering, path toggle, rename, or delete actions.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin

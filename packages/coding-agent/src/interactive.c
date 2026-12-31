@@ -923,8 +923,15 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_FORK,
     TUI_OVERLAY_TREE,
     TUI_OVERLAY_SEARCH,
-    TUI_OVERLAY_MISSING_CWD
+    TUI_OVERLAY_MISSING_CWD,
+    TUI_OVERLAY_CONFIRM_DELETE
 } tui_overlay_kind_t;
+
+typedef enum tui_session_sort {
+    TUI_SESSION_SORT_THREADED = 0,
+    TUI_SESSION_SORT_RECENT,
+    TUI_SESSION_SORT_RELEVANCE
+} tui_session_sort_t;
 
 typedef struct tui_overlay {
     tui_overlay_kind_t kind;
@@ -997,6 +1004,12 @@ typedef struct tui_ui {
     size_t search_cap;
     size_t search_selected;
     bool sessions_all;
+    bool sessions_show_path;
+    bool sessions_named_only;
+    tui_session_sort_t sessions_sort;
+    bool sessions_renaming;
+    char *sessions_rename_path;
+    char *sessions_delete_path;
     char *pending_session_path;
     tui_action_override_t keybindings[TUI_ACTION_COUNT];
     int autocomplete_max;
@@ -2368,6 +2381,10 @@ static void tui_overlay_clear(tui_ui_t *ui) {
         free(ui->pending_session_path);
         ui->pending_session_path = NULL;
     }
+    if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE) {
+        free(ui->sessions_delete_path);
+        ui->sessions_delete_path = NULL;
+    }
     for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
     free(ov->items);
     free(ov->filtered);
@@ -2408,18 +2425,25 @@ static char *tui_single_line(const char *text, size_t max_width) {
     return result;
 }
 
-static bool tui_item_matches(const tui_item_t *item, const char *query, bool label_only) {
+static bool tui_item_match_score(const tui_item_t *item, const char *query,
+                                 bool label_only, bool include_detail, double *score_out) {
+    if (score_out != NULL) *score_out = 0.0;
     if (query == NULL || query[0] == '\0') return true;
-    char *hay = label_only
-        ? pi_strdup(item->label != NULL ? item->label : "")
-        : pi_asprintf("%s %s %s", item->label != NULL ? item->label : "",
-                       item->secondary != NULL ? item->secondary : "",
-                       item->detail != NULL ? item->detail : "");
-    char *lower_hay = pi_str_lower(hay);
-    char *lower_query = pi_str_lower(query);
-    bool match = strstr(lower_hay, lower_query) != NULL || pi_fuzzy_match(lower_query, lower_hay).matches;
-    free(hay); free(lower_hay); free(lower_query);
-    return match;
+    const char *fields[3] = {item->label, item->secondary, include_detail ? item->detail : NULL};
+    int limit = label_only ? 1 : (include_detail ? 3 : 2);
+    bool found = false;
+    double best = 0.0;
+    for (int i = 0; i < limit; ++i) {
+        if (fields[i] == NULL || fields[i][0] == '\0') continue;
+        char *lower = pi_str_lower(fields[i]);
+        FuzzyMatch match = pi_fuzzy_match(query, lower);
+        free(lower);
+        if (!match.matches) continue;
+        if (!found || match.score < best) best = match.score;
+        found = true;
+    }
+    if (found && score_out != NULL) *score_out = best;
+    return found;
 }
 
 static void tui_overlay_refilter(tui_ui_t *ui, bool reset_selected) {
@@ -2427,11 +2451,30 @@ static void tui_overlay_refilter(tui_ui_t *ui, bool reset_selected) {
     free(ov->filtered);
     ov->filtered = ov->count > 0 ? pi_malloc(ov->count * sizeof(size_t)) : NULL;
     ov->filtered_count = 0;
+    bool label_only = ov->kind == TUI_OVERLAY_SETTINGS;
+    bool include_detail = ov->kind != TUI_OVERLAY_SETTINGS && ov->kind != TUI_OVERLAY_SESSIONS;
+    bool relevance = ov->kind == TUI_OVERLAY_SESSIONS && ui->sessions_sort == TUI_SESSION_SORT_RELEVANCE &&
+                     ov->filter != NULL && ov->filter[0] != '\0';
+    double *scores = relevance && ov->count > 0 ? pi_malloc(ov->count * sizeof(double)) : NULL;
     for (size_t i = 0; i < ov->count; ++i) {
-        bool label_only = ov->kind == TUI_OVERLAY_SETTINGS || ov->kind == TUI_OVERLAY_SESSIONS;
-        if (tui_item_matches(&ov->items[i], ov->filter, label_only)) {
+        double score = 0.0;
+        if (tui_item_match_score(&ov->items[i], ov->filter, label_only, include_detail, &score)) {
+            if (scores != NULL) scores[i] = score;
             ov->filtered[ov->filtered_count++] = i;
         }
+    }
+    if (scores != NULL) {
+        for (size_t i = 1; i < ov->filtered_count; ++i) {
+            size_t item = ov->filtered[i];
+            double score = scores[item];
+            size_t j = i;
+            while (j > 0 && scores[ov->filtered[j - 1]] > score) {
+                ov->filtered[j] = ov->filtered[j - 1];
+                j--;
+            }
+            ov->filtered[j] = item;
+        }
+        free(scores);
     }
     if (reset_selected) ov->selected = 0;
     if (ov->filtered_count == 0) ov->selected = 0;
@@ -2996,6 +3039,71 @@ static void tui_resume_session_from_picker(tui_ui_t *ui, const char *path) {
     free(session_cwd);
 }
 
+typedef struct tui_session_tree_entry {
+    const pi_json *item;
+    const char *path;
+    const char *parent;
+    bool used;
+} tui_session_tree_entry_t;
+
+static void tui_reset_session_picker_state(tui_ui_t *ui) {
+    ui->sessions_all = false;
+    ui->sessions_show_path = false;
+    ui->sessions_named_only = false;
+    ui->sessions_sort = TUI_SESSION_SORT_THREADED;
+    ui->sessions_renaming = false;
+    free(ui->sessions_rename_path);
+    ui->sessions_rename_path = NULL;
+    free(ui->sessions_delete_path);
+    ui->sessions_delete_path = NULL;
+}
+
+static bool tui_session_tree_parent_exists(const tui_session_tree_entry_t *entries, size_t count,
+                                           const char *parent) {
+    if (parent == NULL || parent[0] == '\0') return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(entries[i].path, parent) == 0) return true;
+    }
+    return false;
+}
+
+static void tui_session_tree_visit(tui_session_tree_entry_t *entries, size_t count,
+                                   const char *parent, int depth, const pi_json **order,
+                                   int *depths, size_t *out_count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].used) continue;
+        if (entries[i].parent == NULL || strcmp(entries[i].parent, parent) != 0) continue;
+        entries[i].used = true;
+        order[*out_count] = entries[i].item;
+        depths[*out_count] = depth;
+        (*out_count)++;
+        tui_session_tree_visit(entries, count, entries[i].path, depth + 1, order, depths, out_count);
+    }
+}
+
+static size_t tui_session_tree_order(tui_session_tree_entry_t *entries, size_t count,
+                                     const pi_json **order, int *depths) {
+    size_t out_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].used) continue;
+        if (tui_session_tree_parent_exists(entries, count, entries[i].parent)) continue;
+        entries[i].used = true;
+        order[out_count] = entries[i].item;
+        depths[out_count] = 0;
+        out_count++;
+        tui_session_tree_visit(entries, count, entries[i].path, 1, order, depths, &out_count);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].used) continue;
+        entries[i].used = true;
+        order[out_count] = entries[i].item;
+        depths[out_count] = 0;
+        out_count++;
+        tui_session_tree_visit(entries, count, entries[i].path, 1, order, depths, &out_count);
+    }
+    return out_count;
+}
+
 static void tui_open_sessions_selector(tui_ui_t *ui) {
     tui_overlay_clear(ui);
     ui->overlay.kind = TUI_OVERLAY_SESSIONS;
@@ -3006,9 +3114,40 @@ static void tui_open_sessions_selector(tui_ui_t *ui) {
         : (all ? NULL : pi_ca_default_session_dir(runtime->cwd, runtime->agent_dir));
     pi_json *sessions = pi_ca_session_list(runtime->agent_dir, session_dir, all);
     free(session_dir);
+    tui_session_tree_entry_t *entries = NULL;
+    size_t entry_count = 0;
     if (sessions != NULL && sessions->type == PI_JSON_ARRAY) {
+        entries = sessions->u.array.count > 0
+            ? pi_malloc(sessions->u.array.count * sizeof(*entries)) : NULL;
         for (size_t i = 0; i < sessions->u.array.count; ++i) {
             const pi_json *item = sessions->u.array.items[i];
+            const char *name = pi_json_value_string(item, "name", NULL);
+            if (ui->sessions_named_only && (name == NULL || name[0] == '\0')) continue;
+            entries[entry_count].item = item;
+            entries[entry_count].path = pi_json_value_string(item, "path", "");
+            entries[entry_count].parent = pi_json_value_string(item, "parentSession", NULL);
+            entries[entry_count].used = false;
+            entry_count++;
+        }
+    }
+    const pi_json **order = NULL;
+    int *depths = NULL;
+    size_t order_count = 0;
+    if (entry_count > 0) {
+        order = pi_malloc(entry_count * sizeof(*order));
+        depths = pi_malloc(entry_count * sizeof(*depths));
+        if (ui->sessions_sort == TUI_SESSION_SORT_THREADED) {
+            order_count = tui_session_tree_order(entries, entry_count, order, depths);
+        } else {
+            for (size_t i = 0; i < entry_count; ++i) {
+                order[i] = entries[i].item;
+                depths[i] = 0;
+            }
+            order_count = entry_count;
+        }
+    }
+    for (size_t k = 0; k < order_count; ++k) {
+            const pi_json *item = order[k];
             const char *path = pi_json_value_string(item, "path", "");
             const char *id = pi_json_value_string(item, "id", "");
             const char *name = pi_json_value_string(item, "name", NULL);
@@ -3019,19 +3158,164 @@ static void tui_open_sessions_selector(tui_ui_t *ui) {
             bool named = name != NULL && name[0] != '\0';
             char *label = named ? pi_strdup(name)
                 : (first_line[0] != '\0' ? pi_strdup(first_line) : pi_strndup(id, 12));
-            char *cwd_short = all ? tui_cwd_for_footer(cwd) : pi_strdup("");
-            const char *suffix = all && cwd_short[0] != '\0' ? cwd_short : NULL;
-            char *secondary = named && first_line[0] != '\0'
-                ? (suffix != NULL ? pi_asprintf("%s · %lld messages · %s", first_line, count, suffix)
-                                  : pi_asprintf("%s · %lld messages", first_line, count))
-                : (suffix != NULL ? pi_asprintf("%lld messages · %s", count, suffix)
-                                  : pi_asprintf("%lld messages", count));
-            tui_overlay_add_item(ui, label, secondary, path, path, false);
-            free(first_line); free(label); free(secondary); free(cwd_short);
-        }
+            pi_buf_t label_extra;
+            pi_buf_init(&label_extra);
+            if (ui->sessions_sort == TUI_SESSION_SORT_THREADED && depths[k] > 0) {
+                for (int d = 1; d < depths[k]; ++d) pi_buf_append(&label_extra, "  ");
+                pi_buf_append(&label_extra, "└─ ");
+            }
+            pi_buf_append(&label_extra, label);
+            char *full_label = pi_buf_steal(&label_extra);
+            pi_buf_t secondary_buf;
+            pi_buf_init(&secondary_buf);
+            if (named && first_line[0] != '\0') {
+                pi_buf_append(&secondary_buf, first_line);
+                pi_buf_append(&secondary_buf, " · ");
+            }
+            pi_buf_appendf(&secondary_buf, "%lld messages", count);
+            if (all && cwd[0] != '\0') {
+                char *cwd_short = tui_cwd_for_footer(cwd);
+                if (cwd_short[0] != '\0') {
+                    pi_buf_append(&secondary_buf, " · ");
+                    pi_buf_append(&secondary_buf, cwd_short);
+                }
+                free(cwd_short);
+            }
+            if (ui->sessions_show_path && path[0] != '\0') {
+                char *path_short = tui_cwd_for_footer(path);
+                if (path_short[0] != '\0') {
+                    pi_buf_append(&secondary_buf, " · ");
+                    pi_buf_append(&secondary_buf, path_short);
+                }
+                free(path_short);
+            }
+            char *secondary = pi_buf_steal(&secondary_buf);
+            tui_overlay_add_item(ui, full_label, secondary, path, path, false);
+            free(first_line); free(label); free(full_label); free(secondary);
     }
+    static const char *const sort_names[] = {"Threaded", "Recent", "Relevance"};
+    int sort_index = (int)ui->sessions_sort;
+    if (sort_index < 0 || sort_index > 2) sort_index = 0;
+    bool relevance_idle = ui->sessions_sort == TUI_SESSION_SORT_RELEVANCE &&
+                          (ui->overlay.filter == NULL || ui->overlay.filter[0] == '\0');
+    ui->overlay.note = pi_asprintf("Sort: %s%s · Name: %s · Path: %s",
+                                   sort_names[sort_index],
+                                   relevance_idle ? " (type to search)" : "",
+                                   ui->sessions_named_only ? "Named" : "All",
+                                   ui->sessions_show_path ? "on" : "off");
+    free(entries);
+    free(order);
+    free(depths);
     pi_json_free(sessions);
     tui_overlay_refilter(ui, true);
+}
+
+static void tui_sessions_set_filter(tui_ui_t *ui, const char *text) {
+    tui_overlay_t *ov = &ui->overlay;
+    if (text == NULL) text = "";
+    size_t len = strlen(text);
+    if (len + 1 > ov->filter_cap) {
+        size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+        while (cap < len + 1) cap *= 2;
+        ov->filter = pi_realloc(ov->filter, cap);
+        ov->filter_cap = cap;
+    }
+    memcpy(ov->filter, text, len + 1);
+    ov->filter_len = len;
+}
+
+static void tui_sessions_begin_rename(tui_ui_t *ui) {
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL || item->value == NULL || item->value[0] == '\0') return;
+    pi_ca_session_t *session = pi_ca_session_load(item->value, NULL);
+    const char *name = session != NULL ? pi_ca_session_name(session) : "";
+    free(ui->sessions_rename_path);
+    ui->sessions_rename_path = pi_strdup(item->value);
+    ui->sessions_renaming = true;
+    tui_sessions_set_filter(ui, name != NULL ? name : "");
+    pi_ca_session_free(session);
+}
+
+static void tui_sessions_finish_rename(tui_ui_t *ui) {
+    char *name = pi_str_trim_dup(ui->overlay.filter != NULL ? ui->overlay.filter : "");
+    if (name[0] == '\0') {
+        free(name);
+        return;
+    }
+    char *path = ui->sessions_rename_path != NULL ? pi_strdup(ui->sessions_rename_path) : NULL;
+    int rc = -1;
+    if (path != NULL) {
+        const char *current = pi_ca_session_path(ui->runtime->session);
+        if (current != NULL && current[0] != '\0' && strcmp(current, path) == 0) {
+            rc = pi_ca_session_append_session_info(ui->runtime->session, name);
+        } else {
+            pi_ca_session_t *session = pi_ca_session_load(path, NULL);
+            if (session != NULL) {
+                rc = pi_ca_session_append_session_info(session, name);
+                pi_ca_session_free(session);
+            }
+        }
+    }
+    free(ui->sessions_rename_path);
+    ui->sessions_rename_path = NULL;
+    ui->sessions_renaming = false;
+    tui_open_sessions_selector(ui);
+    if (rc == 0) tui_append_notice(ui, "Session renamed.");
+    else tui_append_notice(ui, "Could not rename session.");
+    free(path);
+    free(name);
+}
+
+static void tui_sessions_request_delete(tui_ui_t *ui) {
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL || item->value == NULL || item->value[0] == '\0') return;
+    const char *current = pi_ca_session_path(ui->runtime->session);
+    if (current != NULL && current[0] != '\0' && strcmp(current, item->value) == 0) {
+        tui_append_notice(ui, "Cannot delete the currently active session.");
+        return;
+    }
+    char *path = pi_strdup(item->value);
+    free(ui->sessions_delete_path);
+    ui->sessions_delete_path = pi_strdup(path);
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_CONFIRM_DELETE;
+    ui->overlay.max_visible = 10;
+    tui_overlay_add_item(ui, "Delete session", NULL, path, "delete", false);
+    tui_overlay_add_item(ui, "Cancel", NULL, path, "cancel", false);
+    ui->overlay.note = pi_asprintf("Delete session file: %s", path);
+    tui_overlay_refilter(ui, true);
+    free(path);
+}
+
+static void tui_sessions_finish_delete(tui_ui_t *ui, bool confirm) {
+    char *path = ui->sessions_delete_path != NULL ? pi_strdup(ui->sessions_delete_path) : NULL;
+    tui_overlay_clear(ui);
+    int rc = -1;
+    if (confirm && path != NULL) {
+        const char *current = pi_ca_session_path(ui->runtime->session);
+        if (current == NULL || strcmp(current, path) != 0) rc = remove(path) == 0 ? 0 : -1;
+    }
+    tui_open_sessions_selector(ui);
+    if (confirm) {
+        if (rc == 0) tui_append_notice(ui, "Session deleted.");
+        else tui_append_notice(ui, "Could not delete session.");
+    }
+    free(path);
+}
+
+static void tui_sessions_cycle_sort(tui_ui_t *ui) {
+    ui->sessions_sort = (tui_session_sort_t)(((int)ui->sessions_sort + 1) % 3);
+    tui_open_sessions_selector(ui);
+}
+
+static void tui_sessions_toggle_path(tui_ui_t *ui) {
+    ui->sessions_show_path = !ui->sessions_show_path;
+    tui_open_sessions_selector(ui);
+}
+
+static void tui_sessions_toggle_named(tui_ui_t *ui) {
+    ui->sessions_named_only = !ui->sessions_named_only;
+    tui_open_sessions_selector(ui);
 }
 
 static void tui_open_fork_selector(tui_ui_t *ui) {
@@ -3225,6 +3509,10 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
         }
         free(path);
         free(value);
+    } else if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE) {
+        char *value = pi_strdup(item->value != NULL ? item->value : "cancel");
+        tui_sessions_finish_delete(ui, strcmp(value, "delete") == 0);
+        free(value);
     } else if (ov->kind == TUI_OVERLAY_FORK) {
         char *id = pi_strdup(item->value);
         tui_overlay_clear(ui);
@@ -3300,6 +3588,55 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
             ov->filter[ov->filter_len] = '\0';
             tui_search_update(ui, true);
         }
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_SESSIONS && ui->sessions_renaming) {
+        if (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C) {
+            free(ui->sessions_rename_path);
+            ui->sessions_rename_path = NULL;
+            ui->sessions_renaming = false;
+            tui_open_sessions_selector(ui);
+            return;
+        }
+        if (key->type == PI_KEY_ENTER) {
+            tui_sessions_finish_rename(ui);
+            return;
+        }
+        if (key->type == PI_KEY_BACKSPACE || key->type == PI_KEY_DELETE) {
+            if (ov->filter_len > 0) {
+                size_t pos = ov->filter_len;
+                while (pos > 0 && ((unsigned char)ov->filter[pos - 1] & 0xC0) == 0x80) pos--;
+                if (pos > 0) pos--;
+                ov->filter_len = pos;
+                ov->filter[pos] = '\0';
+            }
+            return;
+        }
+        if (key->type == PI_KEY_CHAR && key->text_len > 0 &&
+            memchr(key->text, '\n', key->text_len) == NULL &&
+            memchr(key->text, '\r', key->text_len) == NULL) {
+            if (ov->filter_len + key->text_len + 1 > ov->filter_cap) {
+                size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+                while (cap < ov->filter_len + key->text_len + 1) cap *= 2;
+                ov->filter = pi_realloc(ov->filter, cap);
+                ov->filter_cap = cap;
+            }
+            memcpy(ov->filter + ov->filter_len, key->text, key->text_len);
+            ov->filter_len += key->text_len;
+            ov->filter[ov->filter_len] = '\0';
+        }
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_SESSIONS) {
+        if (key->type == PI_KEY_CTRL_S) { tui_sessions_cycle_sort(ui); return; }
+        if (key->type == PI_KEY_CTRL_N) { tui_sessions_toggle_named(ui); return; }
+        if (key->type == PI_KEY_CTRL_P) { tui_sessions_toggle_path(ui); return; }
+        if (key->type == PI_KEY_CTRL_R) { tui_sessions_begin_rename(ui); return; }
+        if (key->type == PI_KEY_CTRL_D) { tui_sessions_request_delete(ui); return; }
+    }
+    if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE &&
+        (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C)) {
+        tui_sessions_finish_delete(ui, false);
         return;
     }
     switch (key->type) {
@@ -3427,6 +3764,36 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     ov->hit_top_y = 0;
     ov->hit_start = 0;
     ov->hit_count = 0;
+    if (ov->kind == TUI_OVERLAY_SESSIONS && ui->sessions_renaming) {
+        tui_add_rule(out, width, &TC_BORDER);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b;
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Rename Session", &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        if (ui->sessions_rename_path != NULL) {
+            pi_buf_init(&b);
+            char *line = tui_single_line(ui->sessions_rename_path, (size_t)(width > 4 ? width - 4 : 1));
+            tui_append_styled(&b, line, &TC_MUTED, NULL, 0);
+            free(line);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+            pi_buf_free(&b);
+        }
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "> ", &TC_ACCENT, NULL, 0);
+        if (ov->filter != NULL && ov->filter[0] != '\0') tui_append_styled(&b, ov->filter, &TC_TEXT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Enter save · Esc cancel", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+        pi_buf_free(&b);
+        tui_add_rule(out, width, &TC_BORDER);
+        return;
+    }
     if (ov->kind == TUI_OVERLAY_SEARCH) {
         tui_add_rule(out, width, &TC_BORDER);
         tui_add_blank_line(out, width, 0, NULL);
@@ -3504,6 +3871,14 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
         pi_buf_free(&title);
         tui_add_blank_line(out, width, 0, NULL);
+    } else if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, "Delete Session?", &TC_WARNING, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        tui_add_blank_line(out, width, 0, NULL);
     }
     if (ov->kind == TUI_OVERLAY_MODEL) {
         tui_add_blank_line(out, width, 0, NULL);
@@ -3532,7 +3907,9 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         pi_buf_t b; pi_buf_init(&b);
         const char *empty = "  No matching items";
         if (ov->kind == TUI_OVERLAY_SESSIONS && (ov->filter == NULL || ov->filter[0] == '\0')) {
-            empty = ui->sessions_all ? "  No sessions found" : "  No sessions in current folder. Press Tab to view all.";
+            if (ui->sessions_named_only) empty = "  No named sessions. Press Ctrl+N to show all.";
+            else if (ui->sessions_all) empty = "  No sessions found";
+            else empty = "  No sessions in current folder. Press Tab to view all.";
         }
         tui_append_styled(&b, empty, &TC_MUTED, NULL, 0);
         tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
@@ -3590,8 +3967,9 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     if (ov->kind == TUI_OVERLAY_MODEL) hint = "Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) hint = "Enter toggles · Ctrl+A enable all · Ctrl+S save · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_SETTINGS) hint = "Type to search · enter/space to change · escape/ctrl+c to cancel";
-    else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter to resume · Tab switch scope · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter resume · Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path";
     else if (ov->kind == TUI_OVERLAY_MISSING_CWD) hint = "Enter to choose · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE) hint = "Enter confirm · Escape/Ctrl+C cancel";
     else if (ov->kind == TUI_OVERLAY_FORK) hint = "Enter to fork · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_TREE) hint = "Enter to switch branch · Escape/Ctrl+C to cancel";
     tui_add_blank_line(out, width, 0, NULL);
@@ -3599,6 +3977,14 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     tui_append_styled(&hb, hint, &TC_DIM, NULL, 0);
     tui_add_padded(out, pi_buf_cstr(&hb), width, 2, NULL);
     pi_buf_free(&hb);
+    if (ov->kind == TUI_OVERLAY_SESSIONS) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t hb2;
+        pi_buf_init(&hb2);
+        tui_append_styled(&hb2, "Ctrl+R rename · Ctrl+D delete · Esc cancel", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&hb2), width, 2, NULL);
+        pi_buf_free(&hb2);
+    }
     tui_add_rule(out, width, &TC_BORDER);
 }
 
@@ -4448,7 +4834,7 @@ static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) 
         else tui_append_notice(ui, "Could not copy to clipboard.");
         free(last);
     } else if (strcmp(name, "resume") == 0) {
-        ui->sessions_all = false;
+        tui_reset_session_picker_state(ui);
         tui_open_sessions_selector(ui);
     } else if (strcmp(name, "reload") == 0) {
         tui_reload_resources(ui);
@@ -5001,7 +5387,7 @@ static bool tui_execute_action(tui_ui_t *ui, int action, const pi_key_event_t *k
                 tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
                 return true;
             }
-            ui->sessions_all = false;
+            tui_reset_session_picker_state(ui);
             tui_open_sessions_selector(ui);
             return true;
         default:
@@ -5161,6 +5547,8 @@ static void tui_free_state(tui_ui_t *ui) {
     free(ui->status_text);
     free(ui->double_escape_action);
     free(ui->pending_session_path);
+    free(ui->sessions_rename_path);
+    free(ui->sessions_delete_path);
     tui_keybindings_clear(ui);
     pthread_mutex_destroy(&ui->event_mutex);
 }

@@ -339,6 +339,88 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
         '"parentSession"' in first and f'"cwd":"{work}"' in first for first in fork_headers),
         str(fork_headers))
 
+    picker_agent = root / 'agent-picker'
+    picker_agent.mkdir()
+    picker_a = root / 'picker-a'
+    picker_b = root / 'picker-b'
+    create_session(picker_agent, picker_a, 'picker-alpha', 'Alpha', 'printf alpha')
+    create_session(picker_agent, picker_b, 'picker-beta', 'Beta', 'printf beta')
+    unnamed_env = dict(base_env)
+    unnamed_env['PI_CODING_AGENT_DIR'] = str(picker_agent)
+    subprocess.run(
+        [binary, '--mode', 'rpc', '--offline', '--session-id', 'picker-unnamed'],
+        cwd=str(picker_a), env=unnamed_env,
+        input=json.dumps({'id': 'u', 'type': 'bash', 'command': 'printf unnamed'}) + '\n',
+        text=True, capture_output=True, timeout=30,
+    )
+
+    text = run('session-picker-options',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x10'), (2.0, '\x0e'),
+                (2.4, '\x13'), (2.8, '\x13')],
+               duration=3.4, agent=picker_agent)
+    check('session picker path toggle',
+          'Path: off' in text and 'Path: on' in text, text[-5000:])
+    check('session picker named filter',
+          'Name: All' in text and 'Name: Named' in text, text[-5000:])
+    check('session picker sort cycle',
+          'Sort: Threaded' in text and 'Sort: Recent' in text and
+          'Sort: Relevance (type to search)' in text, text[-5000:])
+
+    text = run('session-picker-named-only',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x0e'), (1.9, 'picker-a'),
+                (2.5, '\r'), (3.2, '/session\r')],
+               duration=3.9, agent=picker_agent)
+    check('session named-only filters unnamed',
+          'Session ID: picker-alpha' in text and 'Name: Alpha' in text, text[-4000:])
+
+    text = run('session-picker-search-secondary',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, 'picker-b'), (2.4, '\r'),
+                (3.1, '/session\r')],
+               duration=3.8, agent=picker_agent)
+    check('session search matches cwd',
+          'Session ID: picker-beta' in text and f'Directory: {picker_b}' in text,
+          text[-4000:])
+
+    text = run('session-picker-rename',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, 'Alpha'), (2.2, '\x12'),
+                (2.6, '2'), (3.0, '\r')],
+               duration=3.7, agent=picker_agent)
+    check('session rename prompt', 'Rename Session' in text, text[-3000:])
+    check('session rename notice', 'Session renamed.' in text, text[-3000:])
+    picker_sessions = '\n'.join(p.read_text(errors='replace')
+                                for p in picker_agent.rglob('*.jsonl'))
+    check('session rename persists', '"name":"Alpha2"' in picker_sessions, picker_sessions[-500:])
+
+    text = run('session-picker-delete-cancel',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, 'Beta'), (2.2, '\x04'),
+                (2.6, '\x1b')],
+               duration=3.3, agent=picker_agent)
+    check('session delete cancel',
+          'Delete Session?' in text and 'Session deleted.' not in text, text[-3000:])
+
+    beta_files = [p for p in picker_agent.rglob('*.jsonl')
+                  if '"id":"picker-beta"' in p.read_text(errors='replace')]
+    check('session delete fixture', len(beta_files) == 1, str(beta_files))
+    text = run('session-picker-delete',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, 'Beta'), (2.2, '\x04'),
+                (2.6, '\r')],
+               duration=3.3, agent=picker_agent)
+    check('session delete confirm',
+          'Delete Session?' in text and 'Delete session file:' in text, text[-3000:])
+    check('session delete notice', 'Session deleted.' in text, text[-3000:])
+    check('session delete removes file', all(not p.exists() for p in beta_files), str(beta_files))
+
+    relevance_agent = root / 'agent-picker-relevance'
+    relevance_agent.mkdir()
+    create_session(relevance_agent, picker_a, 'picker-beta-old', 'Beta', 'printf beta-old')
+    create_session(relevance_agent, picker_a, 'picker-beta-new', 'Beta test', 'printf beta-new')
+    text = run('session-picker-relevance',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x13'), (1.9, '\x13'),
+                (2.3, 'beta'), (2.9, '\r'), (3.6, '/session\r')],
+               duration=4.2, agent=relevance_agent)
+    check('session relevance sort',
+          'Session ID: picker-beta-old' in text and 'Name: Beta' in text, text[-4000:])
+
     text = run('terminal-protocols', [(0.8, '/quit\r')], duration=1.5, strip=False)
     check('kitty keyboard enables', '\x1b[>7u' in text, text[:2000])
     check('mouse tracking enables', '\x1b[?1000h' in text and '\x1b[?1006h' in text, text[:2000])
