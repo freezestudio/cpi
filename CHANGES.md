@@ -67,6 +67,31 @@
 - Added a raw-output PTY test asserting both normal and current highlight
   sequences around the matched text.
 
+### Session picker keybindings
+
+- `/resume` picker actions now use configurable Pi action IDs:
+  `app.session.toggleSort`, `app.session.toggleNamedFilter`,
+  `app.session.togglePath`, `app.session.rename`, `app.session.delete`, and
+  `app.session.deleteNoninvasive` (Ctrl+Backspace deletes only when the query
+  is empty; otherwise it edits the search query).
+- Added PTY coverage for overriding/suppressing the default path key and for
+  non-invasive delete behavior via Kitty Ctrl+Backspace.
+
+### Tree selector filters
+
+- `/tree` now flattens the full session tree instead of only the active path,
+  showing branch indentation and attached labels, while still selecting the
+  current leaf.
+- Added configurable Pi actions `app.tree.filter.default`, `noTools`,
+  `userOnly`, `labeledOnly`, `all`, `cycleForward`, and `cycleBackward`
+  (Ctrl+D/T/U/L/A/O by default) and honored the `treeFilterMode` setting when
+  opening the selector. Default filtering hides bookkeeping entries and
+  tool-only assistant messages, while `all` shows everything.
+- Hardened session tree construction against entries with an empty id, which
+  previously could recurse into themselves and overflow the stack.
+- Added PTY coverage for default/all filters, filter cycling, labeled-only
+  filtering, the persisted setting, and keybinding overrides.
+
 ### Session picker reliability
 
 - Session listings now sort by sub-second file modification time with

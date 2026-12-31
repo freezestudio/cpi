@@ -266,6 +266,19 @@ typedef enum tui_action {
     TUI_ACTION_SESSION_TREE,
     TUI_ACTION_SESSION_FORK,
     TUI_ACTION_SESSION_RESUME,
+    TUI_ACTION_SESSION_TOGGLE_NAMED_FILTER,
+    TUI_ACTION_SESSION_TOGGLE_PATH,
+    TUI_ACTION_SESSION_TOGGLE_SORT,
+    TUI_ACTION_SESSION_RENAME,
+    TUI_ACTION_SESSION_DELETE,
+    TUI_ACTION_SESSION_DELETE_NONINVASIVE,
+    TUI_ACTION_TREE_FILTER_DEFAULT,
+    TUI_ACTION_TREE_FILTER_NO_TOOLS,
+    TUI_ACTION_TREE_FILTER_USER_ONLY,
+    TUI_ACTION_TREE_FILTER_LABELED_ONLY,
+    TUI_ACTION_TREE_FILTER_ALL,
+    TUI_ACTION_TREE_FILTER_CYCLE_FORWARD,
+    TUI_ACTION_TREE_FILTER_CYCLE_BACKWARD,
     TUI_ACTION_COUNT
 } tui_action_t;
 
@@ -308,6 +321,19 @@ static const tui_action_def_t TUI_ACTIONS[] = {
     {"app.session.tree", ""},
     {"app.session.fork", ""},
     {"app.session.resume", ""},
+    {"app.session.toggleNamedFilter", "ctrl+n"},
+    {"app.session.togglePath", "ctrl+p"},
+    {"app.session.toggleSort", "ctrl+s"},
+    {"app.session.rename", "ctrl+r"},
+    {"app.session.delete", "ctrl+d"},
+    {"app.session.deleteNoninvasive", "ctrl+backspace"},
+    {"app.tree.filter.default", "ctrl+d"},
+    {"app.tree.filter.noTools", "ctrl+t"},
+    {"app.tree.filter.userOnly", "ctrl+u"},
+    {"app.tree.filter.labeledOnly", "ctrl+l"},
+    {"app.tree.filter.all", "ctrl+a"},
+    {"app.tree.filter.cycleForward", "ctrl+o"},
+    {"app.tree.filter.cycleBackward", "shift+ctrl+o"},
 };
 
 _Static_assert(sizeof(TUI_ACTIONS) / sizeof(TUI_ACTIONS[0]) == TUI_ACTION_COUNT,
@@ -952,6 +978,14 @@ typedef enum tui_session_sort {
     TUI_SESSION_SORT_RELEVANCE
 } tui_session_sort_t;
 
+typedef enum tui_tree_filter {
+    TUI_TREE_FILTER_DEFAULT = 0,
+    TUI_TREE_FILTER_NO_TOOLS,
+    TUI_TREE_FILTER_USER_ONLY,
+    TUI_TREE_FILTER_LABELED_ONLY,
+    TUI_TREE_FILTER_ALL
+} tui_tree_filter_t;
+
 typedef struct tui_overlay {
     tui_overlay_kind_t kind;
     tui_item_t *items;
@@ -1030,6 +1064,7 @@ typedef struct tui_ui {
     bool sessions_renaming;
     char *sessions_rename_path;
     char *sessions_delete_path;
+    tui_tree_filter_t tree_filter;
     char *pending_session_path;
     bool auth_logout;
     char *auth_provider;
@@ -3811,32 +3846,143 @@ static const char *tui_entry_summary(const pi_json *entry, char **text_out) {
     return type;
 }
 
-static void tui_open_tree_selector(tui_ui_t *ui) {
+static const char *const TUI_TREE_FILTER_NAMES[] = {"default", "no-tools", "user-only", "labeled-only", "all", NULL};
+
+static tui_tree_filter_t tui_tree_filter_from_string(const char *value) {
+    if (value == NULL) return TUI_TREE_FILTER_DEFAULT;
+    for (int i = 0; TUI_TREE_FILTER_NAMES[i] != NULL; ++i) {
+        if (strcmp(TUI_TREE_FILTER_NAMES[i], value) == 0) return (tui_tree_filter_t)i;
+    }
+    return TUI_TREE_FILTER_DEFAULT;
+}
+
+static const char *tui_tree_filter_status(tui_tree_filter_t filter) {
+    switch (filter) {
+        case TUI_TREE_FILTER_NO_TOOLS: return " [no-tools]";
+        case TUI_TREE_FILTER_USER_ONLY: return " [user]";
+        case TUI_TREE_FILTER_LABELED_ONLY: return " [labeled]";
+        case TUI_TREE_FILTER_ALL: return " [all]";
+        default: return "";
+    }
+}
+
+static bool tui_tree_message_has_text(const pi_json *message) {
+    const pi_json *content = pi_json_object_get(message, "content");
+    if (content == NULL) return false;
+    if (content->type == PI_JSON_STRING) return content->u.string.ptr != NULL && content->u.string.ptr[0] != '\0';
+    if (content->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < content->u.array.count; ++i) {
+            const pi_json *block = content->u.array.items[i];
+            if (strcmp(pi_json_value_string(block, "type", ""), "text") != 0) continue;
+            const char *text = pi_json_value_string(block, "text", "");
+            if (text[0] != '\0') return true;
+        }
+    }
+    return false;
+}
+
+static bool tui_tree_entry_is_settings(const char *type, const pi_json *entry) {
+    (void)entry;
+    return strcmp(type, "label") == 0 || strcmp(type, "context_edit") == 0 ||
+           strcmp(type, "custom") == 0 || strcmp(type, "model_change") == 0 ||
+           strcmp(type, "thinking_level_change") == 0 || strcmp(type, "session_info") == 0;
+}
+
+static bool tui_tree_entry_visible(const pi_json *node, const char *leaf_id, tui_tree_filter_t filter) {
+    const pi_json *entry = pi_json_object_get(node, "entry");
+    if (entry == NULL || entry->type != PI_JSON_OBJECT) return false;
+    const char *type = pi_json_value_string(entry, "type", "");
+    const char *id = pi_json_value_string(entry, "id", "");
+    if (strcmp(type, "usage") == 0) return false;
+    if (strcmp(type, "message") == 0) {
+        const pi_json *message = pi_json_object_get(entry, "message");
+        const char *role = pi_json_value_string(message, "role", "");
+        bool is_leaf = leaf_id != NULL && strcmp(id, leaf_id) == 0;
+        if (strcmp(role, "assistant") == 0 && !is_leaf) {
+            const char *stop = pi_json_value_string(message, "stopReason", NULL);
+            bool error_or_aborted = stop != NULL && strcmp(stop, "stop") != 0 && strcmp(stop, "toolUse") != 0;
+            if (!tui_tree_message_has_text(message) && !error_or_aborted) return false;
+        }
+    }
+    bool settings = tui_tree_entry_is_settings(type, entry);
+    switch (filter) {
+        case TUI_TREE_FILTER_USER_ONLY:
+            if (strcmp(type, "message") != 0) return false;
+            return strcmp(pi_json_value_string(pi_json_object_get(entry, "message"), "role", ""), "user") == 0;
+        case TUI_TREE_FILTER_NO_TOOLS:
+            if (settings) return false;
+            if (strcmp(type, "message") == 0 &&
+                strcmp(pi_json_value_string(pi_json_object_get(entry, "message"), "role", ""), "toolResult") == 0) return false;
+            return true;
+        case TUI_TREE_FILTER_LABELED_ONLY: {
+            const char *label = pi_json_value_string(node, "label", NULL);
+            return label != NULL && label[0] != '\0';
+        }
+        case TUI_TREE_FILTER_ALL:
+            return true;
+        default:
+            return !settings;
+    }
+}
+
+static void tui_tree_add_children(tui_ui_t *ui, const pi_json *nodes, int depth, const char *leaf_id,
+                                  tui_tree_filter_t filter, size_t *selectable) {
+    if (nodes == NULL || nodes->type != PI_JSON_ARRAY || depth > 128) return;
+    for (size_t i = 0; i < nodes->u.array.count; ++i) {
+        const pi_json *node = nodes->u.array.items[i];
+        if (node == NULL || node->type != PI_JSON_OBJECT) continue;
+        const pi_json *entry = pi_json_object_get(node, "entry");
+        bool visible = tui_tree_entry_visible(node, leaf_id, filter);
+        if (visible && entry != NULL) {
+            const char *id = pi_json_value_string(entry, "id", "");
+            char *text = NULL;
+            const char *kind = tui_entry_summary(entry, &text);
+            if (text == NULL) text = pi_strdup("");
+            char *single = tui_single_line(text, 90);
+            pi_buf_t label_buf;
+            pi_buf_init(&label_buf);
+            for (int d = 0; d < depth; ++d) pi_buf_append(&label_buf, "  ");
+            if (depth > 0) pi_buf_append(&label_buf, "└─ ");
+            const char *label = pi_json_value_string(node, "label", NULL);
+            if (label != NULL && label[0] != '\0') pi_buf_appendf(&label_buf, "[%s] ", label);
+            pi_buf_appendf(&label_buf, "%s: %s", kind, single);
+            char *label_text = pi_buf_steal(&label_buf);
+            char *detail = tui_single_line(text, 160);
+            bool current = leaf_id != NULL && strcmp(id, leaf_id) == 0;
+            tui_overlay_add_item(ui, label_text, id, detail, id, current);
+            (*selectable)++;
+            if (current) ui->overlay.selected = *selectable - 1;
+            free(single); free(label_text); free(detail); free(text);
+        }
+        const pi_json *children = pi_json_object_get(node, "children");
+        tui_tree_add_children(ui, children, visible ? depth + 1 : depth, leaf_id, filter, selectable);
+    }
+}
+
+static void tui_open_tree_selector_with_filter(tui_ui_t *ui, tui_tree_filter_t filter) {
     tui_overlay_clear(ui);
     ui->overlay.kind = TUI_OVERLAY_TREE;
     ui->overlay.max_visible = 10;
-    pi_json *path = pi_ca_session_active_path(ui->runtime->session);
+    ui->tree_filter = filter;
+    const char *leaf_id = pi_ca_session_leaf(ui->runtime->session);
+    pi_json *tree = pi_ca_session_get_tree(ui->runtime->session);
+    const pi_json *nodes = pi_json_object_get(tree, "tree");
     size_t selectable = 0;
-    for (size_t i = 0; path != NULL && i < path->u.array.count; ++i) {
-        const pi_json *entry = path->u.array.items[i];
-        const char *id = pi_json_value_string(entry, "id", "");
-        char *text = NULL;
-        const char *kind = tui_entry_summary(entry, &text);
-        if (text == NULL) text = pi_strdup("");
-        char *single = tui_single_line(text, 90);
-        char *label = pi_asprintf("%s: %s", kind, single);
-        char *detail = tui_single_line(text, 160);
-        bool current = strcmp(id, pi_ca_session_leaf(ui->runtime->session)) == 0;
-        tui_overlay_add_item(ui, label, id, detail, id, current);
-        selectable++;
-        free(single); free(label); free(detail); free(text);
-        if (current) ui->overlay.selected = selectable - 1;
-    }
-    pi_json_free(path);
+    tui_tree_add_children(ui, nodes, 0, leaf_id, filter, &selectable);
+    pi_json_free(tree);
     tui_overlay_refilter(ui, false);
     if (ui->overlay.filtered_count > 0 && ui->overlay.selected >= ui->overlay.filtered_count) {
         ui->overlay.selected = ui->overlay.filtered_count - 1;
     }
+    free(ui->overlay.note);
+    ui->overlay.note = pi_asprintf("Tree filter%s · Ctrl+D default · Ctrl+T no-tools · Ctrl+U user-only · Ctrl+L labeled · Ctrl+A all · Ctrl+O cycle",
+                                   tui_tree_filter_status(filter));
+}
+
+static void tui_open_tree_selector(tui_ui_t *ui) {
+    tui_tree_filter_t filter = tui_tree_filter_from_string(
+        pi_ca_settings_string(&ui->runtime->settings, "treeFilterMode", "default"));
+    tui_open_tree_selector_with_filter(ui, filter);
 }
 
 static void tui_sync_agent_messages(tui_ui_t *ui) {
@@ -4272,16 +4418,43 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         return;
     }
     if (ov->kind == TUI_OVERLAY_SESSIONS) {
-        if (key->type == PI_KEY_CTRL_S) { tui_sessions_cycle_sort(ui); return; }
-        if (key->type == PI_KEY_CTRL_N) { tui_sessions_toggle_named(ui); return; }
-        if (key->type == PI_KEY_CTRL_P) { tui_sessions_toggle_path(ui); return; }
-        if (key->type == PI_KEY_CTRL_R) { tui_sessions_begin_rename(ui); return; }
-        if (key->type == PI_KEY_CTRL_D) { tui_sessions_request_delete(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_TOGGLE_SORT, key)) { tui_sessions_cycle_sort(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_TOGGLE_NAMED_FILTER, key)) { tui_sessions_toggle_named(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_TOGGLE_PATH, key)) { tui_sessions_toggle_path(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_RENAME, key)) { tui_sessions_begin_rename(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_DELETE, key)) { tui_sessions_request_delete(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_SESSION_DELETE_NONINVASIVE, key) &&
+            (ov->filter == NULL || ov->filter[0] == '\0')) {
+            tui_sessions_request_delete(ui);
+            return;
+        }
     }
     if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE &&
         (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C)) {
         tui_sessions_finish_delete(ui, false);
         return;
+    }
+    if (ov->kind == TUI_OVERLAY_TREE) {
+        tui_tree_filter_t next = ui->tree_filter;
+        bool changed = true;
+        if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_DEFAULT, key)) next = TUI_TREE_FILTER_DEFAULT;
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_NO_TOOLS, key))
+            next = ui->tree_filter == TUI_TREE_FILTER_NO_TOOLS ? TUI_TREE_FILTER_DEFAULT : TUI_TREE_FILTER_NO_TOOLS;
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_USER_ONLY, key))
+            next = ui->tree_filter == TUI_TREE_FILTER_USER_ONLY ? TUI_TREE_FILTER_DEFAULT : TUI_TREE_FILTER_USER_ONLY;
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_LABELED_ONLY, key))
+            next = ui->tree_filter == TUI_TREE_FILTER_LABELED_ONLY ? TUI_TREE_FILTER_DEFAULT : TUI_TREE_FILTER_LABELED_ONLY;
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_ALL, key))
+            next = ui->tree_filter == TUI_TREE_FILTER_ALL ? TUI_TREE_FILTER_DEFAULT : TUI_TREE_FILTER_ALL;
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_CYCLE_FORWARD, key))
+            next = (tui_tree_filter_t)(((int)ui->tree_filter + 1) % 5);
+        else if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_CYCLE_BACKWARD, key))
+            next = (tui_tree_filter_t)(((int)ui->tree_filter + 4) % 5);
+        else changed = false;
+        if (changed) {
+            tui_open_tree_selector_with_filter(ui, next);
+            return;
+        }
     }
     switch (key->type) {
         case PI_KEY_ESCAPE:
@@ -5905,16 +6078,23 @@ static void tui_keybindings_load(tui_ui_t *ui) {
     pi_json_free(json);
 }
 
+static bool tui_action_is_overlay_only(int action) {
+    return (action >= TUI_ACTION_MODELS_SAVE && action <= TUI_ACTION_MODELS_REORDER_DOWN) ||
+           action == TUI_ACTION_THINKING_SAVE ||
+           (action >= TUI_ACTION_SESSION_TOGGLE_NAMED_FILTER &&
+            action <= TUI_ACTION_SESSION_DELETE_NONINVASIVE) ||
+           (action >= TUI_ACTION_TREE_FILTER_DEFAULT &&
+            action <= TUI_ACTION_TREE_FILTER_CYCLE_BACKWARD);
+}
+
 static int tui_action_for_key(tui_ui_t *ui, const pi_key_event_t *key) {
     for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
-        if ((i >= TUI_ACTION_MODELS_SAVE && i <= TUI_ACTION_MODELS_REORDER_DOWN) ||
-            i == TUI_ACTION_THINKING_SAVE) continue;
+        if (tui_action_is_overlay_only((int)i)) continue;
         tui_action_override_t *override = &ui->keybindings[i];
         if (override->overridden && tui_key_spec_list_matches(&override->keys, key)) return (int)i;
     }
     for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
-        if ((i >= TUI_ACTION_MODELS_SAVE && i <= TUI_ACTION_MODELS_REORDER_DOWN) ||
-            i == TUI_ACTION_THINKING_SAVE) continue;
+        if (tui_action_is_overlay_only((int)i)) continue;
         tui_action_override_t *override = &ui->keybindings[i];
         if (!override->overridden && tui_key_defaults_match(TUI_ACTIONS[i].defaults, key)) return (int)i;
     }

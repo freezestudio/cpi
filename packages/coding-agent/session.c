@@ -696,7 +696,9 @@ static void tree_build_children(const pi_ca_session_t *session, const char *pare
             if (ts != NULL) pi_json_object_set(node, "labelTimestamp", pi_json_copy(ts));
         }
         pi_json *children = pi_json_new_array();
-        tree_build_children(session, id, labels, children);
+        /* Entries without an id cannot be referenced as a parent; recursing on
+         * an empty id would match the entry against itself forever. */
+        if (id[0] != '\0') tree_build_children(session, id, labels, children);
         pi_json_object_set(node, "children", children);
         pi_json_array_push(nodes, node);
     }

@@ -359,6 +359,59 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
                agent=kb_scoped_agent, settings=scoped_settings)
     check('scoped models keybinding custom clear',
           '0/39 models enabled' in text, text[-2000:])
+
+    tree_agent = root / 'agent-tree'
+    tree_agent.mkdir()
+    create_session(tree_agent, work, 'tree-session', 'Tree Session', 'printf tree')
+    tree_file = next(p for p in tree_agent.rglob('*.jsonl')
+                     if '"id":"tree-session"' in p.read_text(errors='replace'))
+    tree_lines = tree_file.read_text(errors='replace').splitlines()
+    tree_target = json.loads(tree_lines[-1]).get('id')
+    with tree_file.open('a') as handle:
+        handle.write(json.dumps({'type': 'label', 'id': 'tree-label-1',
+                                 'parentId': tree_target, 'targetId': tree_target,
+                                 'label': 'important',
+                                 'timestamp': '2026-01-01T00:00:00.000Z'}) + '\n')
+    tree_args = ['--session', str(tree_file)]
+    text = run('tree-selector-default', [(0.8, '/tree\r')], duration=2.0,
+               args=tree_args, agent=tree_agent)
+    check('tree selector default filter',
+          'Tree filter' in text and '[all]' not in text and 'model:' not in text,
+          text[-4000:])
+    text = run('tree-selector-all', [(0.8, '/tree\r'), (1.3, '\x01')], duration=2.2,
+               args=tree_args, agent=tree_agent)
+    check('tree selector all filter',
+          'Tree filter [all]' in text and 'model:' in text and 'name:' in text,
+          text[-4000:])
+    text = run('tree-selector-cycle', [(0.8, '/tree\r'), (1.3, '\x0f')], duration=2.2,
+               args=tree_args, agent=tree_agent)
+    check('tree selector filter cycle', 'Tree filter [no-tools]' in text, text[-3000:])
+    text = run('tree-selector-labeled', [(0.8, '/tree\r'), (1.3, '\x0c')], duration=2.2,
+               args=tree_args, agent=tree_agent)
+    check('tree selector labeled filter',
+          'Tree filter [labeled]' in text and '[important]' in text, text[-4000:])
+    text = run('tree-selector-setting', [(0.8, '/tree\r')], duration=2.0,
+               args=tree_args, agent=tree_agent, settings={'treeFilterMode': 'all'})
+    check('tree selector setting filter',
+          'Tree filter [all]' in text and 'model:' in text, text[-4000:])
+
+    tree_kb_agent = root / 'agent-tree-keybinding'
+    tree_kb_agent.mkdir()
+    (tree_kb_agent / 'keybindings.json').write_text(json.dumps({
+        'app.tree.filter.all': 'ctrl+y',
+    }))
+    tree_kb_file = tree_agent.rglob('*.jsonl')
+    tree_kb_session = next(tree_kb_file)
+    text = run('tree-selector-keybinding-suppress',
+               [(0.8, '/tree\r'), (1.3, '\x01')], duration=2.1,
+               args=['--session', str(tree_kb_session)], agent=tree_kb_agent)
+    check('tree selector keybinding suppress default',
+          'Tree filter [all]' not in text, text[-3000:])
+    text = run('tree-selector-keybinding-custom',
+               [(0.8, '/tree\r'), (1.3, '\x19')], duration=2.1,
+               args=['--session', str(tree_kb_session)], agent=tree_kb_agent)
+    check('tree selector keybinding custom all',
+          'Tree filter [all]' in text and 'model:' in text, text[-4000:])
     cross_agent = root / 'agent-cross-project'
     cross_agent.mkdir()
     other_project = root / 'other-project'
@@ -454,6 +507,33 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     check('session picker sort cycle',
           'Sort: Threaded' in text and 'Sort: Recent' in text and
           'Sort: Relevance (type to search)' in text, text[-5000:])
+
+    kb_picker_agent = root / 'agent-picker-keybinding'
+    kb_picker_agent.mkdir()
+    create_session(kb_picker_agent, picker_a, 'kb-alpha', 'Alpha', 'printf alpha')
+    (kb_picker_agent / 'keybindings.json').write_text(json.dumps({
+        'app.session.togglePath': 'ctrl+y',
+    }))
+    text = run('session-picker-keybinding-suppress',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x10')], duration=2.1,
+               agent=kb_picker_agent)
+    check('session picker keybinding suppress default',
+          'Path: off' in text and 'Path: on' not in text, text[-2500:])
+    text = run('session-picker-keybinding-custom',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x19')], duration=2.1,
+               agent=kb_picker_agent)
+    check('session picker keybinding custom path', 'Path: on' in text, text[-2500:])
+    text = run('session-picker-delete-noninvasive',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x1b[127;5u')], duration=2.1,
+               agent=kb_picker_agent)
+    check('session picker delete noninvasive',
+          'Delete Session?' in text and 'Delete session file:' in text, text[-2500:])
+    text = run('session-picker-delete-noninvasive-query',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.6, 'Alpha'), (1.9, '\x1b[127;5u')],
+               duration=2.4, agent=kb_picker_agent)
+    check('session picker delete noninvasive ignores query',
+          'Delete Session?' not in text, text[-2500:])
+
 
     text = run('session-picker-named-only',
                [(0.8, '/resume\r'), (1.3, '\t'), (1.6, '\x0e'), (1.9, 'picker-a'),

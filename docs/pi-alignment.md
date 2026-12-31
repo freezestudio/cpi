@@ -99,7 +99,8 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Ctrl+O-expanded startup help, warnings, Pi-style markdown/tool/bash message
   rendering, bordered editor with embedded working spinner, `/` command
   autocomplete, and footer stats. Selectors cover models, thinking levels,
-  sessions, forks, tree branches and the 35-item settings menu. Prompts run
+  sessions, forks, the full session tree with filters, and the 35-item settings
+  menu. Prompts run
   on a worker thread with streaming updates, Esc aborts the provider stream,
   Enter steers, Alt+Enter queues follow-ups, and common Pi shortcuts, bash
   `!`/`!!` input, external editor, suspend and initial `@file`/message prompts
@@ -146,8 +147,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - `<agent-dir>/keybindings.json` loads Pi action IDs as strings or arrays,
   supports disabling with empty arrays, gives custom bindings precedence over
   defaults, and reloads with `/reload`. App, transcript, model/thinking save,
-  and session new/tree/fork/resume actions are supported, including Kitty
-  Super bindings.
+  session new/tree/fork/resume, `/resume` picker sort/path/named-filter/
+  rename/delete/deleteNoninvasive, `/tree` filter modes (default/no-tools/
+  user-only/labeled-only/all and cycle forward/backward, initialized from
+  `treeFilterMode`), and `/scoped-models` actions are supported, including
+  Kitty Super bindings.
 - `/thinking` saves the highlighted level to `defaultThinkingLevel` with
   Ctrl+S (`app.thinking.save`), and `/settings` exposes a searchable per-model
   thinking-level override catalog backed by `modelThinkingLevels`. Overrides
@@ -205,7 +209,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   surfaces remain compact.
 - TUI key handling enables bracketed paste, Kitty keyboard flags 7, SGR mouse
   tracking, and configurable app/transcript/session action keybindings. Editor
-  cursor/editing actions and tree-selector-specific keybindings remain
-  hardcoded, and mouse drag text selection/copy is not implemented (wheel
+  cursor/editing actions remain hardcoded, and tree folding/label-editing
+  actions are not implemented. Mouse drag text selection/copy is not implemented (wheel
   scrolling and overlay clicks are). Shift+Enter/Shift+Tab and Ctrl+Shift+P
   still work through legacy sequences where Kitty reporting is unavailable.
