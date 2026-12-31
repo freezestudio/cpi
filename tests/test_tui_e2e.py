@@ -368,6 +368,11 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     tree_lines = tree_file.read_text(errors='replace').splitlines()
     tree_target = json.loads(tree_lines[-1]).get('id')
     with tree_file.open('a') as handle:
+        handle.write(json.dumps({'type': 'message',
+                                 'message': {'role': 'user', 'content': 'CHILD_TOKEN',
+                                             'timestamp': 1767225600000},
+                                 'id': 'tree-child-1', 'parentId': tree_target,
+                                 'timestamp': '2026-01-01T00:00:00.000Z'}) + '\n')
         handle.write(json.dumps({'type': 'label', 'id': 'tree-label-1',
                                  'parentId': tree_target, 'targetId': tree_target,
                                  'label': 'important',
@@ -395,6 +400,23 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     check('tree selector setting filter',
           'Tree filter [all]' in text and 'model:' in text, text[-4000:])
 
+    text = run('tree-selector-fold', [(0.8, '/tree\r'), (1.4, '\x1b[1;3D')], duration=2.2,
+               args=tree_args, agent=tree_agent, settings={})
+    check('tree selector fold hides children', '1 folded' in text[-3000:],
+          text[-3000:])
+    text = run('tree-selector-unfold',
+               [(0.8, '/tree\r'), (1.3, '\x1b[1;3D'), (1.8, '\x1b[1;3C')],
+               duration=2.6, args=tree_args, agent=tree_agent, settings={})
+    unfold_pos = text.rfind('CHILD_TOKEN')
+    check('tree selector unfold shows children',
+          unfold_pos >= 0 and 'folded' not in text[unfold_pos:],
+          text[-2500:])
+    text = run('tree-selector-label-timestamp',
+               [(0.8, '/tree\r'), (1.3, '\x1b[116;2u')], duration=2.2,
+               args=tree_args, agent=tree_agent, settings={})
+    check('tree selector label timestamp',
+          '2026-01-01T00:00:00.000Z' in text[-2500:], text[-3000:])
+
     tree_kb_agent = root / 'agent-tree-keybinding'
     tree_kb_agent.mkdir()
     (tree_kb_agent / 'keybindings.json').write_text(json.dumps({
@@ -412,6 +434,15 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
                args=['--session', str(tree_kb_session)], agent=tree_kb_agent)
     check('tree selector keybinding custom all',
           'Tree filter [all]' in text and 'model:' in text, text[-4000:])
+    text = run('tree-selector-label-edit',
+               [(0.8, '/tree\r'), (1.3, '\x1b[108;2u'), (1.6, '\x7f' * 9),
+                (2.0, 'newname'), (2.4, '\r')],
+               duration=3.1, args=tree_args, agent=tree_agent, settings={})
+    check('tree selector label edit',
+          'Edit Label' in text and '[newname]' in text[-3000:], text[-4000:])
+    check('tree selector label persists',
+          '"label":"newname"' in tree_file.read_text(errors='replace'),
+          tree_file.read_text(errors='replace')[-400:])
     cross_agent = root / 'agent-cross-project'
     cross_agent.mkdir()
     other_project = root / 'other-project'

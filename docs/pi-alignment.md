@@ -150,8 +150,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   session new/tree/fork/resume, `/resume` picker sort/path/named-filter/
   rename/delete/deleteNoninvasive, `/tree` filter modes (default/no-tools/
   user-only/labeled-only/all and cycle forward/backward, initialized from
-  `treeFilterMode`), and `/scoped-models` actions are supported, including
-  Kitty Super bindings.
+  `treeFilterMode`), tree folding/unfolding, label editing and label-timestamp
+  toggling (`app.tree.foldOrUp`, `unfoldOrDown`, `editLabel`,
+  `toggleLabelTimestamp`), and `/scoped-models` actions are supported,
+  including Kitty Super bindings.
 - `/thinking` saves the highlighted level to `defaultThinkingLevel` with
   Ctrl+S (`app.thinking.save`), and `/settings` exposes a searchable per-model
   thinking-level override catalog backed by `modelThinkingLevels`. Overrides
@@ -209,7 +211,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   surfaces remain compact.
 - TUI key handling enables bracketed paste, Kitty keyboard flags 7, SGR mouse
   tracking, and configurable app/transcript/session action keybindings. Editor
-  cursor/editing actions remain hardcoded, and tree folding/label-editing
-  actions are not implemented. Mouse drag text selection/copy is not implemented (wheel
+  cursor/editing actions remain hardcoded. Tree horizontal panning and label
+  timestamps in the copy output remain simplified. Mouse drag text selection/copy is not implemented (wheel
   scrolling and overlay clicks are). Shift+Enter/Shift+Tab and Ctrl+Shift+P
   still work through legacy sequences where Kitty reporting is unavailable.

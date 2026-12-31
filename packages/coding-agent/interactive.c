@@ -279,6 +279,10 @@ typedef enum tui_action {
     TUI_ACTION_TREE_FILTER_ALL,
     TUI_ACTION_TREE_FILTER_CYCLE_FORWARD,
     TUI_ACTION_TREE_FILTER_CYCLE_BACKWARD,
+    TUI_ACTION_TREE_FOLD_OR_UP,
+    TUI_ACTION_TREE_UNFOLD_OR_DOWN,
+    TUI_ACTION_TREE_EDIT_LABEL,
+    TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP,
     TUI_ACTION_COUNT
 } tui_action_t;
 
@@ -334,6 +338,10 @@ static const tui_action_def_t TUI_ACTIONS[] = {
     {"app.tree.filter.all", "ctrl+a"},
     {"app.tree.filter.cycleForward", "ctrl+o"},
     {"app.tree.filter.cycleBackward", "shift+ctrl+o"},
+    {"app.tree.foldOrUp", "alt+left,ctrl+left"},
+    {"app.tree.unfoldOrDown", "alt+right,ctrl+right"},
+    {"app.tree.editLabel", "shift+l"},
+    {"app.tree.toggleLabelTimestamp", "shift+t"},
 };
 
 _Static_assert(sizeof(TUI_ACTIONS) / sizeof(TUI_ACTIONS[0]) == TUI_ACTION_COUNT,
@@ -969,7 +977,8 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_MISSING_CWD,
     TUI_OVERLAY_CONFIRM_DELETE,
     TUI_OVERLAY_AUTH,
-    TUI_OVERLAY_AUTH_INPUT
+    TUI_OVERLAY_AUTH_INPUT,
+    TUI_OVERLAY_TREE_LABEL
 } tui_overlay_kind_t;
 
 typedef enum tui_session_sort {
@@ -1065,6 +1074,9 @@ typedef struct tui_ui {
     char *sessions_rename_path;
     char *sessions_delete_path;
     tui_tree_filter_t tree_filter;
+    pi_strlist_t tree_folded;
+    bool tree_show_label_timestamps;
+    char *tree_label_target;
     char *pending_session_path;
     bool auth_logout;
     char *auth_provider;
@@ -2520,6 +2532,10 @@ static void tui_overlay_clear(tui_ui_t *ui) {
         free(ui->auth_provider);
         ui->auth_provider = NULL;
     }
+    if (ov->kind == TUI_OVERLAY_TREE_LABEL) {
+        free(ui->tree_label_target);
+        ui->tree_label_target = NULL;
+    }
     for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
     free(ov->items);
     free(ov->filtered);
@@ -3932,9 +3948,9 @@ static void tui_tree_add_children(tui_ui_t *ui, const pi_json *nodes, int depth,
         const pi_json *node = nodes->u.array.items[i];
         if (node == NULL || node->type != PI_JSON_OBJECT) continue;
         const pi_json *entry = pi_json_object_get(node, "entry");
+        const char *id = entry != NULL ? pi_json_value_string(entry, "id", "") : "";
         bool visible = tui_tree_entry_visible(node, leaf_id, filter);
         if (visible && entry != NULL) {
-            const char *id = pi_json_value_string(entry, "id", "");
             char *text = NULL;
             const char *kind = tui_entry_summary(entry, &text);
             if (text == NULL) text = pi_strdup("");
@@ -3944,7 +3960,14 @@ static void tui_tree_add_children(tui_ui_t *ui, const pi_json *nodes, int depth,
             for (int d = 0; d < depth; ++d) pi_buf_append(&label_buf, "  ");
             if (depth > 0) pi_buf_append(&label_buf, "└─ ");
             const char *label = pi_json_value_string(node, "label", NULL);
-            if (label != NULL && label[0] != '\0') pi_buf_appendf(&label_buf, "[%s] ", label);
+            if (label != NULL && label[0] != '\0') {
+                pi_buf_appendf(&label_buf, "[%s]", label);
+                const char *label_ts = pi_json_value_string(node, "labelTimestamp", NULL);
+                if (ui->tree_show_label_timestamps && label_ts != NULL && label_ts[0] != '\0') {
+                    pi_buf_appendf(&label_buf, " @%s", label_ts);
+                }
+                pi_buf_append_char(&label_buf, ' ');
+            }
             pi_buf_appendf(&label_buf, "%s: %s", kind, single);
             char *label_text = pi_buf_steal(&label_buf);
             char *detail = tui_single_line(text, 160);
@@ -3954,8 +3977,11 @@ static void tui_tree_add_children(tui_ui_t *ui, const pi_json *nodes, int depth,
             if (current) ui->overlay.selected = *selectable - 1;
             free(single); free(label_text); free(detail); free(text);
         }
+        bool folded = id[0] != '\0' && pi_strlist_contains(&ui->tree_folded, id) != 0;
         const pi_json *children = pi_json_object_get(node, "children");
-        tui_tree_add_children(ui, children, visible ? depth + 1 : depth, leaf_id, filter, selectable);
+        if (!folded) {
+            tui_tree_add_children(ui, children, visible ? depth + 1 : depth, leaf_id, filter, selectable);
+        }
     }
 }
 
@@ -3975,14 +4001,127 @@ static void tui_open_tree_selector_with_filter(tui_ui_t *ui, tui_tree_filter_t f
         ui->overlay.selected = ui->overlay.filtered_count - 1;
     }
     free(ui->overlay.note);
-    ui->overlay.note = pi_asprintf("Tree filter%s · Ctrl+D default · Ctrl+T no-tools · Ctrl+U user-only · Ctrl+L labeled · Ctrl+A all · Ctrl+O cycle",
-                                   tui_tree_filter_status(filter));
+    if (ui->tree_folded.count > 0) {
+        ui->overlay.note = pi_asprintf("Tree filter%s · %zu folded · Ctrl+D default · Ctrl+T no-tools · Ctrl+U user-only · Ctrl+L labeled · Ctrl+A all · Ctrl+O cycle",
+                                       tui_tree_filter_status(filter), ui->tree_folded.count);
+    } else {
+        ui->overlay.note = pi_asprintf("Tree filter%s · Ctrl+D default · Ctrl+T no-tools · Ctrl+U user-only · Ctrl+L labeled · Ctrl+A all · Ctrl+O cycle",
+                                       tui_tree_filter_status(filter));
+    }
 }
 
 static void tui_open_tree_selector(tui_ui_t *ui) {
+    pi_strlist_free(&ui->tree_folded);
+    pi_strlist_init(&ui->tree_folded);
+    ui->tree_show_label_timestamps = false;
     tui_tree_filter_t filter = tui_tree_filter_from_string(
         pi_ca_settings_string(&ui->runtime->settings, "treeFilterMode", "default"));
     tui_open_tree_selector_with_filter(ui, filter);
+}
+
+
+static void tui_tree_rebuild_preserving(tui_ui_t *ui, const char *selected_id) {
+    tui_tree_filter_t filter = ui->tree_filter;
+    tui_open_tree_selector_with_filter(ui, filter);
+    if (selected_id == NULL || selected_id[0] == '\0') return;
+    for (size_t i = 0; i < ui->overlay.filtered_count; ++i) {
+        const tui_item_t *item = &ui->overlay.items[ui->overlay.filtered[i]];
+        if (item->value != NULL && strcmp(item->value, selected_id) == 0) {
+            ui->overlay.selected = i;
+            break;
+        }
+    }
+}
+
+static bool tui_tree_node_has_children(const pi_ca_session_t *session, const char *id) {
+    if (session == NULL || id == NULL || id[0] == '\0') return false;
+    const pi_json *entries = pi_ca_session_entries(session);
+    for (size_t i = 0; entries != NULL && i < entries->u.array.count; ++i) {
+        const pi_json *entry = entries->u.array.items[i];
+        if (strcmp(pi_json_value_string(entry, "parentId", ""), id) == 0) return true;
+    }
+    return false;
+}
+
+static char *tui_tree_label_for(const pi_ca_session_t *session, const char *target_id) {
+    char *result = NULL;
+    const pi_json *entries = session != NULL ? pi_ca_session_entries(session) : NULL;
+    for (size_t i = 0; entries != NULL && i < entries->u.array.count; ++i) {
+        const pi_json *entry = entries->u.array.items[i];
+        if (strcmp(pi_json_value_string(entry, "type", ""), "label") != 0) continue;
+        if (strcmp(pi_json_value_string(entry, "targetId", ""), target_id) != 0) continue;
+        const char *label = pi_json_value_string(entry, "label", NULL);
+        free(result);
+        result = label != NULL ? pi_strdup(label) : NULL;
+    }
+    return result;
+}
+
+static void tui_tree_fold_remove(tui_ui_t *ui, const char *id) {
+    if (id == NULL) return;
+    for (size_t i = 0; i < ui->tree_folded.count; ++i) {
+        if (strcmp(ui->tree_folded.items[i], id) != 0) continue;
+        free(ui->tree_folded.items[i]);
+        for (size_t j = i + 1; j < ui->tree_folded.count; ++j) {
+            ui->tree_folded.items[j - 1] = ui->tree_folded.items[j];
+        }
+        ui->tree_folded.count--;
+        return;
+    }
+}
+
+static void tui_tree_fold_or_up(tui_ui_t *ui) {
+    tui_item_t *selected = tui_overlay_selected(ui);
+    if (selected == NULL || selected->value == NULL) return;
+    char *id = pi_strdup(selected->value);
+    bool folded = pi_strlist_contains(&ui->tree_folded, id) != 0;
+    if (!folded && tui_tree_node_has_children(ui->runtime->session, id)) {
+        pi_strlist_push(&ui->tree_folded, id);
+        tui_tree_rebuild_preserving(ui, id);
+    } else {
+        tui_overlay_move(ui, -1);
+    }
+    free(id);
+}
+
+static void tui_tree_unfold_or_down(tui_ui_t *ui) {
+    tui_item_t *selected = tui_overlay_selected(ui);
+    if (selected == NULL || selected->value == NULL) return;
+    char *id = pi_strdup(selected->value);
+    if (pi_strlist_contains(&ui->tree_folded, id) != 0) {
+        tui_tree_fold_remove(ui, id);
+        tui_tree_rebuild_preserving(ui, id);
+    } else {
+        tui_overlay_move(ui, 1);
+    }
+    free(id);
+}
+
+static void tui_tree_begin_label_edit(tui_ui_t *ui) {
+    tui_item_t *selected = tui_overlay_selected(ui);
+    if (selected == NULL || selected->value == NULL || selected->value[0] == '\0') return;
+    char *id = pi_strdup(selected->value);
+    char *label = tui_tree_label_for(ui->runtime->session, id);
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_TREE_LABEL;
+    ui->overlay.max_visible = 10;
+    ui->tree_label_target = pi_strdup(id);
+    tui_sessions_set_filter(ui, label != NULL ? label : "");
+    ui->overlay.note = pi_strdup("Enter save · Esc cancel · empty clears the label");
+    free(label);
+    free(id);
+}
+
+static void tui_tree_finish_label_edit(tui_ui_t *ui) {
+    char *name = pi_str_trim_dup(ui->overlay.filter != NULL ? ui->overlay.filter : "");
+    if (ui->tree_label_target != NULL && ui->tree_label_target[0] != '\0') {
+        pi_ca_session_append_label(ui->runtime->session, ui->tree_label_target,
+                                   name[0] != '\0' ? name : NULL);
+    }
+    free(name);
+    free(ui->tree_label_target);
+    ui->tree_label_target = NULL;
+    tui_open_tree_selector_with_filter(ui, ui->tree_filter);
 }
 
 static void tui_sync_agent_messages(tui_ui_t *ui) {
@@ -4328,6 +4467,42 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         }
         return;
     }
+    if (ov->kind == TUI_OVERLAY_TREE_LABEL) {
+        if (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C) {
+            free(ui->tree_label_target);
+            ui->tree_label_target = NULL;
+            tui_open_tree_selector_with_filter(ui, ui->tree_filter);
+            return;
+        }
+        if (key->type == PI_KEY_ENTER) {
+            tui_tree_finish_label_edit(ui);
+            return;
+        }
+        if (key->type == PI_KEY_BACKSPACE || key->type == PI_KEY_DELETE) {
+            if (ov->filter_len > 0) {
+                size_t pos = ov->filter_len;
+                while (pos > 0 && ((unsigned char)ov->filter[pos - 1] & 0xC0) == 0x80) pos--;
+                if (pos > 0) pos--;
+                ov->filter_len = pos;
+                ov->filter[pos] = '\0';
+            }
+            return;
+        }
+        if (key->type == PI_KEY_CHAR && key->text_len > 0 &&
+            memchr(key->text, '\n', key->text_len) == NULL &&
+            memchr(key->text, '\r', key->text_len) == NULL) {
+            if (ov->filter_len + key->text_len + 1 > ov->filter_cap) {
+                size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+                while (cap < ov->filter_len + key->text_len + 1) cap *= 2;
+                ov->filter = pi_realloc(ov->filter, cap);
+                ov->filter_cap = cap;
+            }
+            memcpy(ov->filter + ov->filter_len, key->text, key->text_len);
+            ov->filter_len += key->text_len;
+            ov->filter[ov->filter_len] = '\0';
+        }
+        return;
+    }
     if (ov->kind == TUI_OVERLAY_SESSIONS && ui->sessions_renaming) {
         if (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C) {
             free(ui->sessions_rename_path);
@@ -4435,6 +4610,17 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         return;
     }
     if (ov->kind == TUI_OVERLAY_TREE) {
+        if (tui_action_matches(ui, TUI_ACTION_TREE_FOLD_OR_UP, key)) { tui_tree_fold_or_up(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_TREE_UNFOLD_OR_DOWN, key)) { tui_tree_unfold_or_down(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_TREE_EDIT_LABEL, key)) { tui_tree_begin_label_edit(ui); return; }
+        if (tui_action_matches(ui, TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP, key)) {
+            ui->tree_show_label_timestamps = !ui->tree_show_label_timestamps;
+            tui_item_t *selected = tui_overlay_selected(ui);
+            char *selected_id = selected != NULL && selected->value != NULL ? pi_strdup(selected->value) : NULL;
+            tui_tree_rebuild_preserving(ui, selected_id);
+            free(selected_id);
+            return;
+        }
         tui_tree_filter_t next = ui->tree_filter;
         bool changed = true;
         if (tui_action_matches(ui, TUI_ACTION_TREE_FILTER_DEFAULT, key)) next = TUI_TREE_FILTER_DEFAULT;
@@ -4452,6 +4638,8 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
             next = (tui_tree_filter_t)(((int)ui->tree_filter + 4) % 5);
         else changed = false;
         if (changed) {
+            pi_strlist_free(&ui->tree_folded);
+            pi_strlist_init(&ui->tree_folded);
             tui_open_tree_selector_with_filter(ui, next);
             return;
         }
@@ -4605,6 +4793,42 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         tui_add_rule(out, width, &TC_BORDER);
         return;
     }
+    if (ov->kind == TUI_OVERLAY_TREE_LABEL) {
+        tui_add_rule(out, width, &TC_BORDER);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b;
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Edit Label", &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        if (ui->tree_label_target != NULL && ui->tree_label_target[0] != '\0') {
+            pi_buf_init(&b);
+            tui_append_styled(&b, ui->tree_label_target, &TC_MUTED, NULL, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+            pi_buf_free(&b);
+        }
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "> ", &TC_ACCENT, NULL, 0);
+        if (ov->filter != NULL && ov->filter[0] != '\0') tui_append_styled(&b, ov->filter, &TC_TEXT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Enter save · Esc cancel", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+        pi_buf_free(&b);
+        if (ov->note != NULL && ov->note[0] != '\0') {
+            tui_add_blank_line(out, width, 0, NULL);
+            pi_buf_init(&b);
+            tui_append_styled(&b, ov->note, &TC_MUTED, NULL, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+            pi_buf_free(&b);
+        }
+        tui_add_rule(out, width, &TC_BORDER);
+        return;
+    }
+
     if (ov->kind == TUI_OVERLAY_SEARCH) {
         tui_add_rule(out, width, &TC_BORDER);
         tui_add_blank_line(out, width, 0, NULL);
@@ -6084,7 +6308,7 @@ static bool tui_action_is_overlay_only(int action) {
            (action >= TUI_ACTION_SESSION_TOGGLE_NAMED_FILTER &&
             action <= TUI_ACTION_SESSION_DELETE_NONINVASIVE) ||
            (action >= TUI_ACTION_TREE_FILTER_DEFAULT &&
-            action <= TUI_ACTION_TREE_FILTER_CYCLE_BACKWARD);
+            action <= TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP);
 }
 
 static int tui_action_for_key(tui_ui_t *ui, const pi_key_event_t *key) {
@@ -6440,6 +6664,7 @@ static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
     pi_editor_init(&ui->editor);
     tui_lines_init(&ui->transcript);
     pi_strlist_init(&ui->notices);
+    pi_strlist_init(&ui->tree_folded);
     ui->messages = pi_json_new_array();
     ui->live_text_cap = 256;
     ui->live_text = pi_malloc(ui->live_text_cap);
@@ -6459,6 +6684,7 @@ static void tui_free_state(tui_ui_t *ui) {
     tui_search_clear(ui);
     free(ui->ac_matches);
     pi_strlist_free(&ui->notices);
+    pi_strlist_free(&ui->tree_folded);
     pi_json_free(ui->messages);
     tui_lines_free(&ui->transcript);
     pi_editor_free(&ui->editor);
@@ -6472,6 +6698,7 @@ static void tui_free_state(tui_ui_t *ui) {
     free(ui->sessions_rename_path);
     free(ui->sessions_delete_path);
     free(ui->auth_provider);
+    free(ui->tree_label_target);
     tui_keybindings_clear(ui);
     pthread_mutex_destroy(&ui->event_mutex);
 }

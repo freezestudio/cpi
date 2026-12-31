@@ -92,6 +92,18 @@
 - Added PTY coverage for default/all filters, filter cycling, labeled-only
   filtering, the persisted setting, and keybinding overrides.
 
+### Tree folding and label editing
+
+- Added configurable `app.tree.foldOrUp` / `app.tree.unfoldOrDown` actions
+  (Alt/Ctrl+Left/Right by default) that fold branches to hide descendants and
+  unfold them again, with the folded count shown in the tree selector note.
+- Added `app.tree.editLabel` (Shift+L) with an in-place label editor that
+  appends a session `label` entry and reopens the tree, where an empty value
+  clears the label. `app.tree.toggleLabelTimestamp` (Shift+T) shows or hides
+  each label's timestamp.
+- Added PTY coverage for fold/unfold state, label timestamp display, label
+  editing, and label persistence in the session JSONL.
+
 ### Session picker reliability
 
 - Session listings now sort by sub-second file modification time with
