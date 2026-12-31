@@ -210,6 +210,7 @@ char *pi_ca_session_continue_path(const char *cwd, const char *agent_dir, const 
 char *pi_ca_session_find_path(const char *cwd, const char *agent_dir, const char *session_dir,
                               const char *id, char **error);
 pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool all_projects);
+void pi_ca_collect_files(const char *root, pi_strlist_t *out, int limit);
 int pi_ca_session_valid_id(const char *id);
 char *pi_ca_session_new_id(void);
 int pi_ca_session_export_html(const pi_ca_session_t *session, const char *output_path, char **error);

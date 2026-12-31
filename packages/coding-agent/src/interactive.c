@@ -26,20 +26,90 @@ typedef struct tui_color {
     int c256;
 } tui_color_t;
 
-static const tui_color_t TC_TEXT = {224, 225, 231, 252};
-static const tui_color_t TC_MUTED = {158, 161, 173, 245};
-static const tui_color_t TC_DIM = {112, 115, 131, 241};
-static const tui_color_t TC_ACCENT = {199, 143, 222, 177};
-static const tui_color_t TC_BORDER = {121, 125, 143, 243};
-static const tui_color_t TC_SUCCESS = {124, 219, 176, 114};
-static const tui_color_t TC_ERROR = {228, 142, 126, 209};
-static const tui_color_t TC_WARNING = {216, 215, 116, 185};
-static const tui_color_t TC_CORAL = {228, 138, 122, 210};
-static const tui_color_t TC_YELLOW = {234, 182, 93, 221};
-static const tui_color_t TC_BLUE = {127, 155, 224, 111};
-static const tui_color_t TC_GREEN = {124, 219, 176, 114};
-static const tui_color_t TC_VIOLET = {201, 143, 226, 177};
-static const tui_color_t TC_USER_BG = {42, 53, 90, 60};
+typedef struct tui_palette {
+    tui_color_t text;
+    tui_color_t muted;
+    tui_color_t dim;
+    tui_color_t accent;
+    tui_color_t border;
+    tui_color_t success;
+    tui_color_t error;
+    tui_color_t warning;
+    tui_color_t coral;
+    tui_color_t yellow;
+    tui_color_t blue;
+    tui_color_t green;
+    tui_color_t violet;
+    tui_color_t user_bg;
+} tui_palette_t;
+
+static const tui_palette_t TUI_DARK_PALETTE = {
+    {224, 225, 231, 252}, {158, 161, 173, 245}, {112, 115, 131, 241},
+    {199, 143, 222, 177}, {121, 125, 143, 243}, {124, 219, 176, 114},
+    {228, 142, 126, 209}, {216, 215, 116, 185}, {228, 138, 122, 210},
+    {234, 182, 93, 221}, {127, 155, 224, 111}, {124, 219, 176, 114},
+    {201, 143, 226, 177}, {42, 53, 90, 60}
+};
+
+static const tui_palette_t TUI_LIGHT_PALETTE = {
+    {59, 63, 65, 237}, {103, 113, 118, 242}, {135, 144, 149, 245},
+    {116, 89, 180, 97}, {61, 142, 179, 67}, {51, 126, 88, 65},
+    {200, 37, 61, 161}, {143, 104, 2, 94}, {200, 90, 80, 167},
+    {143, 104, 2, 94}, {47, 120, 153, 30}, {51, 126, 88, 65},
+    {116, 89, 180, 97}, {223, 231, 236, 254}
+};
+
+static tui_palette_t TUI_PALETTE = {
+    {224, 225, 231, 252}, {158, 161, 173, 245}, {112, 115, 131, 241},
+    {199, 143, 222, 177}, {121, 125, 143, 243}, {124, 219, 176, 114},
+    {228, 142, 126, 209}, {216, 215, 116, 185}, {228, 138, 122, 210},
+    {234, 182, 93, 221}, {127, 155, 224, 111}, {124, 219, 176, 114},
+    {201, 143, 226, 177}, {42, 53, 90, 60}
+};
+
+#define TC_TEXT TUI_PALETTE.text
+#define TC_MUTED TUI_PALETTE.muted
+#define TC_DIM TUI_PALETTE.dim
+#define TC_ACCENT TUI_PALETTE.accent
+#define TC_BORDER TUI_PALETTE.border
+#define TC_SUCCESS TUI_PALETTE.success
+#define TC_ERROR TUI_PALETTE.error
+#define TC_WARNING TUI_PALETTE.warning
+#define TC_CORAL TUI_PALETTE.coral
+#define TC_YELLOW TUI_PALETTE.yellow
+#define TC_BLUE TUI_PALETTE.blue
+#define TC_GREEN TUI_PALETTE.green
+#define TC_VIOLET TUI_PALETTE.violet
+#define TC_USER_BG TUI_PALETTE.user_bg
+
+static bool tui_terminal_is_light(void) {
+    const char *value = getenv("COLORFGBG");
+    if (value == NULL || value[0] == '\0') return false;
+    const char *bg = strrchr(value, ';');
+    bg = bg != NULL ? bg + 1 : value;
+    char *end = NULL;
+    long index = strtol(bg, &end, 10);
+    if (end == bg || index < 0) return false;
+    return index >= 7;
+}
+
+static bool tui_theme_is_light(const char *name) {
+    if (name == NULL || name[0] == '\0' || strcmp(name, "system") == 0) return tui_terminal_is_light();
+    const char *slash = strchr(name, '/');
+    if (slash != NULL) {
+        const char *chosen = tui_terminal_is_light() ? name : slash + 1;
+        size_t len = tui_terminal_is_light() ? (size_t)(slash - name) : strlen(chosen);
+        char *theme = pi_strndup(chosen, len);
+        bool light = strcmp(theme, "light") == 0;
+        free(theme);
+        return light;
+    }
+    return strcmp(name, "light") == 0;
+}
+
+static void tui_apply_theme(bool light) {
+    TUI_PALETTE = light ? TUI_LIGHT_PALETTE : TUI_DARK_PALETTE;
+}
 
 #define TUI_ATTR_BOLD 1
 #define TUI_ATTR_ITALIC 2
@@ -530,6 +600,15 @@ typedef struct tui_item {
     bool checked;
 } tui_item_t;
 
+typedef struct tui_file_match {
+    char *label;
+    char *description;
+    char *value;
+    bool is_dir;
+    double score;
+    int depth;
+} tui_file_match_t;
+
 typedef enum tui_overlay_kind {
     TUI_OVERLAY_NONE = 0,
     TUI_OVERLAY_MODEL,
@@ -537,7 +616,8 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_SETTINGS,
     TUI_OVERLAY_SESSIONS,
     TUI_OVERLAY_FORK,
-    TUI_OVERLAY_TREE
+    TUI_OVERLAY_TREE,
+    TUI_OVERLAY_SEARCH
 } tui_overlay_kind_t;
 
 typedef struct tui_overlay {
@@ -593,6 +673,19 @@ typedef struct tui_ui {
     size_t ac_selected;
     bool ac_open;
     bool ac_dismissed;
+    tui_file_match_t *file_ac_matches;
+    size_t file_ac_count;
+    size_t file_ac_cap;
+    size_t file_ac_selected;
+    size_t file_ac_row;
+    size_t file_ac_start;
+    size_t file_ac_end;
+    bool file_ac_open;
+    bool file_ac_dismissed;
+    size_t *search_lines;
+    size_t search_count;
+    size_t search_cap;
+    size_t search_selected;
     int autocomplete_max;
     tui_overlay_t overlay;
     tui_stats_t stats;
@@ -665,6 +758,7 @@ static void tui_event_queue_clear(tui_ui_t *ui) {
 
 /* Forward declarations. */
 static void tui_rebuild_transcript(tui_ui_t *ui);
+static void tui_search_update(tui_ui_t *ui, bool reset_selection);
 static void tui_refresh_stats(tui_ui_t *ui);
 static void tui_load_messages(tui_ui_t *ui);
 static void tui_ac_refresh(tui_ui_t *ui);
@@ -1438,6 +1532,105 @@ static void tui_rebuild_transcript(tui_ui_t *ui) {
             tui_free_lines_array(lines, count);
         }
     }
+    if (ui->overlay.kind == TUI_OVERLAY_SEARCH) tui_search_update(ui, false);
+}
+
+static char *tui_strip_ansi(const char *text) {
+    pi_buf_t out;
+    pi_buf_init(&out);
+    if (text == NULL) return pi_buf_steal(&out);
+    for (const char *p = text; *p != '\0';) {
+        if ((unsigned char)*p != 0x1b) {
+            pi_buf_append_char(&out, *p++);
+            continue;
+        }
+        p++;
+        if (*p == '[') {
+            p++;
+            while (*p != '\0' && (*p < 0x40 || *p > 0x7e)) p++;
+            if (*p != '\0') p++;
+        } else if (*p == ']') {
+            p++;
+            while (*p != '\0' && *p != '\a') {
+                if (*p == '\x1b' && p[1] == '\\') { p += 2; break; }
+                p++;
+            }
+            if (*p == '\a') p++;
+        } else if (*p != '\0') {
+            p++;
+        }
+    }
+    return pi_buf_steal(&out);
+}
+
+static void tui_search_clear(tui_ui_t *ui) {
+    free(ui->search_lines);
+    ui->search_lines = NULL;
+    ui->search_count = 0;
+    ui->search_cap = 0;
+    ui->search_selected = 0;
+}
+
+static void tui_search_scroll_to(tui_ui_t *ui, size_t line) {
+    size_t total = ui->transcript.count;
+    if (total == 0) return;
+    if (line >= total) line = total - 1;
+    size_t visible = (size_t)(ui->screen.height > 0 ? ui->screen.height / 2 : 10);
+    if (visible < 3) visible = 3;
+    size_t end = total > ui->chat_scroll ? total - ui->chat_scroll : 0;
+    size_t start = end > visible ? end - visible : 0;
+    if (line >= start && line < end) return;
+    size_t desired_end = line + (visible > 2 ? visible - 2 : 1);
+    if (desired_end > total) desired_end = total;
+    ui->chat_scroll = total - desired_end;
+}
+
+static void tui_search_update(tui_ui_t *ui, bool reset_selection) {
+    ui->search_count = 0;
+    const char *query = ui->overlay.filter != NULL ? ui->overlay.filter : "";
+    if (query[0] == '\0') {
+        ui->search_selected = 0;
+        return;
+    }
+    char *needle = pi_str_lower(query);
+    for (size_t i = 0; needle != NULL && i < ui->transcript.count; ++i) {
+        char *plain = tui_strip_ansi(ui->transcript.items[i]);
+        char *lower = pi_str_lower(plain);
+        bool match = lower != NULL && strstr(lower, needle) != NULL;
+        free(lower);
+        free(plain);
+        if (!match) continue;
+        if (ui->search_count == ui->search_cap) {
+            size_t cap = ui->search_cap == 0 ? 16 : ui->search_cap * 2;
+            ui->search_lines = pi_realloc(ui->search_lines, cap * sizeof(size_t));
+            ui->search_cap = cap;
+        }
+        ui->search_lines[ui->search_count++] = i;
+    }
+    free(needle);
+    if (ui->search_count == 0) {
+        ui->search_selected = 0;
+        return;
+    }
+    if (reset_selection || ui->search_selected >= ui->search_count) ui->search_selected = 0;
+    tui_search_scroll_to(ui, ui->search_lines[ui->search_selected]);
+}
+
+static void tui_search_move(tui_ui_t *ui, int direction) {
+    if (ui->search_count == 0) return;
+    if (direction > 0) ui->search_selected = (ui->search_selected + 1) % ui->search_count;
+    else ui->search_selected = (ui->search_selected + ui->search_count - 1) % ui->search_count;
+    tui_search_scroll_to(ui, ui->search_lines[ui->search_selected]);
+}
+
+static char *tui_search_current_preview(tui_ui_t *ui) {
+    if (ui->search_count == 0 || ui->search_selected >= ui->search_count) return pi_strdup("");
+    size_t line = ui->search_lines[ui->search_selected];
+    if (line >= ui->transcript.count) return pi_strdup("");
+    char *plain = tui_strip_ansi(ui->transcript.items[line]);
+    char *trimmed = pi_str_trim_dup(plain);
+    free(plain);
+    return trimmed;
 }
 
 static void tui_load_messages(tui_ui_t *ui) {
@@ -1568,6 +1761,259 @@ static void tui_ac_render(tui_ui_t *ui, tui_lines_t *out, int width) {
 }
 
 /* ------------------------------------------------------------------ */
+/* @file autocomplete                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct tui_file_candidate {
+    const char *relative;
+    bool is_dir;
+    double score;
+    int depth;
+    size_t length;
+} tui_file_candidate_t;
+
+static void tui_file_ac_clear(tui_ui_t *ui) {
+    for (size_t i = 0; i < ui->file_ac_count; ++i) {
+        free(ui->file_ac_matches[i].label);
+        free(ui->file_ac_matches[i].description);
+        free(ui->file_ac_matches[i].value);
+    }
+    free(ui->file_ac_matches);
+    ui->file_ac_matches = NULL;
+    ui->file_ac_count = 0;
+    ui->file_ac_cap = 0;
+}
+
+static bool tui_file_ac_token(const tui_ui_t *ui, size_t *row_out, size_t *start_out,
+                              size_t *end_out, char **query_out) {
+    if (ui->editor.line_count == 0 || ui->editor.row >= ui->editor.line_count) return false;
+    const char *line = ui->editor.lines[ui->editor.row];
+    if (line == NULL) line = "";
+    size_t len = strlen(line);
+    size_t end = ui->editor.col <= len ? ui->editor.col : len;
+    if (end == 0) return false;
+    size_t start = end;
+    while (start > 0) {
+        unsigned char c = (unsigned char)line[start - 1];
+        if (isspace(c) || c == '(' || c == '[' || c == '{' || c == '"' ||
+            c == '\'' || c == '`' || c == ',' || c == ';') {
+            break;
+        }
+        start--;
+    }
+    if (line[start] != '@' || start + 1 > end) return false;
+    for (size_t i = start + 1; i < end; ++i) {
+        if (line[i] == '"' || line[i] == '\'') return false;
+    }
+    if (query_out != NULL) *query_out = pi_strndup(line + start + 1, end - start - 1);
+    if (row_out != NULL) *row_out = ui->editor.row;
+    if (start_out != NULL) *start_out = start;
+    if (end_out != NULL) *end_out = end;
+    return true;
+}
+
+static int tui_file_candidate_cmp(const void *left, const void *right) {
+    const tui_file_candidate_t *a = left;
+    const tui_file_candidate_t *b = right;
+    if (a->score > b->score) return -1;
+    if (a->score < b->score) return 1;
+    if (a->depth != b->depth) return a->depth < b->depth ? -1 : 1;
+    if (a->length != b->length) return a->length < b->length ? -1 : 1;
+    return strcmp(a->relative, b->relative);
+}
+
+static double tui_file_candidate_score(const char *basename, const char *query, bool is_dir) {
+    if (query[0] == '\0') return 1.0;
+    char *base_lower = pi_str_lower(basename);
+    char *query_lower = pi_str_lower(query);
+    double score = 0.0;
+    if (base_lower != NULL && query_lower != NULL) {
+        if (strcmp(base_lower, query_lower) == 0) score = 100.0;
+        else if (strncmp(base_lower, query_lower, strlen(query_lower)) == 0) score = 80.0;
+        else if (strstr(base_lower, query_lower) != NULL) score = 50.0;
+        else {
+            FuzzyMatch match = pi_fuzzy_match(query, basename);
+            if (match.matches) score = 10.0;
+        }
+    }
+    if (is_dir && score > 0.0) score += 10.0;
+    free(base_lower);
+    free(query_lower);
+    return score;
+}
+
+static void tui_file_ac_build(tui_ui_t *ui, const char *query) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const char *last_slash = strrchr(query, '/');
+    char *display_base = NULL;
+    char *suffix = NULL;
+    char *root = NULL;
+    if (last_slash != NULL) {
+        display_base = pi_strndup(query, (size_t)(last_slash - query) + 1);
+        suffix = pi_strdup(last_slash + 1);
+        if (display_base[0] == '~' || display_base[0] == '/') root = pi_path_expand_home(display_base);
+        else root = pi_path_join(runtime->cwd, display_base);
+    } else if (query[0] == '~' && query[1] == '\0') {
+        display_base = pi_strdup("~/");
+        suffix = pi_strdup("");
+        root = pi_path_expand_home("~/");
+    } else {
+        display_base = pi_strdup("");
+        suffix = pi_strdup(query);
+        root = pi_strdup(runtime->cwd);
+    }
+    if (root == NULL || !pi_path_is_dir(root)) {
+        free(display_base);
+        free(suffix);
+        free(root);
+        return;
+    }
+
+    pi_strlist_t paths;
+    pi_strlist_init(&paths);
+    pi_ca_collect_files(root, &paths, 20000);
+    tui_file_candidate_t *candidates = NULL;
+    size_t candidate_count = 0;
+    if (paths.count > 0) candidates = pi_malloc(paths.count * sizeof(*candidates));
+    for (size_t i = 0; i < paths.count; ++i) {
+        const char *relative = paths.items[i];
+        char *basename = pi_path_basename(relative);
+        char *full = pi_path_join(root, relative);
+        struct stat st;
+        bool is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+        double score = tui_file_candidate_score(basename, suffix, is_dir);
+        if (score > 0.0) {
+            tui_file_candidate_t *candidate = &candidates[candidate_count++];
+            candidate->relative = relative;
+            candidate->is_dir = is_dir;
+            candidate->score = score;
+            candidate->length = strlen(relative);
+            candidate->depth = 1;
+            for (const char *p = relative; *p != '\0'; ++p) {
+                if (*p == '/') candidate->depth++;
+            }
+        }
+        free(basename);
+        free(full);
+    }
+    if (candidate_count > 1) {
+        qsort(candidates, candidate_count, sizeof(*candidates), tui_file_candidate_cmp);
+    }
+    size_t limit = candidate_count > 20 ? 20 : candidate_count;
+    for (size_t i = 0; i < limit; ++i) {
+        const tui_file_candidate_t *candidate = &candidates[i];
+        const char *relative = candidate->relative;
+        char *basename = pi_path_basename(relative);
+        char *display = pi_asprintf("%s%s", display_base, relative);
+        if (ui->file_ac_count == ui->file_ac_cap) {
+            size_t cap = ui->file_ac_cap == 0 ? 8 : ui->file_ac_cap * 2;
+            ui->file_ac_matches = pi_realloc(ui->file_ac_matches, cap * sizeof(*ui->file_ac_matches));
+            ui->file_ac_cap = cap;
+        }
+        tui_file_match_t *match = &ui->file_ac_matches[ui->file_ac_count++];
+        memset(match, 0, sizeof(*match));
+        match->label = candidate->is_dir ? pi_asprintf("%s/", basename) : pi_strdup(basename);
+        match->description = pi_strdup(display);
+        match->value = candidate->is_dir ? pi_asprintf("%s/", display) : pi_strdup(display);
+        match->is_dir = candidate->is_dir;
+        match->score = candidate->score;
+        match->depth = candidate->depth;
+        free(basename);
+        free(display);
+    }
+    free(candidates);
+    pi_strlist_free(&paths);
+    free(display_base);
+    free(suffix);
+    free(root);
+}
+
+static void tui_file_ac_refresh(tui_ui_t *ui) {
+    ui->file_ac_open = false;
+    tui_file_ac_clear(ui);
+    if (ui->file_ac_dismissed || ui->ac_open) return;
+    size_t row = 0, start = 0, end = 0;
+    char *query = NULL;
+    if (!tui_file_ac_token(ui, &row, &start, &end, &query)) return;
+    tui_file_ac_build(ui, query);
+    free(query);
+    if (ui->file_ac_count == 0) return;
+    if (ui->file_ac_selected >= ui->file_ac_count) ui->file_ac_selected = ui->file_ac_count - 1;
+    ui->file_ac_row = row;
+    ui->file_ac_start = start;
+    ui->file_ac_end = end;
+    ui->file_ac_open = true;
+}
+
+static bool tui_file_ac_accept(tui_ui_t *ui) {
+    if (!ui->file_ac_open || ui->file_ac_selected >= ui->file_ac_count) return false;
+    const tui_file_match_t *match = &ui->file_ac_matches[ui->file_ac_selected];
+    bool quoted = strpbrk(match->value, " \t\n") != NULL;
+    pi_buf_t replacement;
+    pi_buf_init(&replacement);
+    pi_buf_append(&replacement, quoted ? "@\"" : "@");
+    pi_buf_append(&replacement, match->value);
+    if (quoted) pi_buf_append_char(&replacement, '"');
+    if (!match->is_dir) pi_buf_append_char(&replacement, ' ');
+    pi_editor_replace_range(&ui->editor, ui->file_ac_row, ui->file_ac_start,
+                            ui->file_ac_end, pi_buf_cstr(&replacement));
+    pi_buf_free(&replacement);
+    ui->file_ac_open = false;
+    ui->file_ac_dismissed = true;
+    ui->file_ac_selected = 0;
+    return true;
+}
+
+static void tui_file_ac_render(tui_ui_t *ui, tui_lines_t *out, int width) {
+    if (!ui->file_ac_open || ui->file_ac_count == 0) return;
+    int max_visible = tui_ac_visible_limit(ui);
+    size_t start = ui->file_ac_selected >= (size_t)max_visible
+        ? ui->file_ac_selected - (size_t)max_visible + 1 : 0;
+    size_t end = start + (size_t)max_visible;
+    if (end > ui->file_ac_count) end = ui->file_ac_count;
+    if (end - start < (size_t)max_visible) {
+        start = end >= (size_t)max_visible ? end - (size_t)max_visible : 0;
+    }
+    size_t primary_width = 0;
+    for (size_t i = start; i < end; ++i) {
+        size_t w = strlen(ui->file_ac_matches[i].label);
+        if (w > primary_width) primary_width = w;
+    }
+    primary_width += 2;
+    for (size_t i = start; i < end; ++i) {
+        const tui_file_match_t *match = &ui->file_ac_matches[i];
+        bool selected = i == ui->file_ac_selected;
+        pi_buf_t b;
+        pi_buf_init(&b);
+        if (selected) tui_begin_style(&b, &TC_ACCENT, NULL, 0);
+        else tui_begin_style(&b, &TC_TEXT, NULL, 0);
+        pi_buf_append(&b, selected ? "→ " : "  ");
+        pi_buf_append(&b, match->label);
+        for (size_t p = strlen(match->label); p < primary_width; ++p) pi_buf_append_char(&b, ' ');
+        if (selected) {
+            pi_buf_append(&b, match->description);
+            tui_reset_style(&b);
+        } else {
+            tui_reset_style(&b);
+            tui_begin_style(&b, &TC_MUTED, NULL, 0);
+            pi_buf_append(&b, match->description);
+            tui_reset_style(&b);
+        }
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+    }
+    if (ui->file_ac_count > (size_t)max_visible) {
+        char *scroll = pi_asprintf("  (%zu/%zu)", ui->file_ac_selected + 1, ui->file_ac_count);
+        pi_buf_t b;
+        pi_buf_init(&b);
+        tui_append_styled(&b, scroll, &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        free(scroll);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Overlay helpers and model/thinking/session selectors                */
 /* ------------------------------------------------------------------ */
 
@@ -1581,6 +2027,7 @@ static void tui_item_free(tui_item_t *item) {
 
 static void tui_overlay_clear(tui_ui_t *ui) {
     tui_overlay_t *ov = &ui->overlay;
+    if (ov->kind == TUI_OVERLAY_SEARCH) tui_search_clear(ui);
     for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
     free(ov->items);
     free(ov->filtered);
@@ -1740,6 +2187,7 @@ typedef enum tui_setting_field {
     TUI_SET_QUIET_STARTUP,
     TUI_SET_DOUBLE_ESCAPE,
     TUI_SET_HTTP_TIMEOUT,
+    TUI_SET_THEME,
     TUI_SET_GENERIC
 } tui_setting_field_t;
 
@@ -1773,7 +2221,7 @@ static const char *const TUI_VALUES_TUI_MODE[] = {"regular", "fullscreen", NULL}
 static const char *const TUI_VALUES_EXIT_OUTPUT[] = {"transcript", "resume-hint", NULL};
 static const char *const TUI_VALUES_SCROLLBAR[] = {"auto", "always", "hidden", NULL};
 static const char *const TUI_VALUES_WHEEL[] = {"auto", "1", "2", "3", "5", "10", NULL};
-static const char *const TUI_VALUES_THEME[] = {"dark", "light", NULL};
+static const char *const TUI_VALUES_THEME[] = {"system", "light", "dark", "light/dark", NULL};
 
 static const tui_setting_def_t TUI_SETTING_DEFS[] = {
     {"Auto-compact", "compaction.enabled", "Automatically compact context when it gets too large", TUI_SETTING_BOOL, TUI_SET_AUTO_COMPACT, 0, 0, 0, NULL, NULL},
@@ -1810,7 +2258,7 @@ static const tui_setting_def_t TUI_SETTING_DEFS[] = {
     {"Fullscreen scrollbar", "fullscreenScrollbar", "Scrollbar behavior in fullscreen mode; has no effect in regular mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_SCROLLBAR, "auto"},
     {"Fullscreen copy on select", "fullscreenCopyOnSelect", "Automatically copy selected text in fullscreen mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_BOOL, "true"},
     {"Fullscreen wheel scrolling", "fullscreenWheelScrollLines", "Lines per mouse-wheel event in fullscreen mode", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_WHEEL, "auto"},
-    {"Theme", "theme", "Color theme for the interface", TUI_SETTING_ENUM, TUI_SET_GENERIC, 0, 0, 0, TUI_VALUES_THEME, "dark"},
+    {"Theme", "theme", "Color theme for the interface", TUI_SETTING_ENUM, TUI_SET_THEME, 0, 0, 0, TUI_VALUES_THEME, "system"},
     {NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL}
 };
 
@@ -1894,6 +2342,10 @@ static void tui_setting_apply(tui_ui_t *ui, const tui_setting_def_t *def) {
             case TUI_SET_DOUBLE_ESCAPE:
                 free(ui->double_escape_action);
                 ui->double_escape_action = pi_strdup(next_value);
+                break;
+            case TUI_SET_THEME:
+                tui_apply_theme(tui_theme_is_light(next_value));
+                tui_rebuild_transcript(ui);
                 break;
             default: break;
         }
@@ -2216,9 +2668,61 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
     }
 }
 
+static void tui_open_search(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_SEARCH;
+    ui->overlay.max_visible = 10;
+    ui->ac_open = false;
+    ui->ac_dismissed = false;
+    ui->file_ac_open = false;
+    ui->file_ac_dismissed = false;
+    tui_file_ac_clear(ui);
+    tui_search_update(ui, true);
+}
+
 static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
     tui_overlay_t *ov = &ui->overlay;
     (void)running;
+    if (ov->kind == TUI_OVERLAY_SEARCH) {
+        if (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C) {
+            tui_overlay_clear(ui);
+            return;
+        }
+        if (key->type == PI_KEY_ENTER || key->type == PI_KEY_SHIFT_ENTER) {
+            tui_search_move(ui, key->type == PI_KEY_SHIFT_ENTER || key->shift ? -1 : 1);
+            return;
+        }
+        if (key->type == PI_KEY_CTRL_G) {
+            tui_search_move(ui, key->shift ? -1 : 1);
+            return;
+        }
+        if (key->type == PI_KEY_BACKSPACE || key->type == PI_KEY_DELETE) {
+            if (ov->filter_len > 0) {
+                size_t pos = ov->filter_len;
+                while (pos > 0 && ((unsigned char)ov->filter[pos - 1] & 0xC0) == 0x80) pos--;
+                if (pos > 0) pos--;
+                ov->filter_len = pos;
+                ov->filter[pos] = '\0';
+                tui_search_update(ui, true);
+            }
+            return;
+        }
+        if (key->type == PI_KEY_CHAR && key->text_len > 0 &&
+            memchr(key->text, '\n', key->text_len) == NULL &&
+            memchr(key->text, '\r', key->text_len) == NULL) {
+            if (ov->filter_len + key->text_len + 1 > ov->filter_cap) {
+                size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+                while (cap < ov->filter_len + key->text_len + 1) cap *= 2;
+                ov->filter = pi_realloc(ov->filter, cap);
+                ov->filter_cap = cap;
+            }
+            memcpy(ov->filter + ov->filter_len, key->text, key->text_len);
+            ov->filter_len += key->text_len;
+            ov->filter[ov->filter_len] = '\0';
+            tui_search_update(ui, true);
+        }
+        return;
+    }
     switch (key->type) {
         case PI_KEY_ESCAPE:
         case PI_KEY_CTRL_C:
@@ -2330,6 +2834,51 @@ static void tui_overlay_render_line(tui_ui_t *ui, tui_lines_t *out, int width, c
 
 static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     tui_overlay_t *ov = &ui->overlay;
+    if (ov->kind == TUI_OVERLAY_SEARCH) {
+        tui_add_rule(out, width, &TC_BORDER);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t b;
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Search transcript", &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "> ", &TC_ACCENT, NULL, 0);
+        if (ov->filter != NULL && ov->filter[0] != '\0') {
+            tui_append_styled(&b, ov->filter, &TC_TEXT, NULL, 0);
+        }
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        if (ov->filter == NULL || ov->filter[0] == '\0') {
+            tui_append_styled(&b, "  Type to search the transcript", &TC_MUTED, NULL, 0);
+        } else if (ui->search_count == 0) {
+            tui_append_styled(&b, "  No matches", &TC_MUTED, NULL, 0);
+        } else {
+            char *status = pi_asprintf("  %zu/%zu", ui->search_selected + 1, ui->search_count);
+            tui_append_styled(&b, status, &TC_MUTED, NULL, 0);
+            free(status);
+            char *preview = tui_search_current_preview(ui);
+            if (preview[0] != '\0') {
+                char *line = tui_single_line(preview, (size_t)(width > 6 ? width - 6 : 1));
+                tui_append_styled(&b, "  ", &TC_MUTED, NULL, 0);
+                tui_append_styled(&b, line, &TC_TEXT, NULL, 0);
+                free(line);
+            }
+            free(preview);
+        }
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Enter next · Shift+Enter previous · Esc close", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+        pi_buf_free(&b);
+        tui_add_rule(out, width, &TC_BORDER);
+        return;
+    }
     tui_add_rule(out, width, &TC_BORDER);
     if (ov->kind == TUI_OVERLAY_MODEL) {
         tui_add_blank_line(out, width, 0, NULL);
@@ -2739,6 +3288,7 @@ static int tui_build_bottom(tui_ui_t *ui, tui_lines_t *bottom, int *cursor_x, bo
     }
     tui_add_rule(bottom, width, border_color);
     tui_ac_render(ui, bottom, width);
+    tui_file_ac_render(ui, bottom, width);
     return cursor_rel_row;
 }
 
@@ -2994,6 +3544,10 @@ static void tui_reload_resources(tui_ui_t *ui) {
         pi_strlist_free(&runtime->resources.themes);
         pi_strlist_init(&runtime->resources.themes);
     }
+    const char *theme = options->use_theme != NULL && options->use_theme[0] != '\0'
+        ? options->use_theme
+        : pi_ca_settings_string(&runtime->settings, "theme", "system");
+    tui_apply_theme(tui_theme_is_light(theme));
     if (runtime->model != NULL) pi_ca_runtime_reload_agent(runtime);
     tui_rebuild_commands(ui);
     ui->ac_dismissed = false;
@@ -3295,6 +3849,9 @@ static void tui_submit_editor(tui_ui_t *ui, bool follow_up, bool *running) {
     free(text);
     ui->editor.submitted = false;
     if (trimmed[0] == '\0') { free(trimmed); return; }
+    ui->file_ac_open = false;
+    ui->file_ac_dismissed = false;
+    tui_file_ac_clear(ui);
     pi_editor_push_history(&ui->editor);
     pi_editor_set_text(&ui->editor, "");
     ui->ac_open = false;
@@ -3519,10 +4076,19 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
         tui_overlay_handle_key(ui, key, running);
         return;
     }
+    if (key->type == PI_KEY_CTRL_F) {
+        tui_open_search(ui);
+        return;
+    }
     if (key->type == PI_KEY_ESCAPE) {
         if (ui->ac_open) {
             ui->ac_open = false;
             ui->ac_dismissed = true;
+            return;
+        }
+        if (ui->file_ac_open) {
+            ui->file_ac_open = false;
+            ui->file_ac_dismissed = true;
             return;
         }
         if (ui->busy) tui_abort_prompt(ui);
@@ -3555,6 +4121,9 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
             ui->ctrl_c_armed = false;
             ui->ac_open = false;
             ui->ac_dismissed = false;
+            ui->file_ac_open = false;
+            ui->file_ac_dismissed = false;
+            tui_file_ac_clear(ui);
             return;
         }
         long long now = (long long)pi_now_ms();
@@ -3647,6 +4216,34 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
         tui_submit_editor(ui, true, running);
         return;
     }
+    if (ui->file_ac_open) {
+        if (key->type == PI_KEY_UP) {
+            if (ui->file_ac_count > 0) {
+                ui->file_ac_selected = (ui->file_ac_selected + ui->file_ac_count - 1) % ui->file_ac_count;
+            }
+            return;
+        }
+        if (key->type == PI_KEY_DOWN) {
+            if (ui->file_ac_count > 0) {
+                ui->file_ac_selected = (ui->file_ac_selected + 1) % ui->file_ac_count;
+            }
+            return;
+        }
+        if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) {
+            size_t step = (size_t)tui_ac_visible_limit(ui);
+            if (key->type == PI_KEY_PAGE_UP) {
+                ui->file_ac_selected = ui->file_ac_selected > step ? ui->file_ac_selected - step : 0;
+            } else {
+                ui->file_ac_selected += step;
+                if (ui->file_ac_selected >= ui->file_ac_count) ui->file_ac_selected = ui->file_ac_count - 1;
+            }
+            return;
+        }
+        if (key->type == PI_KEY_TAB || key->type == PI_KEY_ENTER) {
+            tui_file_ac_accept(ui);
+            return;
+        }
+    }
     if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) {
         size_t page = ui->screen.height > 10 ? (size_t)ui->screen.height - 10 : 5;
         if (key->type == PI_KEY_PAGE_UP) {
@@ -3693,10 +4290,13 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
     if (before != NULL && after != NULL && strcmp(before, after) != 0) {
         ui->ac_dismissed = false;
         ui->ac_selected = 0;
+        ui->file_ac_dismissed = false;
+        ui->file_ac_selected = 0;
     }
     free(before);
     free(after);
     if (!ui->ac_dismissed || was_open) tui_ac_refresh(ui);
+    tui_file_ac_refresh(ui);
     if (ui->editor.submitted) tui_submit_editor(ui, false, running);
 }
 
@@ -3737,6 +4337,10 @@ static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
     ui->auto_resize_images = pi_ca_settings_bool(&runtime->settings, "images.autoResize", true);
     ui->block_images = pi_ca_settings_bool(&runtime->settings, "images.blockImages", false);
     ui->double_escape_action = pi_strdup(pi_ca_settings_string(&runtime->settings, "doubleEscapeAction", "tree"));
+    const char *theme = runtime->options->use_theme != NULL && runtime->options->use_theme[0] != '\0'
+        ? runtime->options->use_theme
+        : pi_ca_settings_string(&runtime->settings, "theme", "system");
+    tui_apply_theme(tui_theme_is_light(theme));
     ui->overlay.kind = TUI_OVERLAY_NONE;
 }
 
@@ -3744,6 +4348,8 @@ static void tui_free_state(tui_ui_t *ui) {
     tui_event_queue_clear(ui);
     tui_overlay_clear(ui);
     tui_command_clear(ui);
+    tui_file_ac_clear(ui);
+    tui_search_clear(ui);
     free(ui->ac_matches);
     pi_strlist_free(&ui->notices);
     pi_json_free(ui->messages);

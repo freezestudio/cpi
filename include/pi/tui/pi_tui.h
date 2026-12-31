@@ -192,6 +192,8 @@ void pi_editor_free(pi_editor_t *editor);
 void pi_editor_set_text(pi_editor_t *editor, const char *text);
 char *pi_editor_get_text(const pi_editor_t *editor);
 bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key);
+void pi_editor_replace_range(pi_editor_t *editor, size_t row, size_t start,
+                             size_t end, const char *text);
 char *pi_editor_render(const pi_editor_t *editor, const pi_theme_t *theme);
 void pi_editor_push_history(pi_editor_t *editor);
 

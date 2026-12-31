@@ -68,6 +68,17 @@ int main(void) {
     text = pi_editor_get_text(&editor);
     CHECK(strcmp(text, "one ") == 0, "editor delete word");
     free(text);
+    pi_editor_set_text(&editor, "hello world");
+    pi_editor_replace_range(&editor, 0, 6, 11, "there");
+    text = pi_editor_get_text(&editor);
+    CHECK(strcmp(text, "hello there") == 0, "editor replace range");
+    CHECK(editor.col == 11, "editor replace range cursor");
+    free(text);
+    pi_editor_set_text(&editor, "file");
+    pi_editor_replace_range(&editor, 0, 0, 4, "@packages/readme.md ");
+    text = pi_editor_get_text(&editor);
+    CHECK(strcmp(text, "@packages/readme.md ") == 0, "editor replace full line");
+    free(text);
     pi_editor_free(&editor);
     pi_select_list_t list;
     pi_select_list_init(&list);

@@ -102,6 +102,14 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Enter steers, Alt+Enter queues follow-ups, and common Pi shortcuts, bash
   `!`/`!!` input, external editor, suspend and initial `@file`/message prompts
   are supported.
+- The editor has Pi-style `@file` completion with recursive, ignore-aware
+  discovery, directory-first filename scoring, scoped/home/absolute paths,
+  arrow/page navigation, and Tab/Enter acceptance. Transcript search is bound
+  to Ctrl+F and Ctrl+Shift+F, reports match counts, previews the selected match,
+  and scrolls the transcript while moving through results.
+- The Theme setting and `--use-theme` apply built-in `system`, `light`, and
+  `dark` palettes (including `light/dark`-style pairs), and Theme changes in
+  `/settings` rebuild the transcript and persist immediately.
 
 ## Known differences
 
@@ -122,10 +130,15 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   recorded rather than executed as JavaScript modules.
 - The interactive session picker lists the current project only; cross-project
   resume selection and inline image rendering are not implemented in the TUI.
-  Extension widgets/dialogs, `@file` autocomplete, mouse interaction, theme
-  switching, `--tui-mode regular` (fullscreen alternate screen is always used)
-  remain limited. Some metadata-only settings (transport, TUI/fullscreen layout
-  options, theme) are persisted but do not alter C behavior yet.
+  Extension widgets/dialogs, mouse interaction, and `--tui-mode regular`
+  (fullscreen alternate screen is always used) remain limited. Some
+  metadata-only settings (transport and TUI/fullscreen layout options) are
+  persisted but do not alter C behavior yet.
+- Transcript search is line-based and previews the active line; it does not
+  yet highlight every visible occurrence inline. Custom theme files and live
+  terminal color queries are not implemented; `system` uses `COLORFGBG` and
+  falls back to dark. `@file` completion inserts quoted paths with spaces, but
+  does not continue completion inside an already-quoted path.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin

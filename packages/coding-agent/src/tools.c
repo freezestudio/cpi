@@ -791,6 +791,14 @@ static void walk_root(const char *root, const char *relative, const ignore_rules
     free(full);
 }
 
+void pi_ca_collect_files(const char *root, pi_strlist_t *out, int limit) {
+    if (root == NULL || root[0] == '\0' || out == NULL) return;
+    ignore_rules_t rules = load_ignores(root);
+    walk_root(root, "", &rules, true, out, limit);
+    pi_strlist_free(&rules.patterns);
+    pi_strlist_free(&rules.negated);
+}
+
 /* ---- grep ---- */
 
 static bool search_file_grep(const char *path, const char *display, const char *regex_text,

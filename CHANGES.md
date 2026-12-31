@@ -174,3 +174,21 @@
 - MCP input schemas are normalized for declaration, direct tools with
   non-declarable property names are demoted to codemode exposure, and
   `tool_search` skips non-declarable MCP tools like Pi.
+
+### Interactive completion, transcript search, and themes
+
+- Added `@file` autocomplete in the editor. Candidate discovery is recursive,
+  follows `.gitignore`/`.ignore`/`.fdignore`, prioritizes directories and
+  filename prefix/substring matches, and supports scoped, home, and absolute
+  paths. Tab/Enter accepts the selection, arrows and page keys move through
+  candidates, Esc dismisses, and accepted directories stay open for further
+  path completion.
+- Added transcript search with `Ctrl+F` and `Ctrl+Shift+F`: a search panel with
+  live match count, current-line preview, result scrolling, Enter/Shift+Enter
+  navigation, Ctrl+G navigation, and Escape to close.
+- The `theme` setting and `--use-theme` now change the rendered interface.
+  Built-in `system`, `light`, and `dark` themes plus `light/dark`-style pairs
+  are resolved for the run, and changing Theme in `/settings` rebuilds the
+  transcript and persists the choice.
+- Added the `pi_editor_replace_range` TUI API, shared `pi_ca_collect_files`
+  file collection, and PTY coverage for completion, search, and themes.

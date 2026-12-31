@@ -1762,6 +1762,26 @@ char *pi_editor_get_text(const pi_editor_t *editor) {
     return pi_buf_steal(&buf);
 }
 
+void pi_editor_replace_range(pi_editor_t *editor, size_t row, size_t start,
+                             size_t end, const char *text) {
+    if (editor == NULL || row >= editor->line_count) return;
+    char *line = editor->lines[row];
+    size_t len = strlen(line);
+    if (start > len) start = len;
+    if (end > len) end = len;
+    if (end < start) end = start;
+    if (text == NULL) text = "";
+    size_t text_len = strlen(text);
+    char *next = pi_malloc(len - (end - start) + text_len + 1);
+    memcpy(next, line, start);
+    memcpy(next + start, text, text_len);
+    memcpy(next + start + text_len, line + end, len - end + 1);
+    free(line);
+    editor->lines[row] = next;
+    editor->row = row;
+    editor->col = start + text_len;
+}
+
 void pi_editor_push_history(pi_editor_t *editor) {
     char *text = pi_editor_get_text(editor);
     char *trimmed = pi_str_trim_dup(text);

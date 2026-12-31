@@ -157,6 +157,17 @@ editor / suspend. While a request streams, the working spinner is embedded in
 the editor border; `Esc` aborts, `Enter` queues steering, `Alt+Enter` queues a
 follow-up, and `Alt+Up` restores queued messages to the editor.
 
+Typing `@` completes workspace paths using recursive, `.gitignore`-aware file
+discovery; Tab/Enter inserts the selection, and directories remain open for
+further completion. `Ctrl+F` or `Ctrl+Shift+F` opens transcript search with
+live result counts and a preview of the active match. `Enter`/`Shift+Enter`
+navigate results and `Esc` closes the panel.
+
+The Theme setting supports `system`, `light`, `dark`, and `light/dark` pairs.
+The terminal appearance is taken from `COLORFGBG` when available, and
+`--use-theme` overrides the initial theme without changing saved settings.
+Changing Theme in `/settings` applies immediately and is persisted.
+
 Slash commands include `/settings` (35 Pi-aligned settings), `/model`,
 `/thinking`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`, `/name`, `/session`,
 `/compact`, `/export`, `/import`, `/copy`, `/reload`, `/mcp`, `/hotkeys`,

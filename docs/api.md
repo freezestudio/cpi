@@ -219,7 +219,8 @@ Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
 - Differential screen buffer with resize and fullscreen redraw
 - Themes (markdown and syntax color tokens, variable/OKHSL/OKLCH resolution), ANSI styling, markdown rendering (headings, lists, tables, blockquotes, links, emphasis, fenced code), and multi-language syntax highlighting
 - Single-line input, multiline editor with history, fuzzy select list, scroll
-  view, loader frames, UTF-8 width and truncation
+  view, loader frames, UTF-8 width and truncation, and constrained editor range
+  replacement for completion insertion
 - Fuzzy matching and filtering aligned with Pi's scoring (anchors, consecutive
   runs, word boundaries, tokenized filters, swapped alpha-numeric tokens)
 

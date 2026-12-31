@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import re
 import signal
@@ -17,7 +18,7 @@ def check(name, condition, detail=''):
         failures += 1
         print(f'FAIL: {name}: {detail}', file=sys.stderr)
 
-def capture(args, steps, duration, cwd, env, cols=100, rows=32):
+def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(cwd)
@@ -59,6 +60,8 @@ def capture(args, steps, duration, cwd, env, cols=100, rows=32):
         except OSError:
             pass
     text = bytes(data).decode('utf-8', 'replace')
+    if not strip:
+        return text
     text = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', text)
     text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
     return text
@@ -98,12 +101,14 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     })
     (root / 'home').mkdir()
 
-    def run(name, steps, duration=2.0, args=None):
+    def run(name, steps, duration=2.0, args=None, strip=True, settings=None):
         agent = root / ('agent-' + name)
         agent.mkdir(exist_ok=True)
+        if settings is not None:
+            (agent / 'settings.json').write_text(json.dumps(settings))
         env = dict(base_env)
         env['PI_CODING_AGENT_DIR'] = str(agent)
-        return capture(args or ['--no-session'], steps, duration, str(work), env)
+        return capture(args or ['--no-session'], steps, duration, str(work), env, strip=strip)
 
     text = run('startup', [])
     check('startup logo', 'v1.12.0' in text and 'ctrl+o' in text, text[:1000])
@@ -133,6 +138,62 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
 
     text = run('session', [(0.8, '/session\r')])
     check('session info', 'Session ID:' in text and 'Messages: 0' in text and 'Model: gpt-6.2-sol' in text, text[-2500:])
+
+    (work / 'packages').mkdir()
+    (work / 'packages' / 'readme.md').write_text('package docs\n')
+    (work / 'package.json').write_text('{}\n')
+    (work / 'ignored').mkdir()
+    (work / 'ignored' / 'package-secret.md').write_text('secret\n')
+    (work / '.gitignore').write_text('ignored/\n')
+
+    text = run('file-autocomplete', [(0.8, '@pack')], duration=2.0)
+    check('@file suggestions', 'packages/' in text and 'package.json' in text, text[-2500:])
+    check('@file suggestions exclude ignored', 'package-secret' not in text, text[-2500:])
+    check('@file suggestion descriptions', 'packages/readme.md' not in text, text[-2500:])
+
+    text = run('file-autocomplete-ignored', [(0.8, '@secret')], duration=2.0)
+    check('@file ignored query', 'package-secret' not in text, text[-2500:])
+
+    text = run('file-autocomplete-enter', [(0.8, '@pack'), (1.1, '\r')], duration=2.0)
+    check('@file enter accepts selection', '@packages/' in text, text[-2000:])
+
+    text = run('file-autocomplete-deep', [(0.8, '@pack'), (1.1, '\t'), (1.5, 're'),
+                                         (1.9, '\t')], duration=2.6)
+    check('@file directory continuation', '@packages/readme.md' in text, text[-2000:])
+
+    text = run('file-autocomplete-navigate', [(0.8, '@pack'), (1.1, '\x1b[B'),
+                                             (1.4, '\t')], duration=2.2)
+    check('@file arrow navigation', '@package.json ' in text, text[-2000:])
+
+    search_steps = [(0.8, '!echo SEARCHME\r'), (1.5, '\x06'), (1.8, 'SEARCHME')]
+    text = run('transcript-search', search_steps, duration=2.5)
+    check('transcript search panel', 'Search transcript' in text and '> SEARCHME' in text, text[-2500:])
+    check('transcript search matches', '1/2' in text and '$ echo SEARCHME' in text, text[-2500:])
+
+    text = run('transcript-search-next',
+               search_steps + [(2.1, '\r')], duration=2.8)
+    check('transcript search next', '2/2' in text, text[-2500:])
+
+    text = run('transcript-search-kitty',
+               [(0.8, '!echo SEARCHME\r'), (1.5, '\x1b[102;6u'), (1.8, 'SEARCHME')],
+               duration=2.5)
+    check('ctrl+shift+f search', 'Search transcript' in text and '1/2' in text, text[-2500:])
+
+    light_border = '38;2;61;142;179'
+    text = run('theme-setting', [], duration=1.5, strip=False, settings={'theme': 'light'})
+    check('theme setting applies', light_border in text, text[:2000])
+
+    text = run('theme-flag', [], duration=1.5,
+               args=['--no-session', '--use-theme', 'light'],
+               strip=False, settings={'theme': 'dark'})
+    check('--use-theme overrides setting', light_border in text, text[:2000])
+
+    text = run('theme-switch', [(0.8, '/settings\r'), (1.3, 'Theme'),
+                                (1.8, '\x1b[B'), (2.1, '\r')],
+               duration=2.8, strip=False)
+    check('theme switch at runtime', light_border in text, text[-4000:])
+    saved = json.loads((root / 'agent-theme-switch' / 'settings.json').read_text())
+    check('theme switch persists', saved.get('theme') == 'light', str(saved))
 
 if failures:
     sys.exit(1)
