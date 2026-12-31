@@ -106,9 +106,13 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   are supported.
 - The editor has Pi-style `@file` completion with recursive, ignore-aware
   discovery, directory-first filename scoring, scoped/home/absolute paths,
-  arrow/page navigation, and Tab/Enter acceptance. Transcript search is bound
+  arrow/page navigation, Tab/Enter acceptance, and quoted-path continuation:
+  `@"...` triggers completion and accepted directories keep the cursor inside
+  the closing quote so typing continues the same quoted path. Paths with
+  spaces/quotes are inserted as `@"..."`. Transcript search is bound
   to Ctrl+F and Ctrl+Shift+F, reports match counts, previews the selected match,
-  and scrolls the transcript while moving through results.
+  scrolls the transcript while moving through results, and highlights every
+  visible occurrence inline with the current match line styled separately.
 - Interactive `/login [provider]` opens a searchable provider selector or
   prompts for an API key, persists credentials to `<agent-dir>/auth.json`, and
   refreshes the active provider key. `/logout` lists and removes stored
@@ -183,11 +187,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   always used) remain limited. Some
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
-- Transcript search is line-based and previews the active line; it does not
-  yet highlight every visible occurrence inline. Live terminal color queries
+- Transcript search is line-based and previews the active line; all visible
+  occurrences are highlighted inline. Live terminal color queries
   are not implemented; `system` uses `COLORFGBG` and falls back to dark.
-  `@file` completion inserts quoted paths with spaces, but does not continue
-  completion inside an already-quoted path. Custom theme colors pass through
+  Custom theme colors pass through
   the existing 256-color theme parser and are approximated in truecolor
   terminals.
 - Model-scope and glob

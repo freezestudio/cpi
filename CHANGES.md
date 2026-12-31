@@ -50,6 +50,23 @@
 - Added PTY and RPC coverage for reorder persistence, startup order, clear-all,
   provider toggling, unavailable IDs, and ordered model cycling.
 
+### Quoted @file completion
+
+- `@file` completion now triggers inside an open quoted prefix (`@"...`),
+  continues directory completion with the cursor kept inside the closing
+  quote, consumes an existing closing quote instead of duplicating it, and
+  inserts paths containing spaces as quoted `@"..."` attachments.
+- Added PTY coverage for quoted directory continuation and quoted paths with
+  spaces.
+
+### Transcript search highlighting
+
+- Transcript search now highlights every visible match occurrence inline while
+  preserving existing ANSI styling, using the Pi default search-match underline
+  style and bold-inverse styling for the selected match line.
+- Added a raw-output PTY test asserting both normal and current highlight
+  sequences around the matched text.
+
 ### Session picker reliability
 
 - Session listings now sort by sub-second file modification time with

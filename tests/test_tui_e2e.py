@@ -197,6 +197,19 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
                                              (1.4, '\t')], duration=2.2)
     check('@file arrow navigation', '@package.json ' in text, text[-2000:])
 
+    text = run('file-autocomplete-quoted-deep',
+               [(0.8, '@"pack'), (1.1, '\t'), (1.5, 're'), (1.9, '\t')],
+               duration=2.7)
+    check('@file quoted directory continuation',
+          '@"packages/readme.md"' in text and '@""' not in text, text[-2500:])
+
+    (work / 'quoted').mkdir()
+    (work / 'quoted' / 'space file.txt').write_text('quoted\n')
+    text = run('file-autocomplete-quoted-space',
+               [(0.8, '@quoted/sp'), (1.1, '\t')], duration=2.0)
+    check('@file quoted path with spaces', '@"quoted/space file.txt"' in text, text[-2000:])
+
+
     search_steps = [(0.8, '!echo SEARCHME\r'), (1.5, '\x06'), (1.8, 'SEARCHME')]
     text = run('transcript-search', search_steps, duration=2.5)
     check('transcript search panel', 'Search transcript' in text and '> SEARCHME' in text, text[-2500:])
@@ -205,6 +218,11 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     text = run('transcript-search-next',
                search_steps + [(2.1, '\r')], duration=2.8)
     check('transcript search next', '2/2' in text, text[-2500:])
+
+    text = run('transcript-search-highlight', search_steps, duration=2.5, strip=False)
+    check('transcript search inline highlight',
+          '\x1b[1;7mSEARCHME\x1b[22;27m' in text and
+          '\x1b[4mSEARCHME\x1b[24m' in text, repr(text[-2000:]))
 
     text = run('transcript-search-kitty',
                [(0.8, '!echo SEARCHME\r'), (1.5, '\x1b[102;6u'), (1.8, 'SEARCHME')],

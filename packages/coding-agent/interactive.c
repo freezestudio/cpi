@@ -1018,6 +1018,7 @@ typedef struct tui_ui {
     size_t file_ac_end;
     bool file_ac_open;
     bool file_ac_dismissed;
+    bool file_ac_quoted;
     size_t *search_lines;
     size_t search_count;
     size_t search_cap;
@@ -1902,6 +1903,74 @@ static char *tui_strip_ansi(const char *text) {
     return pi_buf_steal(&out);
 }
 
+static char *tui_highlight_search_line(const char *line, const char *query, bool current) {
+    if (line == NULL || query == NULL || query[0] == '\0') return pi_strdup(line != NULL ? line : "");
+    char *plain = tui_strip_ansi(line);
+    char *lower_plain = pi_str_lower(plain);
+    char *lower_query = pi_str_lower(query);
+    size_t qlen = lower_query != NULL ? strlen(lower_query) : 0;
+    size_t plen = plain != NULL ? strlen(plain) : 0;
+    bool *mask = (plen > 0 && qlen > 0) ? pi_malloc(plen * sizeof(*mask)) : NULL;
+    if (mask != NULL) memset(mask, 0, plen * sizeof(*mask));
+    bool any = false;
+    if (mask != NULL && lower_plain != NULL) {
+        const char *scan = lower_plain;
+        while (*scan != '\0') {
+            const char *hit = strstr(scan, lower_query);
+            if (hit == NULL) break;
+            size_t offset = (size_t)(hit - lower_plain);
+            for (size_t i = 0; i < qlen && offset + i < plen; ++i) mask[offset + i] = true;
+            any = true;
+            scan = hit + qlen;
+        }
+    }
+    free(lower_plain);
+    free(lower_query);
+    free(plain);
+    if (!any) {
+        free(mask);
+        return pi_strdup(line);
+    }
+    const char *start_code = current ? "\x1b[1;7m" : "\x1b[4m";
+    const char *end_code = current ? "\x1b[22;27m" : "\x1b[24m";
+    pi_buf_t out;
+    pi_buf_init(&out);
+    bool inside = false;
+    size_t pidx = 0;
+    for (const char *p = line; *p != '\0';) {
+        if ((unsigned char)*p == 0x1b) {
+            if (inside) { pi_buf_append(&out, end_code); inside = false; }
+            const char *start = p;
+            p++;
+            if (*p == '[') {
+                p++;
+                while (*p != '\0' && (*p < 0x40 || *p > 0x7e)) p++;
+                if (*p != '\0') p++;
+            } else if (*p == ']') {
+                p++;
+                while (*p != '\0' && *p != '\a') {
+                    if (*p == '\x1b' && p[1] == '\\') { p += 2; break; }
+                    p++;
+                }
+                if (*p == '\a') p++;
+            } else if (*p != '\0') {
+                p++;
+            }
+            pi_buf_append_n(&out, start, (size_t)(p - start));
+            continue;
+        }
+        bool matched = pidx < plen && mask[pidx];
+        if (matched && !inside) { pi_buf_append(&out, start_code); inside = true; }
+        else if (!matched && inside) { pi_buf_append(&out, end_code); inside = false; }
+        pi_buf_append_char(&out, *p);
+        pidx++;
+        p++;
+    }
+    if (inside) pi_buf_append(&out, end_code);
+    free(mask);
+    return pi_buf_steal(&out);
+}
+
 static void tui_search_clear(tui_ui_t *ui) {
     free(ui->search_lines);
     ui->search_lines = NULL;
@@ -2124,30 +2193,55 @@ static void tui_file_ac_clear(tui_ui_t *ui) {
 }
 
 static bool tui_file_ac_token(const tui_ui_t *ui, size_t *row_out, size_t *start_out,
-                              size_t *end_out, char **query_out) {
+                              size_t *end_out, char **query_out, bool *quoted_out) {
     if (ui->editor.line_count == 0 || ui->editor.row >= ui->editor.line_count) return false;
     const char *line = ui->editor.lines[ui->editor.row];
     if (line == NULL) line = "";
     size_t len = strlen(line);
     size_t end = ui->editor.col <= len ? ui->editor.col : len;
     if (end == 0) return false;
+    bool in_quotes = false;
+    size_t quote_start = 0;
+    for (size_t i = 0; i < end; ++i) {
+        if (line[i] != '"') continue;
+        in_quotes = !in_quotes;
+        if (in_quotes) quote_start = i;
+    }
     size_t start = end;
-    while (start > 0) {
-        unsigned char c = (unsigned char)line[start - 1];
-        if (isspace(c) || c == '(' || c == '[' || c == '{' || c == '"' ||
-            c == '\'' || c == '`' || c == ',' || c == ';') {
-            break;
+    size_t query_start = end;
+    bool quoted = false;
+    if (in_quotes) {
+        if (quote_start == 0 || line[quote_start - 1] != '@') return false;
+        size_t at = quote_start - 1;
+        if (at > 0) {
+            unsigned char prev = (unsigned char)line[at - 1];
+            if (!(isspace(prev) || prev == '(' || prev == '[' || prev == '{' ||
+                  prev == '\'' || prev == '`' || prev == ',' || prev == ';')) return false;
         }
-        start--;
+        start = at;
+        query_start = quote_start + 1;
+        quoted = true;
+    } else {
+        while (start > 0) {
+            unsigned char c = (unsigned char)line[start - 1];
+            if (isspace(c) || c == '(' || c == '[' || c == '{' || c == '"' ||
+                c == '\'' || c == '`' || c == ',' || c == ';') {
+                break;
+            }
+            start--;
+        }
+        if (line[start] != '@' || start + 1 > end) return false;
+        for (size_t i = start + 1; i < end; ++i) {
+            if (line[i] == '"' || line[i] == '\'') return false;
+        }
+        query_start = start + 1;
     }
-    if (line[start] != '@' || start + 1 > end) return false;
-    for (size_t i = start + 1; i < end; ++i) {
-        if (line[i] == '"' || line[i] == '\'') return false;
-    }
-    if (query_out != NULL) *query_out = pi_strndup(line + start + 1, end - start - 1);
+    if (query_start > end) query_start = end;
+    if (query_out != NULL) *query_out = pi_strndup(line + query_start, end - query_start);
     if (row_out != NULL) *row_out = ui->editor.row;
     if (start_out != NULL) *start_out = start;
     if (end_out != NULL) *end_out = end;
+    if (quoted_out != NULL) *quoted_out = quoted;
     return true;
 }
 
@@ -2272,8 +2366,9 @@ static void tui_file_ac_refresh(tui_ui_t *ui) {
     tui_file_ac_clear(ui);
     if (ui->file_ac_dismissed || ui->ac_open) return;
     size_t row = 0, start = 0, end = 0;
+    bool quoted = false;
     char *query = NULL;
-    if (!tui_file_ac_token(ui, &row, &start, &end, &query)) return;
+    if (!tui_file_ac_token(ui, &row, &start, &end, &query, &quoted)) return;
     tui_file_ac_build(ui, query);
     free(query);
     if (ui->file_ac_count == 0) return;
@@ -2281,13 +2376,19 @@ static void tui_file_ac_refresh(tui_ui_t *ui) {
     ui->file_ac_row = row;
     ui->file_ac_start = start;
     ui->file_ac_end = end;
+    ui->file_ac_quoted = quoted;
     ui->file_ac_open = true;
 }
 
 static bool tui_file_ac_accept(tui_ui_t *ui) {
     if (!ui->file_ac_open || ui->file_ac_selected >= ui->file_ac_count) return false;
     const tui_file_match_t *match = &ui->file_ac_matches[ui->file_ac_selected];
-    bool quoted = strpbrk(match->value, " \t\n") != NULL;
+    bool quoted = ui->file_ac_quoted || strpbrk(match->value, " \t\n") != NULL;
+    const char *line = ui->editor.line_count > 0 && ui->editor.row < ui->editor.line_count
+        ? ui->editor.lines[ui->editor.row] : "";
+    size_t line_len = line != NULL ? strlen(line) : 0;
+    size_t end = ui->file_ac_end;
+    bool consume_closing = quoted && end < line_len && line[end] == '"';
     pi_buf_t replacement;
     pi_buf_init(&replacement);
     pi_buf_append(&replacement, quoted ? "@\"" : "@");
@@ -2295,7 +2396,12 @@ static bool tui_file_ac_accept(tui_ui_t *ui) {
     if (quoted) pi_buf_append_char(&replacement, '"');
     if (!match->is_dir) pi_buf_append_char(&replacement, ' ');
     pi_editor_replace_range(&ui->editor, ui->file_ac_row, ui->file_ac_start,
-                            ui->file_ac_end, pi_buf_cstr(&replacement));
+                            consume_closing ? end + 1 : end, pi_buf_cstr(&replacement));
+    if (quoted && match->is_dir && replacement.len > 0) {
+        /* Keep the cursor inside the closing quote so typed characters continue
+         * completing the same quoted path. */
+        ui->editor.col = ui->file_ac_start + replacement.len - 1;
+    }
     pi_buf_free(&replacement);
     ui->file_ac_open = false;
     ui->file_ac_dismissed = true;
@@ -4960,9 +5066,21 @@ static void tui_render_frame(tui_ui_t *ui) {
     if (scroll > total) scroll = total;
     size_t end = total > scroll ? total - scroll : 0;
     size_t start = end > chat_rows ? end - chat_rows : 0;
+    const char *search_query = ui->overlay.kind == TUI_OVERLAY_SEARCH &&
+        ui->overlay.filter != NULL && ui->overlay.filter[0] != '\0' ? ui->overlay.filter : NULL;
+    size_t current_search_line = SIZE_MAX;
+    if (search_query != NULL && ui->search_count > 0 && ui->search_selected < ui->search_count) {
+        current_search_line = ui->search_lines[ui->search_selected];
+    }
     for (size_t i = 0; i < chat_rows; ++i) {
         size_t idx = start + i;
-        if (idx < end) pi_screen_set_line(&ui->screen, chat_top + (int)i, ui->transcript.items[idx]);
+        if (idx < end) {
+            const char *source = ui->transcript.items[idx];
+            char *highlighted = search_query != NULL
+                ? tui_highlight_search_line(source, search_query, idx == current_search_line) : NULL;
+            pi_screen_set_line(&ui->screen, chat_top + (int)i, highlighted != NULL ? highlighted : source);
+            free(highlighted);
+        }
     }
     for (int i = 0; i < bottom_count; ++i) {
         pi_screen_set_line(&ui->screen, bottom_top + i, bottom.items[i]);
