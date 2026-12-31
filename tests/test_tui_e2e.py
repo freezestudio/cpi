@@ -345,6 +345,23 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     check('terminal protocols restore', '\x1b[<u' in text and '\x1b[?1006l' in text and
           '\x1b[?1000l' in text, text[-2000:])
 
+    keybinding_agent = root / 'agent-keybindings'
+    keybinding_agent.mkdir()
+    (keybinding_agent / 'keybindings.json').write_text(json.dumps({
+        '$schema': 'https://pi.dev/schemas/keybindings.schema.json',
+        'app.tools.expand': ['ctrl+y', 'super+s'],
+        'app.session.resume': 'ctrl+r',
+    }))
+    text = run('keybindings-custom',
+               [(0.8, '\x19'), (1.3, '\x1b[115;9u'), (1.8, '\x12')],
+               duration=2.4, agent=keybinding_agent)
+    check('custom keybinding', 'Tool output: expanded' in text, text[-3000:])
+    check('super keybinding', 'Tool output: collapsed' in text, text[-3000:])
+    check('session action keybinding', 'Resume Session (Current Folder)' in text, text[-3000:])
+
+    text = run('keybindings-suppress', [(0.8, '\x0f')], duration=1.5, agent=keybinding_agent)
+    check('keybinding suppresses default', 'Tool output: expanded' not in text, text[-1500:])
+
 if failures:
     sys.exit(1)
 print('tui e2e tests passed')

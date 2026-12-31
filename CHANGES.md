@@ -267,3 +267,19 @@
   light/dark pair. Custom colors use the existing 256-color theme parser.
 - Added PTY coverage for loading a custom theme from settings and for cycling
   to and persisting a custom theme through `/settings`.
+
+### Configurable keybindings
+
+- Added `<agent-dir>/keybindings.json` loading for Pi action IDs. Values may
+  be a key string or an array; an empty array disables an action. Custom
+  bindings take precedence over defaults, and overriding an action removes
+  its default keys.
+- Supported app/transcript actions include interrupt, clear, exit, suspend,
+  external editor, model select/cycle, thinking cycle/toggle, tool expand,
+  follow-up/dequeue/copy, page scrolling, and transcript search. Session
+  actions cover new, tree, fork, and resume.
+- Super-key bindings work when the terminal reports them (Kitty protocol).
+  Added a default `Ctrl+X` message-copy action. Keybindings reload with
+  `/reload`.
+- Added PTY coverage for custom keys, Kitty Super, suppressed defaults, and a
+  session action with no default binding.

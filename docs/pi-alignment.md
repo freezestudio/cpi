@@ -125,6 +125,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   alternate/Unicode/modified keys (including Shift+Tab, Shift+Enter, Super and
   modified navigation keys), and supports wheel scrolling plus overlay
   selection/activation by click.
+- `<agent-dir>/keybindings.json` loads Pi action IDs as strings or arrays,
+  supports disabling with empty arrays, gives custom bindings precedence over
+  defaults, and reloads with `/reload`. App, transcript, and session
+  new/tree/fork/resume actions are supported, including Kitty Super bindings.
 - Custom pi theme JSON files are loaded through `pi_theme_load` and mapped
   onto the interactive TUI's semantic palette. Discovered custom names are
   included in the `/settings` Theme cycle, and `--use-theme` can select a
@@ -168,8 +172,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
   surfaces remain compact.
-- TUI key handling enables bracketed paste, Kitty keyboard flags 7, and SGR
-  mouse tracking. Configurable keybindings and Super-key actions are not
-  implemented, and mouse drag text selection/copy is not implemented (wheel
+- TUI key handling enables bracketed paste, Kitty keyboard flags 7, SGR mouse
+  tracking, and configurable app/transcript/session action keybindings. Editor
+  cursor/editing actions and tree-selector-specific keybindings remain
+  hardcoded, and mouse drag text selection/copy is not implemented (wheel
   scrolling and overlay clicks are). Shift+Enter/Shift+Tab and Ctrl+Shift+P
   still work through legacy sequences where Kitty reporting is unavailable.

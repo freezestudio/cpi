@@ -237,6 +237,184 @@ static char *tui_theme_cycle_name(const pi_ca_resources_t *resources, const char
     return result;
 }
 
+typedef enum tui_action {
+    TUI_ACTION_INTERRUPT = 0,
+    TUI_ACTION_CLEAR,
+    TUI_ACTION_EXIT,
+    TUI_ACTION_SUSPEND,
+    TUI_ACTION_EDITOR_EXTERNAL,
+    TUI_ACTION_MODEL_SELECT,
+    TUI_ACTION_MODEL_CYCLE_FORWARD,
+    TUI_ACTION_MODEL_CYCLE_BACKWARD,
+    TUI_ACTION_THINKING_CYCLE,
+    TUI_ACTION_THINKING_TOGGLE,
+    TUI_ACTION_TOOLS_EXPAND,
+    TUI_ACTION_MESSAGE_FOLLOW_UP,
+    TUI_ACTION_MESSAGE_DEQUEUE,
+    TUI_ACTION_MESSAGE_COPY,
+    TUI_ACTION_PAGE_UP,
+    TUI_ACTION_PAGE_DOWN,
+    TUI_ACTION_SEARCH,
+    TUI_ACTION_SESSION_NEW,
+    TUI_ACTION_SESSION_TREE,
+    TUI_ACTION_SESSION_FORK,
+    TUI_ACTION_SESSION_RESUME,
+    TUI_ACTION_COUNT
+} tui_action_t;
+
+typedef struct tui_action_override {
+    bool overridden;
+    pi_strlist_t keys;
+} tui_action_override_t;
+
+typedef struct tui_action_def {
+    const char *id;
+    const char *defaults;
+} tui_action_def_t;
+
+static const tui_action_def_t TUI_ACTIONS[] = {
+    {"app.interrupt", "escape"},
+    {"app.clear", "ctrl+c"},
+    {"app.exit", "ctrl+d"},
+    {"app.suspend", "ctrl+z"},
+    {"app.editor.external", "ctrl+g"},
+    {"app.model.select", "ctrl+l"},
+    {"app.model.cycleForward", "ctrl+p"},
+    {"app.model.cycleBackward", "shift+ctrl+p,alt+p"},
+    {"app.thinking.cycle", "shift+tab"},
+    {"app.thinking.toggle", "ctrl+t"},
+    {"app.tools.expand", "ctrl+o"},
+    {"app.message.followUp", "alt+enter,ctrl+q"},
+    {"app.message.dequeue", "alt+up"},
+    {"app.message.copy", "ctrl+x"},
+    {"tui.altScreen.pageUp", "pageUp,ctrl+pageUp"},
+    {"tui.altScreen.pageDown", "pageDown,ctrl+pageDown"},
+    {"tui.altScreen.search", "ctrl+shift+f,ctrl+f"},
+    {"app.session.new", ""},
+    {"app.session.tree", ""},
+    {"app.session.fork", ""},
+    {"app.session.resume", ""},
+};
+
+_Static_assert(sizeof(TUI_ACTIONS) / sizeof(TUI_ACTIONS[0]) == TUI_ACTION_COUNT,
+               "TUI action table and enum must stay in sync");
+
+static int tui_key_event_char(const pi_key_event_t *key) {
+    if (key->type == PI_KEY_CHAR && key->text_len == 1) return (unsigned char)key->text[0];
+    switch (key->type) {
+        case PI_KEY_CTRL_A: return 'a';
+        case PI_KEY_CTRL_C: return 'c';
+        case PI_KEY_CTRL_D: return 'd';
+        case PI_KEY_CTRL_E: return 'e';
+        case PI_KEY_CTRL_F: return 'f';
+        case PI_KEY_CTRL_G: return 'g';
+        case PI_KEY_CTRL_J: return 'j';
+        case PI_KEY_CTRL_K: return 'k';
+        case PI_KEY_CTRL_L: return 'l';
+        case PI_KEY_CTRL_N: return 'n';
+        case PI_KEY_CTRL_O: return 'o';
+        case PI_KEY_CTRL_P: return 'p';
+        case PI_KEY_CTRL_Q: return 'q';
+        case PI_KEY_CTRL_R: return 'r';
+        case PI_KEY_CTRL_S: return 's';
+        case PI_KEY_CTRL_T: return 't';
+        case PI_KEY_CTRL_U: return 'u';
+        case PI_KEY_CTRL_V: return 'v';
+        case PI_KEY_CTRL_W: return 'w';
+        case PI_KEY_CTRL_X: return 'x';
+        case PI_KEY_CTRL_Y: return 'y';
+        case PI_KEY_CTRL_Z: return 'z';
+        default: return -1;
+    }
+}
+
+static bool tui_key_spec_matches(const pi_key_event_t *key, const char *spec) {
+    if (key == NULL || spec == NULL || key->type == PI_KEY_MOUSE) return false;
+    char *copy = pi_strdup(spec);
+    char *p = pi_str_trim(copy);
+    bool want_ctrl = false;
+    bool want_alt = false;
+    bool want_shift = false;
+    bool want_super = false;
+    for (;;) {
+        char *plus = strchr(p, '+');
+        if (plus == NULL) break;
+        size_t len = (size_t)(plus - p);
+        if (len == 0 || len >= 16) break;
+        char token[16];
+        memcpy(token, p, len);
+        token[len] = '\0';
+        if (pi_str_iequals(token, "ctrl")) want_ctrl = true;
+        else if (pi_str_iequals(token, "alt")) want_alt = true;
+        else if (pi_str_iequals(token, "shift")) want_shift = true;
+        else if (pi_str_iequals(token, "super")) want_super = true;
+        else break;
+        p = plus + 1;
+    }
+    bool ev_shift = key->shift || key->type == PI_KEY_SHIFT_ENTER;
+    bool ev_alt = key->alt || key->type == PI_KEY_ALT_ENTER;
+    if (key->ctrl != want_ctrl || ev_alt != want_alt || ev_shift != want_shift ||
+        key->super != want_super) {
+        free(copy);
+        return false;
+    }
+    bool matched = false;
+    size_t len = strlen(p);
+    if (len == 1) {
+        int event_char = tui_key_event_char(key);
+        matched = event_char >= 0 &&
+                  tolower((unsigned char)event_char) == tolower((unsigned char)p[0]);
+    } else if (pi_str_iequals(p, "escape") || pi_str_iequals(p, "esc")) {
+        matched = key->type == PI_KEY_ESCAPE;
+    } else if (pi_str_iequals(p, "enter") || pi_str_iequals(p, "return")) {
+        matched = key->type == PI_KEY_ENTER || key->type == PI_KEY_SHIFT_ENTER || key->type == PI_KEY_ALT_ENTER;
+    } else if (pi_str_iequals(p, "tab")) {
+        matched = key->type == PI_KEY_TAB;
+    } else if (pi_str_iequals(p, "space")) {
+        matched = key->type == PI_KEY_CHAR && key->text_len == 1 && key->text[0] == ' ';
+    } else if (pi_str_iequals(p, "up")) {
+        matched = key->type == PI_KEY_UP;
+    } else if (pi_str_iequals(p, "down")) {
+        matched = key->type == PI_KEY_DOWN;
+    } else if (pi_str_iequals(p, "left")) {
+        matched = key->type == PI_KEY_LEFT;
+    } else if (pi_str_iequals(p, "right")) {
+        matched = key->type == PI_KEY_RIGHT;
+    } else if (pi_str_iequals(p, "home")) {
+        matched = key->type == PI_KEY_HOME;
+    } else if (pi_str_iequals(p, "end")) {
+        matched = key->type == PI_KEY_END;
+    } else if (pi_str_iequals(p, "pageup")) {
+        matched = key->type == PI_KEY_PAGE_UP;
+    } else if (pi_str_iequals(p, "pagedown")) {
+        matched = key->type == PI_KEY_PAGE_DOWN;
+    } else if (pi_str_iequals(p, "backspace")) {
+        matched = key->type == PI_KEY_BACKSPACE;
+    } else if (pi_str_iequals(p, "delete")) {
+        matched = key->type == PI_KEY_DELETE;
+    } else if (pi_str_iequals(p, "insert")) {
+        matched = key->type == PI_KEY_INSERT;
+    }
+    free(copy);
+    return matched;
+}
+
+static bool tui_key_spec_list_matches(const pi_strlist_t *keys, const pi_key_event_t *key) {
+    if (keys == NULL || key == NULL) return false;
+    for (size_t i = 0; i < keys->count; ++i) {
+        if (tui_key_spec_matches(key, keys->items[i])) return true;
+    }
+    return false;
+}
+
+static bool tui_key_defaults_match(const char *defaults, const pi_key_event_t *key) {
+    if (defaults == NULL || defaults[0] == '\0' || key == NULL) return false;
+    pi_strlist_t specs = pi_str_split(defaults, ",");
+    bool matched = tui_key_spec_list_matches(&specs, key);
+    pi_strlist_free(&specs);
+    return matched;
+}
+
 #define TUI_ATTR_BOLD 1
 #define TUI_ATTR_ITALIC 2
 #define TUI_ATTR_DIM 4
@@ -820,6 +998,7 @@ typedef struct tui_ui {
     size_t search_selected;
     bool sessions_all;
     char *pending_session_path;
+    tui_action_override_t keybindings[TUI_ACTION_COUNT];
     int autocomplete_max;
     tui_overlay_t overlay;
     tui_stats_t stats;
@@ -894,6 +1073,8 @@ static void tui_event_queue_clear(tui_ui_t *ui) {
 static void tui_rebuild_transcript(tui_ui_t *ui);
 static void tui_search_update(tui_ui_t *ui, bool reset_selection);
 static void tui_apply_runtime_settings(tui_ui_t *ui);
+static void tui_keybindings_clear(tui_ui_t *ui);
+static void tui_keybindings_load(tui_ui_t *ui);
 static void tui_refresh_stats(tui_ui_t *ui);
 static void tui_load_messages(tui_ui_t *ui);
 static void tui_ac_refresh(tui_ui_t *ui);
@@ -4563,37 +4744,83 @@ static bool tui_handle_mouse(tui_ui_t *ui, const pi_key_event_t *key) {
     return true;
 }
 
-static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
-    if (key->type == PI_KEY_MOUSE) {
-        tui_handle_mouse(ui, key);
+static void tui_keybindings_clear(tui_ui_t *ui) {
+    if (ui == NULL) return;
+    for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        pi_strlist_free(&ui->keybindings[i].keys);
+        pi_strlist_init(&ui->keybindings[i].keys);
+        ui->keybindings[i].overridden = false;
+    }
+}
+
+static void tui_keybindings_load(tui_ui_t *ui) {
+    if (ui == NULL) return;
+    tui_keybindings_clear(ui);
+    if (ui->runtime == NULL || ui->runtime->agent_dir == NULL) return;
+    char *path = pi_path_join(ui->runtime->agent_dir, "keybindings.json");
+    char *error = NULL;
+    pi_json *json = pi_read_json_file(path, &error);
+    free(error);
+    free(path);
+    if (json == NULL || json->type != PI_JSON_OBJECT) {
+        pi_json_free(json);
         return;
     }
-    if (key->super) return;
-    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
-        tui_overlay_handle_key(ui, key, running);
-        return;
-    }
-    if (key->type == PI_KEY_CTRL_F) {
-        tui_open_search(ui);
-        return;
-    }
-    if (key->type == PI_KEY_ESCAPE) {
-        if (ui->ac_open) {
-            ui->ac_open = false;
-            ui->ac_dismissed = true;
-            return;
+    for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        pi_json *value = pi_json_object_get(json, TUI_ACTIONS[i].id);
+        if (value == NULL) continue;
+        tui_action_override_t *override = &ui->keybindings[i];
+        override->overridden = true;
+        if (value->type == PI_JSON_STRING) {
+            if (value->u.string.ptr != NULL && value->u.string.ptr[0] != '\0') {
+                pi_strlist_push(&override->keys, value->u.string.ptr);
+            }
+        } else if (value->type == PI_JSON_ARRAY) {
+            for (size_t k = 0; k < value->u.array.count; ++k) {
+                pi_json *item = value->u.array.items[k];
+                if (item != NULL && item->type == PI_JSON_STRING &&
+                    item->u.string.ptr != NULL && item->u.string.ptr[0] != '\0') {
+                    pi_strlist_push(&override->keys, item->u.string.ptr);
+                }
+            }
         }
-        if (ui->file_ac_open) {
-            ui->file_ac_open = false;
-            ui->file_ac_dismissed = true;
-            return;
-        }
-        if (ui->busy) tui_abort_prompt(ui);
-        else {
+    }
+    pi_json_free(json);
+}
+
+static int tui_action_for_key(tui_ui_t *ui, const pi_key_event_t *key) {
+    for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        tui_action_override_t *override = &ui->keybindings[i];
+        if (override->overridden && tui_key_spec_list_matches(&override->keys, key)) return (int)i;
+    }
+    for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        tui_action_override_t *override = &ui->keybindings[i];
+        if (!override->overridden && tui_key_defaults_match(TUI_ACTIONS[i].defaults, key)) return (int)i;
+    }
+    return -1;
+}
+
+static bool tui_execute_action(tui_ui_t *ui, int action, const pi_key_event_t *key, bool *running) {
+    switch (action) {
+        case TUI_ACTION_INTERRUPT: {
+            if (ui->ac_open) {
+                ui->ac_open = false;
+                ui->ac_dismissed = true;
+                return true;
+            }
+            if (ui->file_ac_open) {
+                ui->file_ac_open = false;
+                ui->file_ac_dismissed = true;
+                return true;
+            }
+            if (ui->busy) {
+                tui_abort_prompt(ui);
+                return true;
+            }
             char *text = pi_editor_get_text(&ui->editor);
             bool empty = text == NULL || text[0] == '\0';
             free(text);
-            if (empty) {
+            if (empty && key->type == PI_KEY_ESCAPE) {
                 long long now = (long long)pi_now_ms();
                 if (ui->escape_armed && now - ui->last_escape_ms <= 600) {
                     ui->escape_armed = false;
@@ -4604,115 +4831,199 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
                     ui->last_escape_ms = now;
                 }
             }
+            return true;
         }
-        return;
-    }
-    ui->escape_armed = false;
-    if (key->type == PI_KEY_CTRL_C) {
-        if (ui->busy) { tui_abort_prompt(ui); return; }
-        char *text = pi_editor_get_text(&ui->editor);
-        bool empty = text == NULL || text[0] == '\0';
-        free(text);
-        if (!empty) {
-            pi_editor_set_text(&ui->editor, "");
-            ui->ctrl_c_armed = false;
-            ui->ac_open = false;
-            ui->ac_dismissed = false;
-            ui->file_ac_open = false;
-            ui->file_ac_dismissed = false;
-            tui_file_ac_clear(ui);
-            return;
-        }
-        long long now = (long long)pi_now_ms();
-        if (ui->ctrl_c_armed && now - ui->last_ctrl_c_ms <= 2000) {
-            *running = false;
-            return;
-        }
-        ui->ctrl_c_armed = true;
-        ui->last_ctrl_c_ms = now;
-        tui_append_notice(ui, "Press ctrl+c again to exit.");
-        return;
-    }
-    ui->ctrl_c_armed = false;
-    if (key->type == PI_KEY_CTRL_D) {
-        char *text = pi_editor_get_text(&ui->editor);
-        bool empty = text == NULL || text[0] == '\0';
-        free(text);
-        if (empty) { *running = false; return; }
-    }
-    if (key->type == PI_KEY_CTRL_O) {
-        ui->expanded_header = !ui->expanded_header;
-        tui_append_notice(ui, ui->expanded_header ? "Tool output: expanded" : "Tool output: collapsed");
-        return;
-    }
-    if (key->type == PI_KEY_TAB && key->shift) {
-        if (!ui->busy) { tui_cycle_thinking(ui); tui_refresh_stats(ui); }
-        return;
-    }
-    if (key->type == PI_KEY_CTRL_P) {
-        if (!ui->busy) tui_cycle_model(ui, key->shift ? -1 : 1);
-        return;
-    }
-    if (key->type == PI_KEY_UP && key->alt) {
-        if (ui->runtime->agent != NULL) {
-            pi_json *queue = pi_agent_clear_queue(ui->runtime->agent);
-            pi_buf_t restored; pi_buf_init(&restored);
-            size_t restored_count = 0;
-            const char *keys[2] = {"steering", "followUp"};
-            for (int k = 0; k < 2; ++k) {
-                pi_json *list = pi_json_object_get(queue, keys[k]);
-                for (size_t i = 0; list != NULL && list->type == PI_JSON_ARRAY && i < list->u.array.count; ++i) {
-                    const char *text = pi_json_value_string(list->u.array.items[i], "", "");
-                    if (restored.len > 0) pi_buf_append_char(&restored, '\n');
-                    pi_buf_append(&restored, text);
-                    restored_count++;
-                }
+        case TUI_ACTION_CLEAR: {
+            if (ui->busy) {
+                tui_abort_prompt(ui);
+                return true;
             }
-            pi_json_free(queue);
-            if (restored.len > 0) {
-                char *existing = pi_editor_get_text(&ui->editor);
-                if (existing != NULL && existing[0] != '\0') {
-                    char *joined = pi_asprintf("%s\n%s", existing, pi_buf_cstr(&restored));
-                    pi_editor_set_text(&ui->editor, joined);
-                    free(joined);
+            char *text = pi_editor_get_text(&ui->editor);
+            bool empty = text == NULL || text[0] == '\0';
+            free(text);
+            if (!empty) {
+                pi_editor_set_text(&ui->editor, "");
+                ui->ctrl_c_armed = false;
+                ui->ac_open = false;
+                ui->ac_dismissed = false;
+                ui->file_ac_open = false;
+                ui->file_ac_dismissed = false;
+                tui_file_ac_clear(ui);
+                return true;
+            }
+            long long now = (long long)pi_now_ms();
+            if (ui->ctrl_c_armed && now - ui->last_ctrl_c_ms <= 2000) {
+                *running = false;
+                return true;
+            }
+            ui->ctrl_c_armed = true;
+            ui->last_ctrl_c_ms = now;
+            tui_append_notice(ui, "Press ctrl+c again to exit.");
+            return true;
+        }
+        case TUI_ACTION_EXIT: {
+            char *text = pi_editor_get_text(&ui->editor);
+            bool empty = text == NULL || text[0] == '\0';
+            free(text);
+            if (empty) {
+                *running = false;
+                return true;
+            }
+            return key->type != PI_KEY_CTRL_D;
+        }
+        case TUI_ACTION_SUSPEND:
+            tui_suspend_process(ui);
+            return true;
+        case TUI_ACTION_EDITOR_EXTERNAL:
+            if (!ui->busy) tui_external_editor(ui);
+            return true;
+        case TUI_ACTION_MODEL_SELECT:
+            if (!ui->busy) {
+                ui->ac_open = false;
+                tui_open_model_selector(ui);
+            }
+            return true;
+        case TUI_ACTION_MODEL_CYCLE_FORWARD:
+            if (!ui->busy) tui_cycle_model(ui, 1);
+            return true;
+        case TUI_ACTION_MODEL_CYCLE_BACKWARD:
+            if (!ui->busy) tui_cycle_model(ui, -1);
+            return true;
+        case TUI_ACTION_THINKING_CYCLE:
+            if (!ui->busy) {
+                tui_cycle_thinking(ui);
+                tui_refresh_stats(ui);
+            }
+            return true;
+        case TUI_ACTION_THINKING_TOGGLE:
+            ui->hide_thinking = !ui->hide_thinking;
+            tui_rebuild_transcript(ui);
+            return true;
+        case TUI_ACTION_TOOLS_EXPAND:
+            ui->expanded_header = !ui->expanded_header;
+            tui_append_notice(ui, ui->expanded_header ? "Tool output: expanded" : "Tool output: collapsed");
+            return true;
+        case TUI_ACTION_MESSAGE_FOLLOW_UP:
+            tui_submit_editor(ui, true, running);
+            return true;
+        case TUI_ACTION_MESSAGE_DEQUEUE:
+            if (ui->runtime->agent != NULL) {
+                pi_json *queue = pi_agent_clear_queue(ui->runtime->agent);
+                pi_buf_t restored;
+                pi_buf_init(&restored);
+                size_t restored_count = 0;
+                const char *keys[2] = {"steering", "followUp"};
+                for (int k = 0; k < 2; ++k) {
+                    pi_json *list = pi_json_object_get(queue, keys[k]);
+                    for (size_t i = 0; list != NULL && list->type == PI_JSON_ARRAY && i < list->u.array.count; ++i) {
+                        const char *text = pi_json_value_string(list->u.array.items[i], "", "");
+                        if (restored.len > 0) pi_buf_append_char(&restored, '\n');
+                        pi_buf_append(&restored, text);
+                        restored_count++;
+                    }
+                }
+                pi_json_free(queue);
+                if (restored.len > 0) {
+                    char *existing = pi_editor_get_text(&ui->editor);
+                    if (existing != NULL && existing[0] != '\0') {
+                        char *joined = pi_asprintf("%s\n%s", existing, pi_buf_cstr(&restored));
+                        pi_editor_set_text(&ui->editor, joined);
+                        free(joined);
+                    } else {
+                        pi_editor_set_text(&ui->editor, pi_buf_cstr(&restored));
+                    }
+                    free(existing);
+                    char *message = pi_asprintf("Restored %zu queued message%s to the editor.",
+                                                 restored_count, restored_count == 1 ? "" : "s");
+                    tui_append_notice(ui, message);
+                    free(message);
+                }
+                pi_buf_free(&restored);
+            }
+            return true;
+        case TUI_ACTION_MESSAGE_COPY: {
+            char *last = pi_ca_runtime_last_text(ui->runtime);
+            if (last == NULL || last[0] == '\0') tui_append_notice(ui, "No assistant message to copy.");
+            else if (tui_copy_to_clipboard(last)) tui_append_notice(ui, "Copied last assistant message to clipboard.");
+            else tui_append_notice(ui, "Could not copy to clipboard.");
+            free(last);
+            return true;
+        }
+        case TUI_ACTION_PAGE_UP:
+        case TUI_ACTION_PAGE_DOWN: {
+            if (ui->file_ac_open) {
+                size_t step = (size_t)tui_ac_visible_limit(ui);
+                if (action == TUI_ACTION_PAGE_UP) {
+                    ui->file_ac_selected = ui->file_ac_selected > step ? ui->file_ac_selected - step : 0;
                 } else {
-                    pi_editor_set_text(&ui->editor, pi_buf_cstr(&restored));
+                    ui->file_ac_selected += step;
+                    if (ui->file_ac_selected >= ui->file_ac_count) ui->file_ac_selected = ui->file_ac_count - 1;
                 }
-                free(existing);
-                char *message = pi_asprintf("Restored %zu queued message%s to the editor.",
-                                             restored_count, restored_count == 1 ? "" : "s");
-                tui_append_notice(ui, message);
-                free(message);
+                return true;
             }
-            pi_buf_free(&restored);
+            size_t page = ui->screen.height > 10 ? (size_t)ui->screen.height - 10 : 5;
+            if (action == TUI_ACTION_PAGE_UP) {
+                ui->chat_scroll += page;
+                if (ui->chat_scroll > ui->transcript.count) ui->chat_scroll = ui->transcript.count;
+            } else if (ui->chat_scroll > page) {
+                ui->chat_scroll -= page;
+            } else {
+                ui->chat_scroll = 0;
+            }
+            return true;
         }
+        case TUI_ACTION_SEARCH:
+            tui_open_search(ui);
+            return true;
+        case TUI_ACTION_SESSION_NEW:
+            if (ui->busy) {
+                tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
+                return true;
+            }
+            tui_new_session(ui);
+            return true;
+        case TUI_ACTION_SESSION_TREE:
+            if (ui->busy) {
+                tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
+                return true;
+            }
+            tui_open_tree_selector(ui);
+            return true;
+        case TUI_ACTION_SESSION_FORK:
+            if (ui->busy) {
+                tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
+                return true;
+            }
+            tui_open_fork_selector(ui);
+            return true;
+        case TUI_ACTION_SESSION_RESUME:
+            if (ui->busy) {
+                tui_append_notice(ui, "Agent is running. Press Esc to abort before running commands.");
+                return true;
+            }
+            ui->sessions_all = false;
+            tui_open_sessions_selector(ui);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
+    if (key->type == PI_KEY_MOUSE) {
+        tui_handle_mouse(ui, key);
         return;
     }
-    if (key->type == PI_KEY_CHAR && key->alt && key->text_len == 1 && tolower((unsigned char)key->text[0]) == 'p') {
-        if (!ui->busy) tui_cycle_model(ui, -1);
+    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+        if (key->super) return;
+        tui_overlay_handle_key(ui, key, running);
         return;
     }
-    if (key->type == PI_KEY_CTRL_L) {
-        if (!ui->busy) { ui->ac_open = false; tui_open_model_selector(ui); }
-        return;
-    }
-    if (key->type == PI_KEY_CTRL_T) {
-        ui->hide_thinking = !ui->hide_thinking;
-        tui_rebuild_transcript(ui);
-        return;
-    }
-    if (key->type == PI_KEY_CTRL_G) {
-        if (!ui->busy) tui_external_editor(ui);
-        return;
-    }
-    if (key->type == PI_KEY_CTRL_Z) {
-        tui_suspend_process(ui);
-        return;
-    }
-    if (key->type == PI_KEY_ALT_ENTER || key->type == PI_KEY_CTRL_Q) {
-        tui_submit_editor(ui, true, running);
-        return;
-    }
+    int action = tui_action_for_key(ui, key);
+    if (action != TUI_ACTION_INTERRUPT || key->type != PI_KEY_ESCAPE) ui->escape_armed = false;
+    if (action != TUI_ACTION_CLEAR) ui->ctrl_c_armed = false;
+    if (action >= 0 && tui_execute_action(ui, action, key, running)) return;
+    if (key->super) return;
     if (ui->file_ac_open) {
         if (key->type == PI_KEY_UP) {
             if (ui->file_ac_count > 0) {
@@ -4726,29 +5037,10 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
             }
             return;
         }
-        if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) {
-            size_t step = (size_t)tui_ac_visible_limit(ui);
-            if (key->type == PI_KEY_PAGE_UP) {
-                ui->file_ac_selected = ui->file_ac_selected > step ? ui->file_ac_selected - step : 0;
-            } else {
-                ui->file_ac_selected += step;
-                if (ui->file_ac_selected >= ui->file_ac_count) ui->file_ac_selected = ui->file_ac_count - 1;
-            }
-            return;
-        }
         if (key->type == PI_KEY_TAB || key->type == PI_KEY_ENTER) {
             tui_file_ac_accept(ui);
             return;
         }
-    }
-    if (key->type == PI_KEY_PAGE_UP || key->type == PI_KEY_PAGE_DOWN) {
-        size_t page = ui->screen.height > 10 ? (size_t)ui->screen.height - 10 : 5;
-        if (key->type == PI_KEY_PAGE_UP) {
-            ui->chat_scroll += page;
-            if (ui->chat_scroll > ui->transcript.count) ui->chat_scroll = ui->transcript.count;
-        } else if (ui->chat_scroll > page) ui->chat_scroll -= page;
-        else ui->chat_scroll = 0;
-        return;
     }
     if (ui->ac_open) {
         if (key->type == PI_KEY_UP) {
@@ -4830,6 +5122,7 @@ static void tui_apply_runtime_settings(tui_ui_t *ui) {
     char *theme_name = tui_theme_setting_name(theme);
     tui_apply_theme_name(&runtime->resources, theme_name);
     free(theme_name);
+    tui_keybindings_load(ui);
 }
 
 static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
@@ -4868,6 +5161,7 @@ static void tui_free_state(tui_ui_t *ui) {
     free(ui->status_text);
     free(ui->double_escape_action);
     free(ui->pending_session_path);
+    tui_keybindings_clear(ui);
     pthread_mutex_destroy(&ui->event_mutex);
 }
 

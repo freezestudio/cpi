@@ -199,6 +199,22 @@ selection; clicking an overlay item selects it and activates it on release.
 Alt+wheel scrolls faster. Hold Shift while dragging to use native terminal
 text selection.
 
+Create `<agent-dir>/keybindings.json` to remap application shortcuts. Each
+entry maps a Pi action ID to a key string or an array of key strings; an empty
+array disables that action. A custom binding replaces the action's default
+keys. The supported IDs are `app.interrupt`, `app.clear`, `app.exit`,
+`app.suspend`, `app.editor.external`, `app.model.select`,
+`app.model.cycleForward`, `app.model.cycleBackward`, `app.thinking.cycle`,
+`app.thinking.toggle`, `app.tools.expand`, `app.message.followUp`,
+`app.message.dequeue`, `app.message.copy`, `tui.altScreen.pageUp`,
+`tui.altScreen.pageDown`, `tui.altScreen.search`, `app.session.new`,
+`app.session.tree`, `app.session.fork`, and `app.session.resume`.
+
+Key syntax is `modifier+key` with `ctrl`, `alt`, `shift`, and `super`
+modifiers; named keys include `escape`, `enter`, `tab`, `space`, `backspace`,
+`delete`, `insert`, `home`, `end`, `pageUp`, `pageDown`, and the arrow keys.
+Super bindings require a terminal using the Kitty keyboard protocol.
+
 **JSON mode** emits one compact JSON object per line. The first record is the
 session header. Subsequent records include `agent_start`, `turn_start`,
 `message_start`, `message_update`, `message_end`, `tool_execution_start`,
