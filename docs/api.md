@@ -310,7 +310,11 @@ The CLI package is organized into modules under
 - `main.c` — argument parsing, validation, prompt assembly, print/JSON/RPC/
   interactive dispatch, legacy tool command
 - `runtime.c` — runtime setup, model/tool selection, agent event bridge,
-  session persistence, compaction, RPC loop, interactive terminal loop
+  session persistence, compaction, cwd/session rebinding, RPC loop, and the
+  interactive terminal loop
+- `interactive.c` — fullscreen TUI rendering, autocomplete/search/selectors,
+  cross-project session picker and missing-cwd resolution, theme/setting
+  application, and the prompt worker UI
 - `session.c` — JSONL v3 session trees, context projection, compaction/edit
   handling, fork/clone, discovery, migration, HTML export
 - `tools.c` — read, write, edit, bash, powershell, grep, find, ls, codemode,

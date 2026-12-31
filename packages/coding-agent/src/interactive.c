@@ -618,7 +618,8 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_SESSIONS,
     TUI_OVERLAY_FORK,
     TUI_OVERLAY_TREE,
-    TUI_OVERLAY_SEARCH
+    TUI_OVERLAY_SEARCH,
+    TUI_OVERLAY_MISSING_CWD
 } tui_overlay_kind_t;
 
 typedef struct tui_overlay {
@@ -687,6 +688,8 @@ typedef struct tui_ui {
     size_t search_count;
     size_t search_cap;
     size_t search_selected;
+    bool sessions_all;
+    char *pending_session_path;
     int autocomplete_max;
     tui_overlay_t overlay;
     tui_stats_t stats;
@@ -760,6 +763,7 @@ static void tui_event_queue_clear(tui_ui_t *ui) {
 /* Forward declarations. */
 static void tui_rebuild_transcript(tui_ui_t *ui);
 static void tui_search_update(tui_ui_t *ui, bool reset_selection);
+static void tui_apply_runtime_settings(tui_ui_t *ui);
 static void tui_refresh_stats(tui_ui_t *ui);
 static void tui_load_messages(tui_ui_t *ui);
 static void tui_ac_refresh(tui_ui_t *ui);
@@ -2049,6 +2053,10 @@ static void tui_item_free(tui_item_t *item) {
 static void tui_overlay_clear(tui_ui_t *ui) {
     tui_overlay_t *ov = &ui->overlay;
     if (ov->kind == TUI_OVERLAY_SEARCH) tui_search_clear(ui);
+    if (ov->kind == TUI_OVERLAY_MISSING_CWD) {
+        free(ui->pending_session_path);
+        ui->pending_session_path = NULL;
+    }
     for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
     free(ov->items);
     free(ov->filtered);
@@ -2109,7 +2117,8 @@ static void tui_overlay_refilter(tui_ui_t *ui, bool reset_selected) {
     ov->filtered = ov->count > 0 ? pi_malloc(ov->count * sizeof(size_t)) : NULL;
     ov->filtered_count = 0;
     for (size_t i = 0; i < ov->count; ++i) {
-        if (tui_item_matches(&ov->items[i], ov->filter, ov->kind == TUI_OVERLAY_SETTINGS)) {
+        bool label_only = ov->kind == TUI_OVERLAY_SETTINGS || ov->kind == TUI_OVERLAY_SESSIONS;
+        if (tui_item_matches(&ov->items[i], ov->filter, label_only)) {
             ov->filtered[ov->filtered_count++] = i;
         }
     }
@@ -2540,10 +2549,9 @@ static void tui_open_settings(tui_ui_t *ui) {
     tui_overlay_refilter(ui, true);
 }
 
-static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *notice) {
-    pi_ca_runtime_t *runtime = ui->runtime;
-    pi_ca_session_t *loaded = pi_ca_session_load(path, NULL);
+static bool tui_apply_session_object(tui_ui_t *ui, pi_ca_session_t *loaded, const char *notice) {
     if (loaded == NULL) { tui_append_notice(ui, "Could not load session."); return false; }
+    pi_ca_runtime_t *runtime = ui->runtime;
     pi_ca_session_free(runtime->session);
     runtime->session = loaded;
     const pi_json *entries = pi_ca_session_entries(runtime->session);
@@ -2570,6 +2578,8 @@ static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *
     const char *effective_thinking = tui_clamp_thinking(runtime->model, recorded_thinking != NULL ? recorded_thinking : runtime->thinking_level);
     free(runtime->thinking_level);
     runtime->thinking_level = pi_strdup(effective_thinking);
+    tui_apply_runtime_settings(ui);
+    pi_ca_runtime_reload_session_state(runtime);
     pi_ca_runtime_reload_agent(runtime);
     if (runtime->agent != NULL) {
         pi_json *messages = pi_ca_session_context_messages(runtime->session);
@@ -2581,6 +2591,7 @@ static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *
     ui->live_thinking[0] = '\0'; ui->live_thinking_len = 0;
     pi_strlist_free(&ui->notices); pi_strlist_init(&ui->notices);
     ui->chat_scroll = 0;
+    tui_rebuild_commands(ui);
     tui_load_messages(ui);
     tui_refresh_stats(ui);
     tui_rebuild_transcript(ui);
@@ -2588,14 +2599,93 @@ static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *
     return true;
 }
 
+static bool tui_switch_session_path(tui_ui_t *ui, const char *path, const char *notice,
+                                    const char *cwd_override) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    pi_ca_session_t *loaded = pi_ca_session_load(path, cwd_override);
+    if (loaded == NULL) { tui_append_notice(ui, "Could not load session."); return false; }
+    const char *target_cwd = pi_ca_session_cwd(loaded);
+    if (target_cwd != NULL && target_cwd[0] != '\0' &&
+        (runtime->cwd == NULL || strcmp(target_cwd, runtime->cwd) != 0)) {
+        char *error = NULL;
+        if (pi_ca_runtime_rebind_cwd(runtime, target_cwd, &error) != 0) {
+            char *message = pi_asprintf("Could not resume session: %s",
+                                        error != NULL ? error : "working directory unavailable");
+            tui_append_notice(ui, message);
+            free(message);
+            free(error);
+            pi_ca_session_free(loaded);
+            return false;
+        }
+        free(error);
+    }
+    return tui_apply_session_object(ui, loaded, notice);
+}
+
+static bool tui_fork_session_from_path(tui_ui_t *ui, const char *path) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    pi_ca_session_t *source = pi_ca_session_load(path, NULL);
+    if (source == NULL) { tui_append_notice(ui, "Could not load session."); return false; }
+    char *error = NULL;
+    pi_ca_session_t *forked = pi_ca_session_fork(source, runtime->cwd, runtime->session_dir,
+                                                 runtime->agent_dir, NULL, NULL, &error);
+    pi_ca_session_free(source);
+    if (forked == NULL) {
+        char *message = pi_asprintf("Could not fork session: %s",
+                                    error != NULL ? error : "unknown error");
+        tui_append_notice(ui, message);
+        free(message);
+        free(error);
+        return false;
+    }
+    free(error);
+    const char *id = pi_ca_session_id(forked);
+    char *notice = pi_asprintf("Forked into new session %s in %s",
+                               id != NULL ? id : "unknown", runtime->cwd);
+    bool applied = tui_apply_session_object(ui, forked, notice);
+    free(notice);
+    return applied;
+}
+
+static void tui_open_missing_cwd_selector(tui_ui_t *ui, const char *path, const char *session_cwd) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_MISSING_CWD;
+    ui->overlay.max_visible = 10;
+    ui->pending_session_path = pi_strdup(path);
+    char *continue_label = pi_asprintf("Continue in %s (asks again next time)", runtime->cwd);
+    char *fork_label = pi_asprintf("Fork into %s (new session ID, original kept)", runtime->cwd);
+    tui_overlay_add_item(ui, continue_label, NULL, session_cwd, "continue", false);
+    tui_overlay_add_item(ui, fork_label, NULL, session_cwd, "fork", false);
+    tui_overlay_add_item(ui, "Cancel", NULL, session_cwd, "cancel", false);
+    free(continue_label);
+    free(fork_label);
+    ui->overlay.note = pi_asprintf("Session cwd does not exist: %s", session_cwd);
+    tui_overlay_refilter(ui, true);
+}
+
+static void tui_resume_session_from_picker(tui_ui_t *ui, const char *path) {
+    pi_ca_session_t *probe = pi_ca_session_load(path, NULL);
+    if (probe == NULL) { tui_append_notice(ui, "Could not load session."); return; }
+    char *session_cwd = pi_strdup(pi_ca_session_cwd(probe));
+    pi_ca_session_free(probe);
+    if (session_cwd != NULL && session_cwd[0] != '\0' && !pi_path_is_dir(session_cwd)) {
+        tui_open_missing_cwd_selector(ui, path, session_cwd);
+    } else {
+        tui_switch_session_path(ui, path, "Resumed session.", NULL);
+    }
+    free(session_cwd);
+}
+
 static void tui_open_sessions_selector(tui_ui_t *ui) {
     tui_overlay_clear(ui);
     ui->overlay.kind = TUI_OVERLAY_SESSIONS;
     ui->overlay.max_visible = 10;
     pi_ca_runtime_t *runtime = ui->runtime;
+    bool all = ui->sessions_all;
     char *session_dir = runtime->session_dir != NULL ? pi_strdup(runtime->session_dir)
-        : pi_ca_default_session_dir(runtime->cwd, runtime->agent_dir);
-    pi_json *sessions = pi_ca_session_list(runtime->agent_dir, session_dir, false);
+        : (all ? NULL : pi_ca_default_session_dir(runtime->cwd, runtime->agent_dir));
+    pi_json *sessions = pi_ca_session_list(runtime->agent_dir, session_dir, all);
     free(session_dir);
     if (sessions != NULL && sessions->type == PI_JSON_ARRAY) {
         for (size_t i = 0; i < sessions->u.array.count; ++i) {
@@ -2606,13 +2696,19 @@ static void tui_open_sessions_selector(tui_ui_t *ui) {
             const char *first = pi_json_value_string(item, "firstMessage", NULL);
             const char *cwd = pi_json_value_string(item, "cwd", "");
             long long count = pi_json_value_int(item, "messageCount", 0);
-            char *label = name != NULL && name[0] != '\0' ? pi_strdup(name) : pi_strndup(id, 12);
             char *first_line = tui_single_line(first != NULL && first[0] != '\0' ? first : NULL, 72);
-            char *secondary = first_line[0] != '\0'
-                ? pi_asprintf("%s · %lld messages · %s", first_line, count, cwd)
-                : pi_asprintf("%lld messages · %s", count, cwd);
+            bool named = name != NULL && name[0] != '\0';
+            char *label = named ? pi_strdup(name)
+                : (first_line[0] != '\0' ? pi_strdup(first_line) : pi_strndup(id, 12));
+            char *cwd_short = all ? tui_cwd_for_footer(cwd) : pi_strdup("");
+            const char *suffix = all && cwd_short[0] != '\0' ? cwd_short : NULL;
+            char *secondary = named && first_line[0] != '\0'
+                ? (suffix != NULL ? pi_asprintf("%s · %lld messages · %s", first_line, count, suffix)
+                                  : pi_asprintf("%s · %lld messages", first_line, count))
+                : (suffix != NULL ? pi_asprintf("%lld messages · %s", count, suffix)
+                                  : pi_asprintf("%lld messages", count));
             tui_overlay_add_item(ui, label, secondary, path, path, false);
-            free(first_line); free(label); free(secondary);
+            free(first_line); free(label); free(secondary); free(cwd_short);
         }
     }
     pi_json_free(sessions);
@@ -2793,8 +2889,23 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
     } else if (ov->kind == TUI_OVERLAY_SESSIONS) {
         char *path = pi_strdup(item->value);
         tui_overlay_clear(ui);
-        tui_switch_session_path(ui, path, "Resumed session.");
+        tui_resume_session_from_picker(ui, path);
         free(path);
+    } else if (ov->kind == TUI_OVERLAY_MISSING_CWD) {
+        char *value = pi_strdup(item->value != NULL ? item->value : "cancel");
+        char *path = ui->pending_session_path != NULL ? pi_strdup(ui->pending_session_path) : NULL;
+        tui_overlay_clear(ui);
+        if (path != NULL && strcmp(value, "continue") == 0) {
+            char *notice = pi_asprintf("Resumed session in %s", ui->runtime->cwd);
+            tui_switch_session_path(ui, path, notice, ui->runtime->cwd);
+            free(notice);
+        } else if (path != NULL && strcmp(value, "fork") == 0) {
+            tui_fork_session_from_path(ui, path);
+        } else {
+            tui_append_notice(ui, "Resume cancelled.");
+        }
+        free(path);
+        free(value);
     } else if (ov->kind == TUI_OVERLAY_FORK) {
         char *id = pi_strdup(item->value);
         tui_overlay_clear(ui);
@@ -2876,6 +2987,12 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         case PI_KEY_ESCAPE:
         case PI_KEY_CTRL_C:
             tui_overlay_clear(ui);
+            return;
+        case PI_KEY_TAB:
+            if (ov->kind == TUI_OVERLAY_SESSIONS) {
+                ui->sessions_all = !ui->sessions_all;
+                tui_open_sessions_selector(ui);
+            }
             return;
         case PI_KEY_UP:
             tui_overlay_move(ui, -1);
@@ -3047,6 +3164,24 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         pi_buf_free(&subtitle);
         tui_add_blank_line(out, width, 0, NULL);
     }
+    if (ov->kind == TUI_OVERLAY_SESSIONS) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, ui->sessions_all ? "Resume Session (All)" : "Resume Session (Current Folder)",
+                          &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        tui_add_blank_line(out, width, 0, NULL);
+    } else if (ov->kind == TUI_OVERLAY_MISSING_CWD) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, "Session working directory does not exist", &TC_WARNING, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        tui_add_blank_line(out, width, 0, NULL);
+    }
     if (ov->kind == TUI_OVERLAY_MODEL) {
         tui_add_blank_line(out, width, 0, NULL);
         pi_buf_t info; pi_buf_init(&info);
@@ -3072,7 +3207,11 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     }
     if (ov->filtered_count == 0) {
         pi_buf_t b; pi_buf_init(&b);
-        tui_append_styled(&b, "  No matching items", &TC_MUTED, NULL, 0);
+        const char *empty = "  No matching items";
+        if (ov->kind == TUI_OVERLAY_SESSIONS && (ov->filter == NULL || ov->filter[0] == '\0')) {
+            empty = ui->sessions_all ? "  No sessions found" : "  No sessions in current folder. Press Tab to view all.";
+        }
+        tui_append_styled(&b, empty, &TC_MUTED, NULL, 0);
         tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
         pi_buf_free(&b);
     } else {
@@ -3125,7 +3264,8 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     if (ov->kind == TUI_OVERLAY_MODEL) hint = "Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) hint = "Enter toggles · Ctrl+A enable all · Ctrl+S save · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_SETTINGS) hint = "Type to search · enter/space to change · escape/ctrl+c to cancel";
-    else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter to resume · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter to resume · Tab switch scope · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_MISSING_CWD) hint = "Enter to choose · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_FORK) hint = "Enter to fork · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_TREE) hint = "Enter to switch branch · Escape/Ctrl+C to cancel";
     tui_add_blank_line(out, width, 0, NULL);
@@ -3712,10 +3852,7 @@ static void tui_reload_resources(tui_ui_t *ui) {
         pi_strlist_free(&runtime->resources.themes);
         pi_strlist_init(&runtime->resources.themes);
     }
-    const char *theme = options->use_theme != NULL && options->use_theme[0] != '\0'
-        ? options->use_theme
-        : pi_ca_settings_string(&runtime->settings, "theme", "system");
-    tui_apply_theme(tui_theme_is_light(theme));
+    tui_apply_runtime_settings(ui);
     if (runtime->model != NULL) pi_ca_runtime_reload_agent(runtime);
     tui_rebuild_commands(ui);
     ui->ac_dismissed = false;
@@ -3969,7 +4106,7 @@ static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) 
         if (args[0] == '\0') tui_append_notice(ui, "Usage: /import <path>");
         else {
             char *expanded = pi_path_expand_home(args);
-            tui_switch_session_path(ui, expanded, "Imported session.");
+            tui_switch_session_path(ui, expanded, "Imported session.", NULL);
             free(expanded);
         }
     } else if (strcmp(name, "copy") == 0) {
@@ -3979,6 +4116,7 @@ static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) 
         else tui_append_notice(ui, "Could not copy to clipboard.");
         free(last);
     } else if (strcmp(name, "resume") == 0) {
+        ui->sessions_all = false;
         tui_open_sessions_selector(ui);
     } else if (strcmp(name, "reload") == 0) {
         tui_reload_resources(ui);
@@ -4472,6 +4610,35 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
 /* Initialization, cleanup, and main loop                              */
 /* ------------------------------------------------------------------ */
 
+static void tui_apply_runtime_settings(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    const pi_ca_settings_t *settings = &runtime->settings;
+    ui->output_pad = (int)pi_ca_settings_int(settings, "outputPad", 1);
+    if (ui->output_pad < 0) ui->output_pad = 0;
+    if (ui->output_pad > 4) ui->output_pad = 4;
+    ui->editor_padding_x = (int)pi_ca_settings_int(settings, "editorPaddingX", 0);
+    if (ui->editor_padding_x < 0) ui->editor_padding_x = 0;
+    if (ui->editor_padding_x > 8) ui->editor_padding_x = 8;
+    ui->autocomplete_max = (int)pi_ca_settings_int(settings, "autocompleteMaxVisible", 5);
+    if (ui->autocomplete_max < 3) ui->autocomplete_max = 3;
+    if (ui->autocomplete_max > 20) ui->autocomplete_max = 20;
+    ui->hide_thinking = pi_ca_settings_bool(settings, "hideThinkingBlock", false);
+    ui->skill_commands = pi_ca_settings_bool(settings, "enableSkillCommands", true);
+    const char *quiet_mode = pi_ca_settings_string(settings, "quietStartup", "false");
+    ui->quiet_startup = quiet_mode != NULL && strcmp(quiet_mode, "false") != 0;
+    ui->show_hardware_cursor = pi_ca_settings_bool(settings, "showHardwareCursor", false);
+    ui->show_images = pi_ca_settings_bool(settings, "terminal.showImages", true);
+    ui->image_width = pi_ca_settings_int(settings, "terminal.imageWidthCells", 60);
+    ui->auto_resize_images = pi_ca_settings_bool(settings, "images.autoResize", true);
+    ui->block_images = pi_ca_settings_bool(settings, "images.blockImages", false);
+    free(ui->double_escape_action);
+    ui->double_escape_action = pi_strdup(pi_ca_settings_string(settings, "doubleEscapeAction", "tree"));
+    const char *theme = runtime->options->use_theme != NULL && runtime->options->use_theme[0] != '\0'
+        ? runtime->options->use_theme
+        : pi_ca_settings_string(settings, "theme", "system");
+    tui_apply_theme(tui_theme_is_light(theme));
+}
+
 static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
     memset(ui, 0, sizeof(*ui));
     ui->runtime = runtime;
@@ -4486,29 +4653,7 @@ static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {
     ui->live_thinking_cap = 256;
     ui->live_thinking = pi_malloc(ui->live_thinking_cap);
     ui->live_thinking[0] = '\0';
-    ui->output_pad = (int)pi_ca_settings_int(&runtime->settings, "outputPad", 1);
-    if (ui->output_pad < 0) ui->output_pad = 0;
-    if (ui->output_pad > 4) ui->output_pad = 4;
-    ui->editor_padding_x = (int)pi_ca_settings_int(&runtime->settings, "editorPaddingX", 0);
-    if (ui->editor_padding_x < 0) ui->editor_padding_x = 0;
-    if (ui->editor_padding_x > 8) ui->editor_padding_x = 8;
-    ui->autocomplete_max = (int)pi_ca_settings_int(&runtime->settings, "autocompleteMaxVisible", 5);
-    if (ui->autocomplete_max < 3) ui->autocomplete_max = 3;
-    if (ui->autocomplete_max > 20) ui->autocomplete_max = 20;
-    ui->hide_thinking = pi_ca_settings_bool(&runtime->settings, "hideThinkingBlock", false);
-    ui->skill_commands = pi_ca_settings_bool(&runtime->settings, "enableSkillCommands", true);
-    const char *quiet_mode = pi_ca_settings_string(&runtime->settings, "quietStartup", "false");
-    ui->quiet_startup = quiet_mode != NULL && strcmp(quiet_mode, "false") != 0;
-    ui->show_hardware_cursor = pi_ca_settings_bool(&runtime->settings, "showHardwareCursor", false);
-    ui->show_images = pi_ca_settings_bool(&runtime->settings, "terminal.showImages", true);
-    ui->image_width = pi_ca_settings_int(&runtime->settings, "terminal.imageWidthCells", 60);
-    ui->auto_resize_images = pi_ca_settings_bool(&runtime->settings, "images.autoResize", true);
-    ui->block_images = pi_ca_settings_bool(&runtime->settings, "images.blockImages", false);
-    ui->double_escape_action = pi_strdup(pi_ca_settings_string(&runtime->settings, "doubleEscapeAction", "tree"));
-    const char *theme = runtime->options->use_theme != NULL && runtime->options->use_theme[0] != '\0'
-        ? runtime->options->use_theme
-        : pi_ca_settings_string(&runtime->settings, "theme", "system");
-    tui_apply_theme(tui_theme_is_light(theme));
+    tui_apply_runtime_settings(ui);
     ui->overlay.kind = TUI_OVERLAY_NONE;
 }
 
@@ -4529,6 +4674,7 @@ static void tui_free_state(tui_ui_t *ui) {
     free(ui->error_text);
     free(ui->status_text);
     free(ui->double_escape_action);
+    free(ui->pending_session_path);
     pthread_mutex_destroy(&ui->event_mutex);
 }
 

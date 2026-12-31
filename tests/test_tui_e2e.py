@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -101,14 +102,26 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     })
     (root / 'home').mkdir()
 
-    def run(name, steps, duration=2.0, args=None, strip=True, settings=None):
-        agent = root / ('agent-' + name)
-        agent.mkdir(exist_ok=True)
+    def run(name, steps, duration=2.0, args=None, strip=True, settings=None, agent=None):
+        agent_dir = agent if agent is not None else root / ('agent-' + name)
+        agent_dir.mkdir(exist_ok=True)
         if settings is not None:
-            (agent / 'settings.json').write_text(json.dumps(settings))
+            (agent_dir / 'settings.json').write_text(json.dumps(settings))
         env = dict(base_env)
-        env['PI_CODING_AGENT_DIR'] = str(agent)
+        env['PI_CODING_AGENT_DIR'] = str(agent_dir)
         return capture(args or ['--no-session'], steps, duration, str(work), env, strip=strip)
+
+    def create_session(agent_dir, cwd, session_id, name, command):
+        cwd.mkdir(parents=True, exist_ok=True)
+        env = dict(base_env)
+        env['PI_CODING_AGENT_DIR'] = str(agent_dir)
+        env['OPENAI_API_KEY'] = 'sk-test'
+        request = {'id': 'b', 'type': 'bash', 'command': command}
+        subprocess.run(
+            [binary, '--mode', 'rpc', '--offline', '--session-id', session_id, '--name', name],
+            cwd=str(cwd), env=env, input=json.dumps(request) + '\n',
+            text=True, capture_output=True, timeout=30,
+        )
 
     text = run('startup', [])
     check('startup logo', 'v1.12.0' in text and 'ctrl+o' in text, text[:1000])
@@ -222,6 +235,68 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
                duration=2.2, settings=scoped_settings)
     check('ctrl+p respects scoped models', 'gpt-4o-mini' in text[-800:] and
           'gpt-4o-2024' not in text[-800:], text[-1200:])
+
+    cross_agent = root / 'agent-cross-project'
+    cross_agent.mkdir()
+    other_project = root / 'other-project'
+    missing_project = root / 'missing-project'
+    create_session(cross_agent, other_project, 'other-project', 'Other Project',
+                   'printf cross-project-output')
+    create_session(cross_agent, missing_project, 'missing-project', 'Missing Project',
+                   'printf missing-project-output')
+    (other_project / '.pi').mkdir()
+    (other_project / '.pi' / 'settings.json').write_text(json.dumps({'theme': 'light'}))
+    (missing_project / 'marker.txt').write_text('remove me\n')
+    missing_cwd = str(missing_project)
+    for child in sorted(missing_project.rglob('*'), reverse=True):
+        child.unlink() if child.is_file() else child.rmdir()
+    missing_project.rmdir()
+
+    text = run('cross-project-picker',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\x1b[B'), (2.1, '\r'),
+                (2.8, '/session\r')],
+               duration=3.5, agent=cross_agent)
+    check('session picker current scope', 'Resume Session (Current Folder)' in text and
+          'No sessions in current folder. Press Tab to view all.' in text, text[-4000:])
+    check('session picker all scope', 'Resume Session (All)' in text and 'Other Project' in text,
+          text[-4000:])
+    check('cross-project resume cwd', f'Directory: {other_project}' in text and
+          'Resumed session.' in text, text[-4000:])
+
+    text = run('cross-project-settings',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\x1b[B'), (2.1, '\r')],
+               duration=2.8, args=['--no-session', '--approve'],
+               strip=False, agent=cross_agent)
+    check('cross-project settings apply', light_border in text, text[-4000:])
+
+    text = run('missing-cwd-continue',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\r'),
+                (2.7, '\r'), (3.4, '/session\r')],
+               duration=4.1, agent=cross_agent)
+    check('missing cwd prompt', 'Session working directory does not exist' in text and
+          f'Continue in {work} (asks again next time)' in text and
+          f'Fork into {work} (new session ID, original kept)' in text, text[-5000:])
+    check('missing cwd continue', f'Resumed session in {work}' in text and
+          f'Directory: {work}' in text, text[-5000:])
+    check('missing cwd path reported', missing_cwd in text, text[-5000:])
+
+    before_sessions = {path: path.read_text(errors='replace')
+                       for path in cross_agent.rglob('*.jsonl')}
+    text = run('missing-cwd-fork',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\r'),
+                (2.7, '\x1b[B'), (3.0, '\r')],
+               duration=3.7, agent=cross_agent)
+    check('missing cwd fork', 'Forked into new session' in text and
+          f'in {work}' in text, text[-4000:])
+    fork_headers = []
+    for path in cross_agent.rglob('*.jsonl'):
+        if path in before_sessions and path.read_text(errors='replace') == before_sessions[path]:
+            continue
+        first = path.read_text(errors='replace').splitlines()[0] if path.exists() else ''
+        fork_headers.append(first)
+    check('missing cwd fork creates project session', any(
+        '"parentSession"' in first and f'"cwd":"{work}"' in first for first in fork_headers),
+        str(fork_headers))
 
 if failures:
     sys.exit(1)

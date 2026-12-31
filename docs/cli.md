@@ -182,6 +182,13 @@ enables all available models. The same scope can be configured through the
 `enabledModels` setting (or explicitly with `--models`), with saved
 provider/model IDs matched exactly.
 
+The `/resume` picker opens in the current folder; `Tab` switches to all
+projects and shows each session's cwd. Selecting a cross-project session
+reloads settings, context resources, tools, and MCP connections for that
+project. If the stored cwd no longer exists, the picker offers Continue in
+the current directory (asks again next time), Fork into the current directory
+with a new session ID, or Cancel.
+
 **JSON mode** emits one compact JSON object per line. The first record is the
 session header. Subsequent records include `agent_start`, `turn_start`,
 `message_start`, `message_update`, `message_end`, `tool_execution_start`,

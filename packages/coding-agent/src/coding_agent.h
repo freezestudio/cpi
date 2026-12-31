@@ -378,6 +378,8 @@ void pi_ca_cli_options_init(pi_ca_cli_options_t *options);
 void pi_ca_cli_options_free(pi_ca_cli_options_t *options);
 void pi_ca_runtime_init_struct(pi_ca_runtime_t *runtime);
 int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *options, char **error);
+int pi_ca_runtime_rebind_cwd(pi_ca_runtime_t *runtime, const char *cwd, char **error);
+void pi_ca_runtime_reload_session_state(pi_ca_runtime_t *runtime);
 void pi_ca_runtime_free(pi_ca_runtime_t *runtime);
 void pi_ca_runtime_emit(pi_ca_runtime_t *runtime, const char *type, pi_json *event);
 int pi_ca_runtime_embed_messages(pi_ca_runtime_t *runtime, pi_json **messages_out);

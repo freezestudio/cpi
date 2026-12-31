@@ -115,6 +115,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   and immediate effects on Ctrl+P and RPC model cycling. The `enabledModels`
   setting is read at startup, saved provider/model IDs use exact matching,
   and enabling all available models removes the setting.
+- The `/resume` picker supports Current Folder/All scopes on Tab, cwd display
+  in All scope, name-or-first-message labels, and Pi's missing-cwd Continue /
+  Fork / Cancel flow. Resuming a session from another project rebinds the
+  runtime cwd and refreshes settings, resources, tools, MCP, session state,
+  and UI-cached settings before applying the session.
 
 ## Known differences
 
@@ -133,10 +138,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - In-process TypeScript extension loading is not supported; built-in extension
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.
-- The interactive session picker lists the current project only; cross-project
-  resume selection and inline image rendering are not implemented in the TUI.
-  Extension widgets/dialogs, mouse interaction, and `--tui-mode regular`
-  (fullscreen alternate screen is always used) remain limited. Some
+- Inline image rendering is not implemented in the TUI. Extension
+  widgets/dialogs, mouse interaction, and `--tui-mode regular` (fullscreen
+  alternate screen is always used) remain limited. Some
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
 - Transcript search is line-based and previews the active line; it does not
@@ -147,6 +151,8 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - The scoped-model selector does not yet model per-model thinking-level pins,
   reorder entries, or show unavailable configured IDs; `--models`/glob
   matching remains cpi's simple matcher rather than Pi's minimatch resolver.
+- The session picker does not yet offer Pi's threaded/recent/relevance sort
+  modes, named-only filtering, path toggle, rename, or delete actions.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin

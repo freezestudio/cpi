@@ -395,6 +395,34 @@ static bool resource_has_extension(const pi_ca_resources_t *resources, const cha
     return pi_strlist_contains(&resources->extensions, name) != 0;
 }
 
+static void runtime_load_resources(pi_ca_runtime_t *runtime) {
+    const pi_ca_cli_options_t *options = runtime->options;
+    pi_ca_resources_free(&runtime->resources);
+    pi_ca_resources_init(&runtime->resources);
+    pi_ca_resources_load(&runtime->resources, runtime->cwd, runtime->agent_dir, &runtime->settings,
+                         options->no_context_files, options->no_skills, options->no_prompt_templates,
+                         options->no_extensions, &options->skills, &options->prompt_templates,
+                         &options->extensions, &options->theme_paths);
+    if (options->no_themes) {
+        pi_strlist_free(&runtime->resources.themes);
+        pi_strlist_init(&runtime->resources.themes);
+    }
+}
+
+static void runtime_disconnect_mcp(pi_ca_runtime_t *runtime) {
+    for (size_t i = 0; i < runtime->mcp_count; ++i) {
+        free(runtime->mcp[i].name);
+        free(runtime->mcp[i].exposure);
+        pi_json_free(runtime->mcp[i].tool_exposure);
+        pi_mcp_client_free(runtime->mcp[i].client);
+        pi_json_free(runtime->mcp[i].tools);
+    }
+    free(runtime->mcp);
+    runtime->mcp = NULL;
+    runtime->mcp_count = 0;
+    runtime->mcp_cap = 0;
+}
+
 static void runtime_connect_mcp(pi_ca_runtime_t *runtime) {
     if (runtime->options->no_mcp || runtime->options->no_tools) return;
     if (!resource_has_extension(&runtime->resources, "builtin:mcp")) return;
@@ -1318,6 +1346,25 @@ static void apply_settings_tool_list(pi_ca_tool_selection_t *selection, const pi
     }
 }
 
+static int runtime_reset_tool_selection(pi_ca_runtime_t *runtime, char **error) {
+    const pi_ca_cli_options_t *options = runtime->options;
+    pi_ca_tool_selection_default(&runtime->selection);
+    pi_json *setting_tools = pi_ca_settings_get(&runtime->settings, "defaultTools");
+    if (setting_tools != NULL) apply_settings_tool_list(&runtime->selection, setting_tools);
+    pi_json_free(setting_tools);
+    if (options->tools_list != NULL) {
+        if (options->tools_list[0] == '\0' || pi_str_trim_dup(options->tools_list)[0] == '\0') {
+            memset(&runtime->selection, 0, sizeof(runtime->selection));
+        } else if (pi_ca_tool_selection_apply(&runtime->selection, options->tools_list, true, error) != 0) {
+            return -1;
+        }
+    }
+    if (options->no_builtin_tools) pi_ca_tool_selection_disable_builtin(&runtime->selection);
+    if (options->no_tools) pi_ca_tool_selection_disable_all(&runtime->selection);
+    if (options->exclude_tools != NULL) pi_ca_tool_selection_exclude(&runtime->selection, options->exclude_tools);
+    return 0;
+}
+
 static bool model_matches_extended_scope(const pi_ai_model_t *model, const char *scope) {
     if (scope == NULL || scope[0] == '\0') return true;
     char *copy = pi_strdup(scope);
@@ -1534,30 +1581,8 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     free(recorded_model);
     free(recorded_thinking);
 
-    pi_ca_resources_init(&runtime->resources);
-    pi_ca_resources_load(&runtime->resources, runtime->cwd, runtime->agent_dir, &runtime->settings,
-                         options->no_context_files, options->no_skills, options->no_prompt_templates,
-                         options->no_extensions, &options->skills, &options->prompt_templates,
-                         &options->extensions, &options->theme_paths);
-    if (options->no_themes) {
-        pi_strlist_free(&runtime->resources.themes);
-        pi_strlist_init(&runtime->resources.themes);
-    }
-
-    pi_ca_tool_selection_default(&runtime->selection);
-    pi_json *setting_tools = pi_ca_settings_get(&runtime->settings, "defaultTools");
-    if (setting_tools != NULL) apply_settings_tool_list(&runtime->selection, setting_tools);
-    pi_json_free(setting_tools);
-    if (options->tools_list != NULL) {
-        if (options->tools_list[0] == '\0' || pi_str_trim_dup(options->tools_list)[0] == '\0') {
-            memset(&runtime->selection, 0, sizeof(runtime->selection));
-        } else if (pi_ca_tool_selection_apply(&runtime->selection, options->tools_list, true, error) != 0) {
-            return -1;
-        }
-    }
-    if (options->no_builtin_tools) pi_ca_tool_selection_disable_builtin(&runtime->selection);
-    if (options->no_tools) pi_ca_tool_selection_disable_all(&runtime->selection);
-    if (options->exclude_tools != NULL) pi_ca_tool_selection_exclude(&runtime->selection, options->exclude_tools);
+    runtime_load_resources(runtime);
+    if (runtime_reset_tool_selection(runtime, error) != 0) return -1;
     runtime->auto_compaction = pi_ca_settings_bool(&runtime->settings, "compaction.enabled", true);
     runtime_connect_mcp(runtime);
     runtime_load_codemode_store(runtime);
@@ -1566,6 +1591,57 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
         return -1;
     }
     return 0;
+}
+
+int pi_ca_runtime_rebind_cwd(pi_ca_runtime_t *runtime, const char *cwd, char **error) {
+    if (runtime == NULL || runtime->options == NULL) {
+        if (error != NULL) *error = pi_strdup("No runtime to rebind");
+        return -1;
+    }
+    if (cwd == NULL || cwd[0] == '\0') {
+        if (error != NULL) *error = pi_strdup("No working directory selected");
+        return -1;
+    }
+    char *target = pi_path_absolute(cwd);
+    if (!pi_path_is_dir(target)) {
+        if (error != NULL) *error = pi_asprintf("Working directory does not exist: %s", target);
+        free(target);
+        return -1;
+    }
+    if (runtime->cwd != NULL && strcmp(target, runtime->cwd) == 0) {
+        free(target);
+        return 0;
+    }
+    if (chdir(target) != 0) {
+        if (error != NULL) *error = pi_asprintf("Cannot change to working directory: %s", target);
+        free(target);
+        return -1;
+    }
+    free(runtime->cwd);
+    runtime->cwd = target;
+
+    const pi_ca_cli_options_t *options = runtime->options;
+    const char *explicit_config = options->config_path != NULL ? options->config_path : options->config_file_legacy;
+    pi_ca_settings_free(&runtime->settings);
+    pi_ca_settings_init(&runtime->settings, runtime->cwd, runtime->agent_dir, explicit_config,
+                        options->approve, options->no_approve);
+    if (!(options->models_scope != NULL && options->models_scope[0] != '\0')) {
+        free(runtime->models_scope);
+        runtime->models_scope = runtime_settings_models_scope(&runtime->settings);
+    }
+    runtime_load_resources(runtime);
+    if (runtime_reset_tool_selection(runtime, error) != 0) return -1;
+    runtime->auto_compaction = pi_ca_settings_bool(&runtime->settings, "compaction.enabled", true);
+    runtime_disconnect_mcp(runtime);
+    runtime_connect_mcp(runtime);
+    return 0;
+}
+
+void pi_ca_runtime_reload_session_state(pi_ca_runtime_t *runtime) {
+    if (runtime == NULL || runtime->session == NULL) return;
+    pi_strlist_free(&runtime->loaded_tools);
+    pi_strlist_init(&runtime->loaded_tools);
+    runtime_load_codemode_store(runtime);
 }
 
 void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
@@ -1586,14 +1662,7 @@ void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
     free(runtime->follow_up_mode);
     pi_json_free(runtime->codemode_store);
     pi_strlist_free(&runtime->loaded_tools);
-    for (size_t i = 0; i < runtime->mcp_count; ++i) {
-        free(runtime->mcp[i].name);
-        free(runtime->mcp[i].exposure);
-        pi_json_free(runtime->mcp[i].tool_exposure);
-        pi_mcp_client_free(runtime->mcp[i].client);
-        pi_json_free(runtime->mcp[i].tools);
-    }
-    free(runtime->mcp);
+    runtime_disconnect_mcp(runtime);
     free(runtime->last_error);
     pi_json_free(runtime->last_assistant);
     pi_telemetry_free(runtime->telemetry);

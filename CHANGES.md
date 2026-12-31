@@ -205,3 +205,19 @@
   `openai/gpt-4o-2024-*`; enable-all removes the setting.
 - Added PTY and RPC tests covering the selector, persistence, exact IDs, and
   scoped model cycling.
+
+### Cross-project session resume
+
+- The interactive session picker now has Pi's Current Folder/All scope toggle
+  on Tab, scope-aware titles and empty states, cwd display in All scope, and
+  name-or-first-message labels. Session search is limited to the displayed
+  name, message, and cwd instead of fuzzy matching the full session file path.
+- Added runtime cwd rebinding for cross-project resume: settings, context
+  resources, tool selection, model scope, MCP connections, codemode/session
+  state, and UI-cached settings (including theme and skill commands) are
+  refreshed for the target project before the session is applied.
+- Sessions whose stored cwd no longer exists now offer Pi's Continue in
+  current cwd (asks again next time), Fork into current cwd, and Cancel
+  choices. Forked sessions get a new session ID and retain the original.
+- Added PTY coverage for All-scope listing, cross-project cwd switching,
+  project settings/theme application, missing-cwd continuation, and forking.
