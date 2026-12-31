@@ -43,6 +43,14 @@ bool pi_str_iequals(const char *a, const char *b);
 char *pi_str_lower(const char *text);
 char *pi_str_replace_all(const char *text, const char *needle, const char *replacement);
 
+typedef enum pi_glob_flags {
+    PI_GLOB_CASE_INSENSITIVE = 1u << 0,
+    PI_GLOB_PATHNAME = 1u << 1
+} pi_glob_flags_t;
+
+bool pi_glob_has_magic(const char *pattern);
+bool pi_glob_match(const char *pattern, const char *text, unsigned flags);
+
 typedef struct pi_strlist {
     char **items;
     size_t count;
@@ -57,6 +65,7 @@ int pi_strlist_contains(const pi_strlist_t *list, const char *item);
 char *pi_strlist_join(const pi_strlist_t *list, const char *sep);
 pi_strlist_t pi_str_split(const char *text, const char *delimiters);
 void pi_strlist_sort(pi_strlist_t *list);
+void pi_glob_split_patterns(const char *text, pi_strlist_t *out);
 
 char *pi_home_dir(void);
 char *pi_temp_dir(void);

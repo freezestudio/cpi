@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Codemode
+
+- Added optional chaining (`?.` property/index/call) with short-circuiting so
+  nullish bases skip argument evaluation and optional calls to null values
+  return `undefined`.
+- Added spread and rest syntax: array/object literal spread, call-argument
+  spread, object property shorthand, and rest parameters for function and
+  arrow declarations. Added the `%=` assignment operator.
+
+### Glob matching
+
+- Added `pi_glob_match`, `pi_glob_has_magic`, and `pi_glob_split_patterns` to
+  `pi_base`. Patterns support `*`, `?`, `**`, character classes, brace lists,
+  numeric/alpha ranges, and escaping, with optional case-insensitive and
+  pathname modes.
+- Model scopes (`--models`, `enabledModels`, interactive scope filtering) now
+  use the shared glob matcher, including commas inside brace patterns. MCP tool
+  patterns and grep/find/tool `.gitignore`-style globs use the same matcher,
+  adding brace/class/escape support and consistent `**` path handling.
+
 ### Repository layout
 
 - Flattened the source tree: public headers live under `include/<package>/`

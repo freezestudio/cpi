@@ -92,8 +92,7 @@ static char *runtime_settings_models_scope(const pi_ca_settings_t *settings) {
         char *trimmed = pi_str_trim(copy);
         if (trimmed[0] == '\0') { free(copy); continue; }
         if (scope.len > 0) pi_buf_append_char(&scope, ',');
-        if (trimmed[0] != '=' && strchr(trimmed, '*') == NULL &&
-            strchr(trimmed, '?') == NULL && strchr(trimmed, '/') != NULL) {
+        if (trimmed[0] != '=' && !pi_glob_has_magic(trimmed) && strchr(trimmed, '/') != NULL) {
             pi_buf_append_char(&scope, '=');
         }
         pi_buf_append(&scope, trimmed);
@@ -342,18 +341,7 @@ static const pi_json *runtime_find_mcp_tool(const pi_ca_runtime_t *runtime, cons
 }
 
 static bool runtime_wildcard_match(const char *pattern, const char *text) {
-    const char *p = pattern;
-    const char *t = text;
-    const char *star_p = NULL;
-    const char *star_t = NULL;
-    while (*t != '\0') {
-        if (*p == '?' || *p == *t) { p++; t++; }
-        else if (*p == '*') { star_p = p++; star_t = t; }
-        else if (star_p != NULL) { p = star_p + 1; t = ++star_t; }
-        else return false;
-    }
-    while (*p == '*') p++;
-    return *p == '\0';
+    return pi_glob_match(pattern, text, 0);
 }
 
 static bool mcp_tool_selected(const pi_ca_cli_options_t *options, const char *name) {
@@ -1367,39 +1355,40 @@ static int runtime_reset_tool_selection(pi_ca_runtime_t *runtime, char **error) 
 
 static bool model_matches_extended_scope(const pi_ai_model_t *model, const char *scope) {
     if (scope == NULL || scope[0] == '\0') return true;
-    char *copy = pi_strdup(scope);
-    char *save = NULL;
+    pi_strlist_t tokens;
+    pi_strlist_init(&tokens);
+    pi_glob_split_patterns(scope, &tokens);
     bool matched = false;
-    for (char *token = strtok_r(copy, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
-        char *pattern = pi_str_trim(token);
-        if (pattern[0] == '\0') continue;
+    for (size_t t = 0; t < tokens.count && !matched; ++t) {
+        char *pattern = tokens.items[t];
         if (pattern[0] == '=') {
             char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
                                      model->id != NULL ? model->id : "");
             matched = pi_str_iequals(full, pattern + 1);
             free(full);
-            if (matched) break;
             continue;
         }
         char *colon = strrchr(pattern, ':');
         if (colon != NULL && valid_thinking_level(colon + 1)) *colon = '\0';
+        char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
+                                 model->id != NULL ? model->id : "");
         char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
                                 model->id != NULL ? model->id : "", model->name != NULL ? model->name : "");
         char *lower_hay = pi_str_lower(hay);
         char *lower_pattern = pi_str_lower(pattern);
-        if (strchr(pattern, '*') != NULL) {
-            if (runtime_wildcard_match(pattern, model->id != NULL ? model->id : "") ||
-                runtime_wildcard_match(lower_pattern, lower_hay) ||
-                runtime_wildcard_match(pattern, hay)) matched = true;
+        if (pi_glob_has_magic(pattern)) {
+            if (pi_glob_match(pattern, model->id != NULL ? model->id : "", PI_GLOB_CASE_INSENSITIVE) ||
+                pi_glob_match(pattern, full, PI_GLOB_CASE_INSENSITIVE) ||
+                pi_glob_match(pattern, hay, PI_GLOB_CASE_INSENSITIVE)) matched = true;
         } else if (strstr(lower_hay, lower_pattern) != NULL || pi_fuzzy_match(lower_pattern, lower_hay).matches) {
             matched = true;
         }
+        free(full);
         free(hay);
         free(lower_hay);
         free(lower_pattern);
-        if (matched) break;
     }
-    free(copy);
+    pi_strlist_free(&tokens);
     return matched;
 }
 

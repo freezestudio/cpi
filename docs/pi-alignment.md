@@ -13,7 +13,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 | `@earendil-works/pi-agent-core` | Agent loop, streaming deltas, tool execution, steering/follow-up queues, queue modes, retries, abort, finalized messages |
 | `@earendil-works/pi-mcp` | JSON-RPC MCP client over stdio and streamable HTTP, initialize/list/call tools, resources, prompts, config editing |
 | `@earendil-works/pi-tui` | Raw terminal, alternate screen, differential screen flush, key parsing, input/editor/select/scroll/loader components, themes, markdown, syntax highlighting, fuzzy matcher |
-| `@earendil-works/pi-codemode` | JavaScript subset sandbox with injected `tools`, arrow functions, array callbacks (`map`/`filter`/`reduce`/`forEach`/`find`), text/image/console output, `store`/`load`, `Promise.allSettled`, discovery helpers, output/time limits |
+| `@earendil-works/pi-codemode` | JavaScript subset sandbox with injected `tools`, arrow functions, array callbacks (`map`/`filter`/`reduce`/`forEach`/`find`), optional chaining, spread/rest and object shorthand, text/image/console output, `store`/`load`, `Promise.allSettled`, discovery helpers, output/time limits |
 | `@earendil-works/pi-durable` | Append-only JSONL commits, conversations/forks, entries, submissions with request IDs, tasks with checkpoints/attempts, documents, usage totals, compaction, observers |
 | `@earendil-works/pi-env` | Framed protocol, `pi-env` daemon, sync line, local and remote environments, file operations, listFiles, exec streaming, SSH connection helper |
 | `@earendil-works/chord` | JSON document store with pointer operations, transactions/conflicts/watchers, typed object host with factories/methods/refs, facets/reload |
@@ -35,7 +35,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - Model selection supports `provider/id`, fuzzy matching, `:thinking` suffixes,
   `--thinking`, custom `models.json`, `PITH_BASE_URL`, and auth resolution from
   environment, `auth.json`, and `models.json`. Resumed sessions restore the
-  latest recorded model and thinking level.
+  latest recorded model and thinking level. `--models`, `enabledModels`, and
+  tool/file glob patterns support minimatch-style `*`, `?`, `**`, character
+  classes, brace lists/ranges, and escaping.
 - `pi auth` matches Pi's help, validation, check JSON fields
   (`status`/`provider`/`reason`/`authType`/`credentials`), ready/credential
   output, logout messages, and provider error reporting.
@@ -142,9 +144,13 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 
 - The codemode runtime is a compact C JavaScript subset interpreter, not
   QuickJS/WASM; advanced JavaScript features and the external `models.*` APIs
-  are limited. MCP exposure, nested codemode calls, schema normalization, and
-  demotion of non-declarable MCP schemas to codemode exposure are implemented,
-  while full discovery namespace metadata remains simplified.
+  are limited. Optional chaining (`?.`), spread/rest syntax, object shorthand,
+  nullish coalescing (`??`), array callbacks, and `for...of` are supported,
+  while first-class arrow/function values, destructuring, classes, and full
+  async semantics remain limited. MCP exposure, nested codemode calls, schema
+  normalization, and demotion of non-declarable MCP schemas to codemode
+  exposure are implemented, while full discovery namespace metadata remains
+  simplified.
 - Microsoft Bedrock, Google Vertex, Azure-native, and Mistral-native wire APIs
   are not separately implemented; cloud payloads can target supported APIs
   through `models.json`. The generated built-in catalog currently contains the
@@ -168,8 +174,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   the existing 256-color theme parser and are approximated in truecolor
   terminals.
 - The scoped-model selector does not yet model per-model thinking-level pins,
-  reorder entries, or show unavailable configured IDs; `--models`/glob
-  matching remains cpi's simple matcher rather than Pi's minimatch resolver.
+  reorder entries, or show unavailable configured IDs. Model-scope and glob
+  matching now supports a minimatch-style subset (`*`, `?`, `**`, character
+  classes, brace lists, numeric/alpha ranges, escaping, and case-insensitive
+  matching); extglob forms such as `@(a|b)` and `!(a)` are not implemented.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin

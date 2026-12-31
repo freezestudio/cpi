@@ -220,6 +220,406 @@ char *pi_str_replace_all(const char *text, const char *needle, const char *repla
     return pi_buf_steal(&buf);
 }
 
+bool pi_glob_has_magic(const char *pattern) {
+    if (pattern == NULL) return false;
+    for (const char *p = pattern; *p != '\0'; ++p) {
+        if (*p == '\\' && p[1] != '\0') {
+            p++;
+            continue;
+        }
+        if (*p == '*' || *p == '?' || *p == '[' || *p == '{') return true;
+    }
+    return false;
+}
+
+static bool glob_char_eq(char a, char b, bool nocase) {
+    if (a == b) return true;
+    if (!nocase) return false;
+    return tolower((unsigned char)a) == tolower((unsigned char)b);
+}
+
+/* Returns -1 when p is not a valid character class, 0 for no match, 1 for match. */
+static int glob_class_match(const char *p, char c, bool nocase, bool pathname, size_t *consumed) {
+    const char *q = p + 1;
+    bool negate = false;
+    if (*q == '!' || *q == '^') {
+        negate = true;
+        q++;
+    }
+    bool matched = false;
+    bool has_content = false;
+    if (*q == ']') {
+        has_content = true;
+        if (glob_char_eq(']', c, nocase)) matched = true;
+        q++;
+    }
+    while (*q != '\0' && *q != ']') {
+        char start;
+        if (*q == '\\' && q[1] != '\0') {
+            q++;
+            start = *q;
+        } else {
+            start = *q;
+        }
+        q++;
+        char end = start;
+        if (*q == '-' && q[1] != '\0' && q[1] != ']') {
+            q++;
+            if (*q == '\\' && q[1] != '\0') q++;
+            end = *q;
+            q++;
+        }
+        unsigned char lo = (unsigned char)start;
+        unsigned char hi = (unsigned char)end;
+        unsigned char ch = (unsigned char)c;
+        if (nocase) {
+            lo = (unsigned char)tolower(lo);
+            hi = (unsigned char)tolower(hi);
+            ch = (unsigned char)tolower(ch);
+        }
+        if ((lo <= hi && ch >= lo && ch <= hi) || (lo > hi && ch >= hi && ch <= lo)) matched = true;
+        has_content = true;
+    }
+    if (*q != ']' || !has_content) return -1;
+    *consumed = (size_t)(q - p + 1);
+    if (pathname && c == '/') return 0;
+    return negate ? !matched : matched;
+}
+
+static bool glob_match_here(const char *p, const char *t, unsigned flags) {
+    bool nocase = (flags & PI_GLOB_CASE_INSENSITIVE) != 0;
+    bool pathname = (flags & PI_GLOB_PATHNAME) != 0;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            if (p[1] == '\0') return *t == '\\';
+            p++;
+            if (*t == '\0' || !glob_char_eq(*p, *t, nocase)) return false;
+            p++;
+            t++;
+            continue;
+        }
+        if (*p == '*') {
+            if (pathname && p[1] == '*') {
+                while (p[1] == '*') p++;
+                p++;
+                if (*p == '/') {
+                    if (glob_match_here(p + 1, t, flags)) return true;
+                    for (const char *s = t; *s != '\0'; ++s) {
+                        if (*s == '/' && glob_match_here(p + 1, s + 1, flags)) return true;
+                    }
+                    return false;
+                }
+                if (glob_match_here(p, t, flags)) return true;
+                for (const char *s = t; *s != '\0'; ++s) {
+                    if (glob_match_here(p, s + 1, flags)) return true;
+                }
+                return false;
+            }
+            p++;
+            if (!pathname) {
+                for (;;) {
+                    if (glob_match_here(p, t, flags)) return true;
+                    if (*t == '\0') break;
+                    t++;
+                }
+                return false;
+            }
+            if (glob_match_here(p, t, flags)) return true;
+            while (*t != '\0' && *t != '/') {
+                t++;
+                if (glob_match_here(p, t, flags)) return true;
+            }
+            return false;
+        }
+        if (*p == '?') {
+            if (*t == '\0' || (pathname && *t == '/')) return false;
+            p++;
+            t++;
+            continue;
+        }
+        if (*p == '[') {
+            if (*t == '\0') return false;
+            size_t consumed = 0;
+            int matched = glob_class_match(p, *t, nocase, pathname, &consumed);
+            if (matched >= 0) {
+                if (!matched) return false;
+                p += consumed;
+                t++;
+                continue;
+            }
+        }
+        if (*t == '\0' || !glob_char_eq(*p, *t, nocase)) return false;
+        p++;
+        t++;
+    }
+    return *t == '\0';
+}
+
+typedef struct glob_range {
+    int kind; /* 1 = numeric, 2 = single-character */
+    long start;
+    long end;
+    long step;
+    int width;
+} glob_range_t;
+
+static bool glob_parse_number(const char *s, size_t len, long *value, int *width) {
+    if (len == 0) return false;
+    size_t i = 0;
+    bool negate = false;
+    if (s[i] == '-' || s[i] == '+') {
+        negate = s[i] == '-';
+        i++;
+        if (i >= len) return false;
+    }
+    size_t digit_start = i;
+    if (i >= len) return false;
+    unsigned long long acc = 0;
+    for (; i < len; ++i) {
+        if (!isdigit((unsigned char)s[i])) return false;
+        acc = acc * 10u + (unsigned long long)(s[i] - '0');
+        if (acc > 2147483647ULL) return false;
+    }
+    long signed_value = negate ? -(long)acc : (long)acc;
+    if (value != NULL) *value = signed_value;
+    if (width != NULL) {
+        bool leading_zero = s[digit_start] == '0' && (len - digit_start) > 1;
+        *width = (!negate && leading_zero) ? (int)(len - digit_start) : 0;
+    }
+    return true;
+}
+
+static bool glob_parse_range(const char *s, size_t len, glob_range_t *out) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '{' || s[i] == '}' || s[i] == '\\') return false;
+    }
+    size_t starts[4];
+    size_t lengths[4];
+    int segments = 0;
+    size_t cur = 0;
+    for (size_t i = 0; i < len;) {
+        if (i + 1 < len && s[i] == '.' && s[i + 1] == '.') {
+            if (segments >= 2) return false;
+            starts[segments] = cur;
+            lengths[segments] = i - cur;
+            segments++;
+            cur = i + 2;
+            i += 2;
+        } else {
+            i++;
+        }
+    }
+    starts[segments] = cur;
+    lengths[segments] = len - cur;
+    segments++;
+    if (segments < 2 || segments > 3) return false;
+    if (lengths[0] == 0 || lengths[1] == 0) return false;
+    if (segments == 3 && lengths[2] == 0) return false;
+
+    const char *first = s + starts[0];
+    const char *second = s + starts[1];
+    long start = 0, end = 0, step = 1;
+    int width1 = 0, width2 = 0;
+    bool numeric = glob_parse_number(first, lengths[0], &start, &width1) &&
+                   glob_parse_number(second, lengths[1], &end, &width2);
+    if (numeric) {
+        if (segments == 3) {
+            long parsed_step = 0;
+            if (!glob_parse_number(s + starts[2], lengths[2], &parsed_step, NULL) || parsed_step == 0) return false;
+            step = parsed_step < 0 ? -parsed_step : parsed_step;
+        }
+        int width = width1 > width2 ? width1 : width2;
+        out->kind = 1;
+        out->start = start;
+        out->end = end;
+        out->step = step;
+        out->width = width;
+        return true;
+    }
+    if (lengths[0] != 1 || lengths[1] != 1) return false;
+    if (!isalpha((unsigned char)first[0]) || !isalpha((unsigned char)second[0])) return false;
+    if (segments == 3) {
+        long parsed_step = 0;
+        if (!glob_parse_number(s + starts[2], lengths[2], &parsed_step, NULL) || parsed_step == 0) return false;
+        step = parsed_step < 0 ? -parsed_step : parsed_step;
+    }
+    out->kind = 2;
+    out->start = (unsigned char)first[0];
+    out->end = (unsigned char)second[0];
+    out->step = step;
+    out->width = 0;
+    return true;
+}
+
+static bool glob_find_brace(const char *pattern, size_t len, size_t *open_out, size_t *close_out) {
+    for (size_t i = 0; i < len; ++i) {
+        if (pattern[i] == '\\' && i + 1 < len) {
+            i++;
+            continue;
+        }
+        if (pattern[i] != '{') continue;
+        int depth = 1;
+        bool has_comma = false;
+        size_t j = i + 1;
+        for (; j < len; ++j) {
+            if (pattern[j] == '\\' && j + 1 < len) {
+                j++;
+                continue;
+            }
+            if (pattern[j] == '{') depth++;
+            else if (pattern[j] == '}') {
+                depth--;
+                if (depth == 0) break;
+            } else if (pattern[j] == ',' && depth == 1) {
+                has_comma = true;
+            }
+        }
+        if (j >= len || depth != 0) continue;
+        if (has_comma) {
+            *open_out = i;
+            *close_out = j;
+            return true;
+        }
+        glob_range_t range;
+        if (glob_parse_range(pattern + i + 1, j - i - 1, &range)) {
+            *open_out = i;
+            *close_out = j;
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *glob_replace_brace(const char *pattern, size_t open, size_t close,
+                                const char *replacement, size_t replacement_len) {
+    size_t plen = strlen(pattern);
+    size_t suffix = plen - close - 1;
+    size_t total = open + replacement_len + suffix;
+    char *out = pi_malloc(total + 1);
+    memcpy(out, pattern, open);
+    memcpy(out + open, replacement, replacement_len);
+    memcpy(out + open + replacement_len, pattern + close + 1, suffix);
+    out[total] = '\0';
+    return out;
+}
+
+typedef struct glob_expand_context {
+    int budget;
+    int depth;
+    unsigned flags;
+} glob_expand_context_t;
+
+static bool glob_match_expanded(const char *pattern, const char *text, glob_expand_context_t *ctx);
+
+static bool glob_match_expanded_body(const char *pattern, const char *text, glob_expand_context_t *ctx) {
+    size_t len = strlen(pattern);
+    size_t open = 0, close = 0;
+    if (!glob_find_brace(pattern, len, &open, &close)) {
+        return glob_match_here(pattern, text, ctx->flags);
+    }
+    const char *content = pattern + open + 1;
+    size_t clen = close - open - 1;
+    glob_range_t range;
+    if (glob_parse_range(content, clen, &range)) {
+        bool ascending = range.start <= range.end;
+        long delta = (ascending ? range.step : -range.step);
+        for (long value = range.start;; value += delta) {
+            if (ctx->budget-- <= 0) return false;
+            char *replacement = NULL;
+            if (range.kind == 1) {
+                replacement = range.width > 0 ? pi_asprintf("%0*ld", range.width, value) : pi_asprintf("%ld", value);
+            } else {
+                char ch = (char)value;
+                replacement = pi_strndup(&ch, 1);
+            }
+            char *next = glob_replace_brace(pattern, open, close, replacement, strlen(replacement));
+            free(replacement);
+            bool matched = glob_match_expanded(next, text, ctx);
+            free(next);
+            if (matched) return true;
+            if ((ascending && value >= range.end) || (!ascending && value <= range.end)) break;
+        }
+        return false;
+    }
+    int depth = 0;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= clen; ++i) {
+        bool split = i == clen;
+        if (!split) {
+            char c = content[i];
+            if (c == '\\' && i + 1 < clen) {
+                i++;
+                continue;
+            }
+            if (c == '{') depth++;
+            else if (c == '}') {
+                if (depth > 0) depth--;
+            } else if (c == ',' && depth == 0) {
+                split = true;
+            }
+        }
+        if (!split) continue;
+        if (ctx->budget-- <= 0) return false;
+        char *next = glob_replace_brace(pattern, open, close, content + seg_start, i - seg_start);
+        bool matched = glob_match_expanded(next, text, ctx);
+        free(next);
+        if (matched) return true;
+        seg_start = i + 1;
+    }
+    return false;
+}
+
+static bool glob_match_expanded(const char *pattern, const char *text, glob_expand_context_t *ctx) {
+    if (ctx->depth >= 32 || ctx->budget <= 0) return false;
+    ctx->depth++;
+    bool matched = glob_match_expanded_body(pattern, text, ctx);
+    ctx->depth--;
+    return matched;
+}
+
+bool pi_glob_match(const char *pattern, const char *text, unsigned flags) {
+    if (pattern == NULL || text == NULL) return false;
+    glob_expand_context_t ctx;
+    ctx.budget = 2048;
+    ctx.depth = 0;
+    ctx.flags = flags;
+    return glob_match_expanded(pattern, text, &ctx);
+}
+
+void pi_glob_split_patterns(const char *text, pi_strlist_t *out) {
+    if (text == NULL || out == NULL) return;
+    int brace_depth = 0;
+    bool in_class = false;
+    const char *start = text;
+    for (const char *p = text;; ++p) {
+        char c = *p;
+        if (c == '\\' && p[1] != '\0') {
+            p++;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '{') {
+            brace_depth++;
+        } else if (c == '}' && brace_depth > 0) {
+            brace_depth--;
+        }
+        if (c == '\0' || (c == ',' && brace_depth == 0 && !in_class)) {
+            size_t len = (size_t)(p - start);
+            if (len > 0) {
+                char *piece = pi_strndup(start, len);
+                char *trimmed = pi_str_trim(piece);
+                if (trimmed[0] != '\0') pi_strlist_push(out, trimmed);
+                free(piece);
+            }
+            if (c == '\0') break;
+            start = p + 1;
+        }
+    }
+}
+
 void pi_strlist_init(pi_strlist_t *list) {
     list->items = NULL;
     list->count = 0;

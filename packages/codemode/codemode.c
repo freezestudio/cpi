@@ -215,7 +215,7 @@ static void lexer_next(lexer_t *lexer, token_t *token) {
         token->text = lex_template(lexer);
         return;
     }
-    static const char *multi[] = {"===", "!==", "==", "!=", "<=", ">=", "&&", "||", "=>", "++", "--", "+=", "-=", "*=", "/=", "%=", "??", "?.", NULL};
+    static const char *multi[] = {"...", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "=>", "++", "--", "+=", "-=", "*=", "/=", "%=", "??", "?.", NULL};
     for (size_t i = 0; multi[i] != NULL; ++i) {
         size_t mlen = strlen(multi[i]);
         if (lexer->pos + mlen <= lexer->len && memcmp(lexer->input + lexer->pos, multi[i], mlen) == 0) {
@@ -235,7 +235,7 @@ typedef enum {
     N_BREAK, N_CONTINUE, N_THROW, N_TRY, N_FUNC, N_FUNCDECL,
     N_NUMBER, N_STRING, N_BOOL, N_NULL, N_UNDEFINED, N_IDENT,
     N_ARRAY, N_OBJECT, N_MEMBER, N_INDEX, N_CALL, N_UNARY, N_BINARY,
-    N_TERNARY, N_ASSIGN, N_TEMPLATE, N_NEW, N_THIS, N_ARROW
+    N_TERNARY, N_ASSIGN, N_TEMPLATE, N_NEW, N_THIS, N_ARROW, N_SPREAD, N_VALUE
 } node_kind_t;
 
 typedef struct js_node js_node_t;
@@ -262,6 +262,7 @@ struct js_node {
     js_prop_t *props;
     size_t prop_count;
     size_t prop_cap;
+    pi_json *literal;
 };
 
 static js_node_t *node_new(node_kind_t kind) {
@@ -300,6 +301,7 @@ static void node_free(js_node_t *node) {
     if (node == NULL) return;
     free(node->text);
     free(node->op);
+    pi_json_free(node->literal);
     node_free(node->a);
     node_free(node->b);
     node_free(node->c);
@@ -358,6 +360,19 @@ static bool parser_expect(parser_t *parser, const char *text) {
 
 static js_node_t *parse_expression(parser_t *parser);
 
+static void parse_param_name(parser_t *parser, js_node_t *fn) {
+    bool rest = parser_check(parser, "...");
+    if (rest) parser_advance(parser);
+    if (parser->current.type == TK_IDENT) {
+        char *name = rest ? pi_asprintf("...%s", parser->current.text) : pi_strdup(parser->current.text);
+        node_names_push(fn, name);
+        fn->count++;
+        parser_advance(parser);
+    } else if (rest && parser->error == NULL) {
+        parser->error = pi_strdup("Expected parameter name after '...'");
+    }
+}
+
 static js_node_t *parse_block(parser_t *parser) {
     js_node_t *block = node_new(N_BLOCK);
     if (!parser_expect(parser, "{")) return block;
@@ -373,11 +388,7 @@ static js_node_t *parse_block(parser_t *parser) {
             }
             parser_expect(parser, "(");
             while (!parser_check(parser, ")") && parser->current.type != TK_EOF) {
-                if (parser->current.type == TK_IDENT) {
-                    node_names_push(fn, pi_strdup(parser->current.text));
-                    fn->count++;
-                    parser_advance(parser);
-                }
+                parse_param_name(parser, fn);
                 if (parser_check(parser, ",")) parser_advance(parser);
                 else if (!parser_check(parser, ")")) { parser_expect(parser, ")"); break; }
             }
@@ -590,11 +601,7 @@ static js_node_t *parse_primary(parser_t *parser) {
             }
             parser_expect(parser, "(");
             while (!parser_check(parser, ")") && parser->current.type != TK_EOF) {
-                if (parser->current.type == TK_IDENT) {
-                    node_names_push(fn, pi_strdup(parser->current.text));
-                    fn->count++;
-                    parser_advance(parser);
-                }
+                parse_param_name(parser, fn);
                 if (parser_check(parser, ",")) parser_advance(parser);
                 else if (!parser_check(parser, ")")) { parser_expect(parser, ")"); break; }
             }
@@ -609,7 +616,14 @@ static js_node_t *parse_primary(parser_t *parser) {
             if (parser_check(parser, "(")) {
                 parser_advance(parser);
                 while (!parser_check(parser, ")") && parser->current.type != TK_EOF) {
-                    node_list_push(node, parse_expression(parser));
+                    if (parser_check(parser, "...")) {
+                        parser_advance(parser);
+                        js_node_t *spread = node_new(N_SPREAD);
+                        spread->a = parse_expression(parser);
+                        node_list_push(node, spread);
+                    } else {
+                        node_list_push(node, parse_expression(parser));
+                    }
                     if (parser_check(parser, ",")) parser_advance(parser);
                     else break;
                 }
@@ -636,7 +650,9 @@ static js_node_t *parse_primary(parser_t *parser) {
                 if (!(look_tok.type == TK_PUNCT && strcmp(look_tok.text, "=>") == 0)) arrow = false;
                 break;
             }
-            if (!(look_tok.type == TK_IDENT || (look_tok.type == TK_PUNCT && strcmp(look_tok.text, ",") == 0))) {
+            if (!(look_tok.type == TK_IDENT ||
+                  (look_tok.type == TK_PUNCT &&
+                   (strcmp(look_tok.text, ",") == 0 || strcmp(look_tok.text, "...") == 0)))) {
                 arrow = false;
             }
             token_free(&look_tok);
@@ -648,11 +664,7 @@ static js_node_t *parse_primary(parser_t *parser) {
             parser_advance(parser);
             js_node_t *arrow_node = node_new(N_ARROW);
             while (!parser_check(parser, ")") && parser->current.type != TK_EOF) {
-                if (parser->current.type == TK_IDENT) {
-                    node_names_push(arrow_node, pi_strdup(parser->current.text));
-                    arrow_node->count++;
-                    parser_advance(parser);
-                }
+                parse_param_name(parser, arrow_node);
                 if (parser_check(parser, ",")) parser_advance(parser);
                 else break;
             }
@@ -675,7 +687,14 @@ static js_node_t *parse_primary(parser_t *parser) {
         parser_advance(parser);
         js_node_t *array = node_new(N_ARRAY);
         while (!parser_check(parser, "]") && parser->current.type != TK_EOF && parser->error == NULL) {
-            node_list_push(array, parse_expression(parser));
+            if (parser_check(parser, "...")) {
+                parser_advance(parser);
+                js_node_t *spread = node_new(N_SPREAD);
+                spread->a = parse_expression(parser);
+                node_list_push(array, spread);
+            } else {
+                node_list_push(array, parse_expression(parser));
+            }
             if (parser_check(parser, ",")) parser_advance(parser);
             else break;
         }
@@ -686,7 +705,17 @@ static js_node_t *parse_primary(parser_t *parser) {
         parser_advance(parser);
         js_node_t *object = node_new(N_OBJECT);
         while (!parser_check(parser, "}") && parser->current.type != TK_EOF && parser->error == NULL) {
+            if (parser_check(parser, "...")) {
+                parser_advance(parser);
+                js_node_t *spread = node_new(N_SPREAD);
+                spread->a = parse_expression(parser);
+                node_prop_push(object, NULL, spread);
+                if (parser_check(parser, ",")) parser_advance(parser);
+                else break;
+                continue;
+            }
             char *key = NULL;
+            bool ident_key = parser->current.type == TK_IDENT;
             if (parser->current.type == TK_IDENT || parser->current.type == TK_STRING || parser->current.type == TK_NUMBER) {
                 key = pi_strdup(parser->current.text);
                 parser_advance(parser);
@@ -694,8 +723,18 @@ static js_node_t *parse_primary(parser_t *parser) {
                 parser->error = pi_strdup("Expected object key");
                 break;
             }
-            if (parser_check(parser, ":")) parser_advance(parser);
-            js_node_t *value = parse_expression(parser);
+            js_node_t *value = NULL;
+            if (parser_check(parser, ":")) {
+                parser_advance(parser);
+                value = parse_expression(parser);
+            } else if (ident_key) {
+                value = node_new(N_IDENT);
+                value->text = pi_strdup(key);
+            } else {
+                parser->error = pi_strdup("Expected ':' after object key");
+                free(key);
+                break;
+            }
             node_prop_push(object, key, value);
             if (parser_check(parser, ",")) parser_advance(parser);
             else break;
@@ -711,7 +750,25 @@ static js_node_t *parse_primary(parser_t *parser) {
 
 static js_node_t *parse_postfix(parser_t *parser) {
     js_node_t *node = parse_primary(parser);
+    bool optional_chain = false;
     while (node != NULL && parser->error == NULL) {
+        if (parser_check(parser, "?.")) {
+            optional_chain = true;
+            parser_advance(parser);
+            if (parser->current.type == TK_IDENT) {
+                js_node_t *member = node_new(N_MEMBER);
+                member->a = node;
+                member->text = pi_strdup(parser->current.text);
+                member->boolean = 1;
+                parser_advance(parser);
+                node = member;
+                continue;
+            }
+            if (!parser_check(parser, "[") && !parser_check(parser, "(")) {
+                parser->error = pi_strdup("Expected property name after '?.'");
+                break;
+            }
+        }
         if (parser_check(parser, ".")) {
             parser_advance(parser);
             char *name = NULL;
@@ -725,23 +782,30 @@ static js_node_t *parse_postfix(parser_t *parser) {
             js_node_t *member = node_new(N_MEMBER);
             member->a = node;
             member->text = name;
+            member->boolean = optional_chain ? 1 : 0;
             node = member;
         } else if (parser_check(parser, "[")) {
             parser_advance(parser);
             js_node_t *index = node_new(N_INDEX);
             index->a = node;
             index->b = parse_expression(parser);
+            index->boolean = optional_chain ? 1 : 0;
             parser_expect(parser, "]");
             node = index;
         } else if (parser_check(parser, "(")) {
             parser_advance(parser);
             js_node_t *call = node_new(N_CALL);
             call->a = node;
+            call->boolean = optional_chain ? 1 : 0;
             while (!parser_check(parser, ")") && parser->current.type != TK_EOF && parser->error == NULL) {
                 if (parser_check(parser, "...")) {
                     parser_advance(parser);
+                    js_node_t *spread = node_new(N_SPREAD);
+                    spread->a = parse_expression(parser);
+                    node_list_push(call, spread);
+                } else {
+                    node_list_push(call, parse_expression(parser));
                 }
-                node_list_push(call, parse_expression(parser));
                 if (parser_check(parser, ",")) parser_advance(parser);
                 else break;
             }
@@ -846,7 +910,7 @@ static js_node_t *parse_assignment(parser_t *parser) {
         return arrow_node;
     }
     if (parser_check(parser, "=") || parser_check(parser, "+=") || parser_check(parser, "-=") ||
-        parser_check(parser, "*=") || parser_check(parser, "/=")) {
+        parser_check(parser, "*=") || parser_check(parser, "/=") || parser_check(parser, "%=")) {
         char *op = pi_strdup(parser->current.text);
         parser_advance(parser);
         js_node_t *node = node_new(N_ASSIGN);
@@ -1365,9 +1429,19 @@ static pi_json *js_invoke_ast(js_state_t *st, js_node_t *fn, pi_json **args, siz
     js_env_t *scope = env_new(st->global);
     js_env_t *saved = st->current;
     st->current = scope;
-    for (size_t a = 0; a < arg_count; ++a) {
-        const char *name = fn->names != NULL && a < fn->count ? fn->names[a] : NULL;
-        if (name != NULL) env_define(scope, name, args[a]);
+    for (size_t p = 0; p < fn->count; ++p) {
+        const char *name = fn->names != NULL ? fn->names[p] : NULL;
+        if (name == NULL) continue;
+        if (strncmp(name, "...", 3) == 0) {
+            pi_json *rest = pi_json_new_array();
+            for (size_t a = p; a < arg_count; ++a) {
+                pi_json_array_push(rest, args[a] != NULL ? pi_json_copy(args[a]) : pi_json_new_null());
+            }
+            env_define(scope, name + 3, rest);
+            pi_json_free(rest);
+            break;
+        }
+        env_define(scope, name, p < arg_count ? args[p] : NULL);
     }
     int saved_flow = st->flow;
     st->flow = 0;
@@ -1388,7 +1462,30 @@ static pi_json *js_invoke_ast(js_state_t *st, js_node_t *fn, pi_json **args, siz
     return result;
 }
 
-static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
+static bool js_builtin_function_name(const char *name) {
+    static const char *names[] = {
+        "text", "exit", "store", "load", "image", "parseInt", "parseFloat", "isNaN",
+        "api", "searchTools", "describeTool", "describeNamespace", "String", "Number",
+        "Boolean", "require", NULL
+    };
+    for (size_t i = 0; names[i] != NULL; ++i) {
+        if (strcmp(name, names[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool js_ident_callable(js_state_t *st, const char *name) {
+    for (size_t i = 0; i < st->function_count; ++i) {
+        if (strcmp(st->functions[i].name, name) == 0) return true;
+    }
+    if (js_builtin_function_name(name)) return true;
+    pi_json *value = env_get(st->current, name);
+    bool callable = value != NULL && value->type != PI_JSON_NULL;
+    pi_json_free(value);
+    return callable;
+}
+
+static pi_json *js_eval_call_impl(js_state_t *st, js_node_t *node) {
     js_node_t *callee = node->a;
     if (callee->kind == N_MEMBER) {
         char *chain_parts[8];
@@ -1862,6 +1959,7 @@ static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
     }
     if (callee->kind == N_IDENT) {
         const char *name = callee->text;
+        if (node->boolean && !js_ident_callable(st, name)) return NULL;
         for (size_t i = 0; i < st->function_count; ++i) {
             if (strcmp(st->functions[i].name, name) == 0) {
                 pi_json **args = node->count > 0 ? pi_malloc(node->count * sizeof(pi_json *)) : NULL;
@@ -1883,11 +1981,101 @@ static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
         return result;
     }
     pi_json *callee_value = js_eval(st, callee);
+    if (node->boolean && (callee_value == NULL || callee_value->type == PI_JSON_NULL)) {
+        pi_json_free(callee_value);
+        return NULL;
+    }
     pi_json_free(callee_value);
     if (st->error == NULL) {
         js_fail(st, "Value is not a function");
     }
     return NULL;
+}
+
+static pi_json *js_eval_call(js_state_t *st, js_node_t *node) {
+    bool has_spread = false;
+    if (node != NULL && node->list != NULL) {
+        for (size_t i = 0; i < node->count; ++i) {
+            if (node->list[i] != NULL && node->list[i]->kind == N_SPREAD) {
+                has_spread = true;
+                break;
+            }
+        }
+    }
+    if (!has_spread) return js_eval_call_impl(st, node);
+    js_node_t expanded = *node;
+    expanded.list = NULL;
+    expanded.count = 0;
+    expanded.cap = 0;
+    size_t cap = node->count + 4;
+    expanded.list = pi_malloc(cap * sizeof(js_node_t *));
+    js_node_t **synthetic = NULL;
+    size_t synthetic_count = 0, synthetic_cap = 0;
+    bool failed = false;
+    for (size_t i = 0; i < node->count && !failed; ++i) {
+        js_node_t *child = node->list[i];
+        if (child == NULL || child->kind != N_SPREAD) {
+            if (expanded.count == cap) {
+                cap *= 2;
+                expanded.list = pi_realloc(expanded.list, cap * sizeof(js_node_t *));
+            }
+            expanded.list[expanded.count++] = child;
+            continue;
+        }
+        pi_json *value = js_eval(st, child->a);
+        if (st->error != NULL) { pi_json_free(value); failed = true; break; }
+        js_throw_if_error(st, value);
+        if (st->error != NULL) { pi_json_free(value); failed = true; break; }
+        if (value == NULL || value->type == PI_JSON_NULL) {
+            pi_json_free(value);
+            js_fail(st, "Spread value is not iterable");
+            failed = true;
+            break;
+        }
+        if (value->type == PI_JSON_ARRAY) {
+            for (size_t j = 0; j < value->u.array.count; ++j) {
+                if (synthetic_count == synthetic_cap) {
+                    synthetic_cap = synthetic_cap == 0 ? 4 : synthetic_cap * 2;
+                    synthetic = pi_realloc(synthetic, synthetic_cap * sizeof(js_node_t *));
+                }
+                js_node_t *item = node_new(N_VALUE);
+                item->literal = pi_json_copy(value->u.array.items[j]);
+                synthetic[synthetic_count++] = item;
+                if (expanded.count == cap) {
+                    cap *= 2;
+                    expanded.list = pi_realloc(expanded.list, cap * sizeof(js_node_t *));
+                }
+                expanded.list[expanded.count++] = item;
+            }
+        } else if (value->type == PI_JSON_STRING) {
+            for (size_t j = 0; j < value->u.string.len; ++j) {
+                char ch[2] = {value->u.string.ptr[j], '\0'};
+                if (synthetic_count == synthetic_cap) {
+                    synthetic_cap = synthetic_cap == 0 ? 4 : synthetic_cap * 2;
+                    synthetic = pi_realloc(synthetic, synthetic_cap * sizeof(js_node_t *));
+                }
+                js_node_t *item = node_new(N_VALUE);
+                item->literal = js_string_value(ch);
+                synthetic[synthetic_count++] = item;
+                if (expanded.count == cap) {
+                    cap *= 2;
+                    expanded.list = pi_realloc(expanded.list, cap * sizeof(js_node_t *));
+                }
+                expanded.list[expanded.count++] = item;
+            }
+        } else {
+            pi_json_free(value);
+            js_fail(st, "Spread value is not iterable");
+            failed = true;
+            break;
+        }
+        pi_json_free(value);
+    }
+    pi_json *result = failed ? NULL : js_eval_call_impl(st, &expanded);
+    for (size_t i = 0; i < synthetic_count; ++i) node_free(synthetic[i]);
+    free(synthetic);
+    free(expanded.list);
+    return result;
 }
 
 static pi_json *js_eval_template(js_state_t *st, const char *raw) {
@@ -1970,6 +2158,7 @@ static pi_json *js_eval_assignment(js_state_t *st, js_node_t *node) {
         } else if (strcmp(node->op, "-=") == 0) { result = l - r; pi_json_free(right); value = pi_json_new_float(result); }
         else if (strcmp(node->op, "*=") == 0) { result = l * r; pi_json_free(right); value = pi_json_new_float(result); }
         else if (strcmp(node->op, "/=") == 0) { result = l / r; pi_json_free(right); value = pi_json_new_float(result); }
+        else if (strcmp(node->op, "%=") == 0) { result = fmod(l, r); pi_json_free(right); value = pi_json_new_float(result); }
         pi_json_free(left_value);
     }
     if (node->a->kind == N_IDENT) {
@@ -2169,6 +2358,8 @@ static pi_json *js_eval(js_state_t *st, js_node_t *node) {
         case N_BOOL: return pi_json_new_bool(node->boolean);
         case N_NULL: return pi_json_new_null();
         case N_UNDEFINED: return NULL;
+        case N_VALUE: return node->literal != NULL ? pi_json_copy(node->literal) : NULL;
+        case N_SPREAD: return NULL;
         case N_TEMPLATE: return js_eval_template(st, node->text);
         case N_IDENT: {
             if (strcmp(node->text, "undefined") == 0) return NULL;
@@ -2194,7 +2385,29 @@ static pi_json *js_eval(js_state_t *st, js_node_t *node) {
         case N_ARRAY: {
             pi_json *array = pi_json_new_array();
             for (size_t i = 0; i < node->count; ++i) {
-                pi_json *value = js_eval(st, node->list[i]);
+                js_node_t *item = node->list[i];
+                if (item != NULL && item->kind == N_SPREAD) {
+                    pi_json *spread = js_eval(st, item->a);
+                    if (st->error != NULL) { pi_json_free(spread); pi_json_free(array); return NULL; }
+                    js_throw_if_error(st, spread);
+                    if (st->error != NULL) { pi_json_free(spread); pi_json_free(array); return NULL; }
+                    if (spread != NULL && spread->type == PI_JSON_ARRAY) {
+                        for (size_t j = 0; j < spread->u.array.count; ++j) {
+                            pi_json_array_push(array, pi_json_copy(spread->u.array.items[j]));
+                        }
+                    } else if (spread != NULL && spread->type == PI_JSON_STRING) {
+                        for (size_t j = 0; j < spread->u.string.len; ++j) {
+                            char ch[2] = {spread->u.string.ptr[j], '\0'};
+                            pi_json_array_push(array, js_string_value(ch));
+                        }
+                    } else if (spread != NULL && spread->type != PI_JSON_NULL) {
+                        js_fail(st, "Spread value is not iterable");
+                    }
+                    pi_json_free(spread);
+                    if (st->error != NULL) { pi_json_free(array); return NULL; }
+                    continue;
+                }
+                pi_json *value = js_eval(st, item);
                 if (st->error != NULL) { pi_json_free(value); pi_json_free(array); return NULL; }
                 if (value != NULL) pi_json_array_push(array, value); else pi_json_array_push(array, pi_json_new_null());
             }
@@ -2203,6 +2416,22 @@ static pi_json *js_eval(js_state_t *st, js_node_t *node) {
         case N_OBJECT: {
             pi_json *object = pi_json_new_object();
             for (size_t i = 0; i < node->prop_count; ++i) {
+                if (node->props[i].key == NULL) {
+                    js_node_t *spread_node = node->props[i].value;
+                    pi_json *spread = spread_node != NULL && spread_node->kind == N_SPREAD
+                        ? js_eval(st, spread_node->a) : NULL;
+                    if (st->error != NULL) { pi_json_free(spread); pi_json_free(object); return NULL; }
+                    js_throw_if_error(st, spread);
+                    if (st->error != NULL) { pi_json_free(spread); pi_json_free(object); return NULL; }
+                    if (spread != NULL && spread->type == PI_JSON_OBJECT) {
+                        for (size_t j = 0; j < spread->u.object.count; ++j) {
+                            pi_json_object_set(object, spread->u.object.pairs[j].key,
+                                               pi_json_copy(spread->u.object.pairs[j].value));
+                        }
+                    }
+                    pi_json_free(spread);
+                    continue;
+                }
                 pi_json *value = js_eval(st, node->props[i].value);
                 if (st->error != NULL) { pi_json_free(value); pi_json_free(object); return NULL; }
                 if (value != NULL) pi_json_object_set(object, node->props[i].key, value);
@@ -2218,9 +2447,15 @@ static pi_json *js_eval(js_state_t *st, js_node_t *node) {
         }
         case N_INDEX: {
             pi_json *object = js_eval(st, node->a);
+            if (st->error != NULL) { pi_json_free(object); return NULL; }
+            js_throw_if_error(st, object);
+            if (st->error != NULL) { pi_json_free(object); return NULL; }
+            if (node->boolean && (object == NULL || object->type == PI_JSON_NULL)) {
+                pi_json_free(object);
+                return NULL;
+            }
             pi_json *index = js_eval(st, node->b);
             if (st->error != NULL) { pi_json_free(object); pi_json_free(index); return NULL; }
-            js_throw_if_error(st, object);
             pi_json *value = NULL;
             if (object != NULL && object->type == PI_JSON_OBJECT) {
                 char *key = js_to_string(index);

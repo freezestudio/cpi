@@ -54,6 +54,41 @@ int main(void) {
     char iso[64];
     pi_format_iso_time(0, iso, sizeof(iso));
     CHECK(strcmp(iso, "1970-01-01T00:00:00.000Z") == 0, "iso time");
+
+    CHECK(pi_glob_match("gpt-*", "gpt-4o", 0), "glob star");
+    CHECK(pi_glob_match("gpt-?o", "gpt-4o", 0), "glob question");
+    CHECK(!pi_glob_match("gpt-?o", "gpt-4o-mini", 0), "glob question anchored");
+    CHECK(pi_glob_match("model-[ab]?", "model-a1", 0), "glob class");
+    CHECK(!pi_glob_match("model-[ab]?", "model-c1", 0), "glob class reject");
+    CHECK(pi_glob_match("model-[!0-9]", "model-a", 0), "glob negated class");
+    CHECK(!pi_glob_match("model-[!0-9]", "model-4", 0), "glob negated class reject");
+    CHECK(pi_glob_match("openai/{gpt-4o,gpt-4o-mini}", "openai/gpt-4o-mini", 0), "glob brace list");
+    CHECK(!pi_glob_match("openai/{gpt-4o,gpt-4o-mini}", "openai/gpt-5", 0), "glob brace list reject");
+    CHECK(pi_glob_match("{a,{b,c}}-x", "c-x", 0), "glob nested brace");
+    CHECK(pi_glob_match("model-{1..3}", "model-2", 0), "glob numeric range");
+    CHECK(pi_glob_match("model-{03..01}", "model-02", 0), "glob padded descending range");
+    CHECK(pi_glob_match("model-{a..c}", "model-b", 0), "glob alpha range");
+    CHECK(pi_glob_match("a\\*b", "a*b", 0), "glob escaped star literal");
+    CHECK(!pi_glob_match("a\\*b", "axb", 0), "glob escaped star reject");
+    CHECK(pi_glob_match("{literal}", "{literal}", 0), "glob singleton braces literal");
+    CHECK(pi_glob_match("a[b", "a[b", 0), "glob unmatched class literal");
+    CHECK(pi_glob_match("GPT-*", "gpt-4o", PI_GLOB_CASE_INSENSITIVE), "glob nocase");
+    CHECK(pi_glob_match("src/*.c", "src/a.c", PI_GLOB_PATHNAME), "glob pathname star");
+    CHECK(!pi_glob_match("src/*.c", "src/sub/a.c", PI_GLOB_PATHNAME), "glob pathname star no slash");
+    CHECK(pi_glob_match("src/**/*.c", "src/sub/a.c", PI_GLOB_PATHNAME), "glob pathname double star");
+    CHECK(pi_glob_match("**/*.ts", "a.ts", PI_GLOB_PATHNAME), "glob pathname zero directories");
+    CHECK(pi_glob_match("src/{a,b}/**/*.c", "src/b/nested/x.c", PI_GLOB_PATHNAME), "glob pathname braces");
+    CHECK(pi_glob_match("src/**", "src/a/b", PI_GLOB_PATHNAME), "glob pathname trailing double star");
+    CHECK(!pi_glob_match("a[/]b", "a/b", PI_GLOB_PATHNAME), "glob pathname class slash");
+    CHECK(pi_glob_has_magic("{a,b}") && pi_glob_has_magic("[ab]") && !pi_glob_has_magic("literal"), "glob magic detection");
+    pi_strlist_t patterns;
+    pi_strlist_init(&patterns);
+    pi_glob_split_patterns(" openai/{gpt-4o,mini}, anthropic/gpt-[a,b],foo\\,bar ", &patterns);
+    CHECK(patterns.count == 3 &&
+          strcmp(patterns.items[0], "openai/{gpt-4o,mini}") == 0 &&
+          strcmp(patterns.items[1], "anthropic/gpt-[a,b]") == 0 &&
+          strcmp(patterns.items[2], "foo\\,bar") == 0, "glob pattern list split");
+    pi_strlist_free(&patterns);
     printf("json tests passed\n");
     return 0;
 }

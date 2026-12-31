@@ -54,6 +54,15 @@ normalization and expansion, recursive directory creation/removal, JSON file
 helpers, ISO timestamps, UUIDv7 generation, base64 encoding/decoding, UTF-8
 width/truncation, token estimation, and shell quoting.
 
+Glob helpers match Pi-style patterns: `pi_glob_match(pattern, text, flags)`
+supports `*`, `?`, `**`, `[abc]`/`[!a-z]` character classes, `{a,b}` brace
+lists, numeric and alphabetic `{1..3}`/`{a..c}` ranges, and backslash escapes.
+`PI_GLOB_CASE_INSENSITIVE` enables case-insensitive matching and
+`PI_GLOB_PATHNAME` restricts `*`/`?`/classes to path segments while `**`
+crosses directories. `pi_glob_split_patterns` splits comma-separated pattern
+lists without breaking commas inside braces or classes, and
+`pi_glob_has_magic` detects unescaped glob metacharacters.
+
 ### HTTP
 
 ```c
@@ -243,10 +252,12 @@ pi_codemode_run("const r = await tools.read({path: 'x'}); return r;",
 ```
 
 The JavaScript subset supports variables, expressions, objects/arrays, member
-and index access, calls, arrow functions, array callbacks (`map`, `filter`,
-`forEach`, `find`, `some`, `every`, `reduce`), `await`, `const`/`let`/`var`,
-`return`, conditionals, loops, `if`/`else`, `try`/`catch`/`throw`, template
-literals, and function declarations.
+and index access, optional chaining (`?.` for properties, indexes, and calls),
+spread in arrays/objects/calls, rest parameters, object property shorthand,
+array callbacks (`map`, `filter`, `forEach`, `find`, `some`, `every`,
+`reduce`), `await`, `const`/`let`/`var`, `return`, conditionals, loops,
+`if`/`else`, `try`/`catch`/`throw`, template literals, and function
+declarations.
 Globals include `tools.<name>`, `text()`, `image()`, `console.*`, `store()`,
 `load()`, `Promise.allSettled`, `Promise.all`, `JSON`, `Object`, `Array`,
 `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isNaN`,

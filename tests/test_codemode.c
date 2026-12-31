@@ -39,6 +39,49 @@ int main(void) {
     rc = pi_codemode_run("const loaded = load('k'); return loaded + 1;", &ctx, &result, &error);
     CHECK(rc == 0 && strstr(result.text, "43") != NULL, "load");
     pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "const a = {b: {c: 5}, arr: [10, 20]}; "
+        "return [a?.b?.c, a?.missing?.x ?? 'fallback', a?.arr?.[1], a?.arr?.length].join('|');",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "5|fallback|20|2") != NULL, "optional chaining");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "let calls = 0; function inc() { calls++; return 1; } "
+        "const fn = null; const obj = null; "
+        "const r = fn?.(inc()) ?? 'skipped'; obj?.method(inc()); "
+        "return r + ':' + calls;",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "skipped:0") != NULL, "optional call short circuit");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "const name = 'pi'; const count = 2; const base = {a: 1, b: 2}; "
+        "const obj = {...base, b: 3, name, count}; return JSON.stringify(obj);",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "{\"a\":1,\"b\":3,\"name\":\"pi\",\"count\":2}") != NULL, "object shorthand and spread");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "const a = [1, 2]; const b = [...a, 3, ...[4, 5]]; "
+        "return b.join(',') + '|' + [...'ab'].join('-');",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "1,2,3,4,5|a-b") != NULL, "array spread");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "function sum(first, ...rest) { return first + ':' + rest.length + ':' + rest.join('-'); } "
+        "return sum(1, 2, 3, 4);",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "1:3:2-3-4") != NULL, "rest parameters");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run(
+        "function add(...xs) { return xs.reduce((a, b) => a + b, 0); } const vals = [1, 2, 3]; "
+        "const echoed = await tools.echo(...[{text: 'spread'}]); "
+        "return add(...vals) + ':' + add(...[4, 5], 6) + ':' + echoed + ':' + "
+        "[1, 2].map((...xs) => xs[0] * 2).join(',');",
+        &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "6:15:spread:2,4") != NULL, "call spread and arrow rest");
+    pi_codemode_result_free(&result);
+    rc = pi_codemode_run("let x = 10; x %= 3; return x;", &ctx, &result, &error);
+    CHECK(rc == 0 && strstr(result.text, "1") != NULL, "modulo assignment");
+    pi_codemode_result_free(&result);
     rc = pi_codemode_run("throw new Error('boom')", &ctx, &result, &error);
     CHECK(rc != 0 && result.is_error && strstr(result.text, "boom") != NULL, "error");
     pi_codemode_result_free(&result);

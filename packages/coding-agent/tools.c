@@ -624,55 +624,7 @@ static int tool_powershell(const pi_json *args, pi_ca_tool_context_t *ctx,
 /* ---- glob & file traversal ---- */
 
 static bool match_component(const char *pattern, const char *text) {
-    const char *p = pattern;
-    const char *t = text;
-    const char *star_p = NULL;
-    const char *star_t = NULL;
-    while (*t != '\0') {
-        if (*p == '?' || *p == *t) {
-            p++;
-            t++;
-        } else if (*p == '*') {
-            star_p = p++;
-            star_t = t;
-        } else if (star_p != NULL) {
-            p = star_p + 1;
-            t = ++star_t;
-        } else {
-            return false;
-        }
-    }
-    while (*p == '*') p++;
-    return *p == '\0';
-}
-
-static bool glob_segments(const char *pattern, const char *path) {
-    if (*pattern == '\0') return *path == '\0';
-    if (strncmp(pattern, "**", 2) == 0) {
-        const char *rest = pattern + 2;
-        if (*rest == '/') rest++;
-        if (glob_segments(rest, path)) return true;
-        for (const char *p = path; *p != '\0'; ++p) {
-            if (*p == '/' && glob_segments(rest, p + 1)) return true;
-        }
-        return false;
-    }
-    const char *p_end = strchr(pattern, '/');
-    const char *t_end = strchr(path, '/');
-    if (p_end == NULL) {
-        if (t_end != NULL) return false;
-        return match_component(pattern, path);
-    }
-    if (t_end == NULL) return false;
-    size_t plen = (size_t)(p_end - pattern);
-    size_t tlen = (size_t)(t_end - path);
-    char *pcomp = pi_strndup(pattern, plen);
-    char *tcomp = pi_strndup(path, tlen);
-    bool match = match_component(pcomp, tcomp);
-    free(pcomp);
-    free(tcomp);
-    if (!match) return false;
-    return glob_segments(p_end + 1, t_end + 1);
+    return pi_glob_match(pattern, text, 0);
 }
 
 static bool glob_match_path(const char *pattern, const char *relpath) {
@@ -681,9 +633,9 @@ static bool glob_match_path(const char *pattern, const char *relpath) {
     if (strchr(pattern, '/') == NULL) {
         const char *base = strrchr(relpath, '/');
         base = base != NULL ? base + 1 : relpath;
-        return match_component(pattern, base);
+        return pi_glob_match(pattern, base, 0);
     }
-    return glob_segments(pattern, relpath);
+    return pi_glob_match(pattern, relpath, PI_GLOB_PATHNAME);
 }
 
 typedef struct ignore_rules {

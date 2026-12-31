@@ -123,6 +123,35 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
           [scoped_state.get("state1"), scoped_state.get("state2"), scoped_state.get("state3")] ==
           ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(scoped_state))
 
+    glob_agent = root / "glob-agent"
+    glob_agent.mkdir()
+    (glob_agent / "settings.json").write_text(json.dumps({
+        "enabledModels": ["openai/gpt-{4o,4o-mini}", "openai/gpt-4[o]-mini"],
+    }))
+    glob_env = {**env, "PI_CODING_AGENT_DIR": str(glob_agent),
+                "OPENAI_API_KEY": "sk-test", "PI_OFFLINE": "1"}
+    result = run(["--mode", "rpc", "--no-session", "--offline"], glob_env,
+                 input_text="\n".join(json.dumps(command) for command in commands) + "\n")
+    glob_records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    glob_state = {
+        record.get("id"): record.get("data", {}).get("model", {}).get("id")
+        for record in glob_records if record.get("type") == "response"
+    }
+    check("enabledModels supports glob braces and classes",
+          [glob_state.get("state1"), glob_state.get("state2"), glob_state.get("state3")] ==
+          ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(glob_state))
+
+    result = run(["--mode", "rpc", "--no-session", "--offline",
+                  "--models", "openai/gpt-4[o]-*"], {**env, "OPENAI_API_KEY": "sk-test"},
+                 input_text=json.dumps({"id": "state", "type": "get_state"}) + "\n")
+    glob_records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    glob_model = next((record.get("data", {}).get("model", {}).get("id")
+                       for record in glob_records
+                       if record.get("type") == "response" and record.get("id") == "state"), None)
+    check("--models glob selects matching model",
+          result.returncode == 0 and isinstance(glob_model, str) and glob_model.startswith("gpt-4o"),
+          str(glob_model) + " " + result.stdout + result.stderr)
+
     result = run(["mcp", "add", "demo", "--", "python3", str(root / "nonexistent.py")], env)
     check("mcp add", result.returncode == 0 and (agent / "mcp.json").exists(), result.stderr)
     result = run(["mcp", "remove", "demo"], env)
