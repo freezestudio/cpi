@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Interactive provider authentication
+
+- `/login [provider]` now opens a searchable provider selector or prompts
+  directly for the named provider's API key. Successful logins save an
+  `api_key` entry to `<agent-dir>/auth.json` with mode 0600, refresh the
+  active model provider's key, and report the saved path.
+- `/logout` lists stored credentials and removes the selected provider (or a
+  provider passed as an argument), with the same messages as `pi auth logout`.
+  An empty logout explains that no stored credentials exist.
+- Added PTY coverage for selector and direct login, unknown providers, file
+  permissions, model availability after login, logout removal, and the empty
+  logout state.
+
 ### Codemode
 
 - Added optional chaining (`?.` property/index/call) with short-circuiting so

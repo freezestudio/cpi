@@ -3,6 +3,7 @@ import json
 import os
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -420,6 +421,51 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
                duration=4.2, agent=relevance_agent)
     check('session relevance sort',
           'Session ID: picker-beta-old' in text and 'Name: Beta' in text, text[-4000:])
+
+    auth_agent = root / 'agent-auth'
+    auth_agent.mkdir()
+    text = run('auth-login',
+               [(0.8, '/login\r'), (1.3, 'anthropic'), (1.8, '\r'),
+                (2.2, 'sk-ant-test'), (2.6, '\r'), (3.3, '/model\r'),
+                (3.8, 'haiku')],
+               duration=4.5, agent=auth_agent)
+    check('auth provider selector',
+          'Select provider to configure:' in text and 'Anthropic' in text, text[-6000:])
+    check('auth key prompt', 'Sign in to Anthropic' in text, text[-5000:])
+    check('auth login notice',
+          'Saved API key for Anthropic. Credentials saved to' in text, text[-5000:])
+    auth_data = json.loads((auth_agent / 'auth.json').read_text())
+    check('auth login persists',
+          auth_data.get('anthropic', {}).get('type') == 'api_key' and
+          auth_data.get('anthropic', {}).get('key') == 'sk-ant-test', str(auth_data))
+    auth_mode = stat.S_IMODE((auth_agent / 'auth.json').stat().st_mode)
+    check('auth file mode', auth_mode == 0o600, oct(auth_mode))
+    check('auth login enables models', 'claude-haiku-4-5' in text, text[-5000:])
+
+    direct_agent = root / 'agent-auth-direct'
+    direct_agent.mkdir()
+    text = run('auth-login-direct',
+               [(0.8, '/login anthropic\r'), (1.4, 'sk-ant-direct'), (1.8, '\r')],
+               duration=2.7, agent=direct_agent)
+    check('auth direct provider prompt', 'Sign in to Anthropic' in text, text[-3000:])
+    direct_data = json.loads((direct_agent / 'auth.json').read_text())
+    check('auth direct login persists',
+          direct_data.get('anthropic', {}).get('key') == 'sk-ant-direct', str(direct_data))
+
+    text = run('auth-unknown-provider', [(0.8, '/login bogus\r')], duration=1.6,
+               agent=root / 'agent-auth-unknown')
+    check('auth unknown provider', 'Unknown provider "bogus".' in text, text[-2000:])
+
+    text = run('auth-logout',
+               [(0.8, '/logout\r'), (1.4, '\r'), (2.2, '/logout\r')],
+               duration=3.0, agent=auth_agent)
+    check('auth logout selector', 'Select provider to logout:' in text, text[-5000:])
+    check('auth logout notice',
+          'Removed stored API key for Anthropic.' in text, text[-5000:])
+    auth_data = json.loads((auth_agent / 'auth.json').read_text())
+    check('auth logout removes credential', 'anthropic' not in auth_data, str(auth_data))
+    check('auth logout empty notice',
+          'No stored credentials. Use /login first.' in text, text[-5000:])
 
     text = run('terminal-protocols', [(0.8, '/quit\r')], duration=1.5, strip=False)
     check('kitty keyboard enables', '\x1b[>7u' in text, text[:2000])

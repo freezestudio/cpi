@@ -174,16 +174,22 @@ and can be selected by name with `--use-theme`.
 Slash commands include `/settings` (35 Pi-aligned settings), `/model`,
 `/thinking`, `/scoped-models`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`,
 `/name`, `/session`, `/compact`, `/export`, `/import`, `/copy`, `/reload`,
-`/mcp`, `/hotkeys`, `/help`, and `/changelog`. Session pickers are searchable
-with the keyboard; `Esc` cancels a dialog and `Ctrl+C` clears the editor
-before a second press exits. Settings changed in the menu are persisted to
-`settings.json` where applicable.
+`/mcp`, `/login`, `/logout`, `/hotkeys`, `/help`, and `/changelog`. Session
+pickers are searchable with the keyboard; `Esc` cancels a dialog and `Ctrl+C`
+clears the editor before a second press exits. Settings changed in the menu
+are persisted to `settings.json` where applicable.
 
 `/scoped-models` toggles which available models are used by Ctrl+P and RPC
 cycling. Its changes are session-only until saved with `Ctrl+S`; `Ctrl+A`
 enables all available models. The same scope can be configured through the
 `enabledModels` setting (or explicitly with `--models`), with saved
 provider/model IDs matched exactly.
+
+`/login [provider]` opens a searchable provider list, or prompts directly for
+the given provider, and saves the API key to `<agent-dir>/auth.json` with mode
+0600. Browser OAuth account sign-in is not available in this build. `/logout`
+lists stored credentials (or removes a provider passed as an argument) and
+prints the same confirmation as `pi auth logout`.
 
 The `/resume` picker opens in the current folder; `Tab` switches to all
 projects and shows each session's cwd. `Ctrl+S` cycles Threaded (parent/child

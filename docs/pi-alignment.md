@@ -109,6 +109,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   arrow/page navigation, and Tab/Enter acceptance. Transcript search is bound
   to Ctrl+F and Ctrl+Shift+F, reports match counts, previews the selected match,
   and scrolls the transcript while moving through results.
+- Interactive `/login [provider]` opens a searchable provider selector or
+  prompts for an API key, persists credentials to `<agent-dir>/auth.json`, and
+  refreshes the active provider key. `/logout` lists and removes stored
+  credentials with the same messages as `pi auth logout`.
 - The Theme setting and `--use-theme` apply built-in `system`, `light`, and
   `dark` palettes (including `light/dark`-style pairs), and Theme changes in
   `/settings` rebuild the transcript and persist immediately.
@@ -158,6 +162,8 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   exclusive to unsupported wire APIs are omitted until those providers exist.
 - The built-in `llama.cpp` extension (including the `llama` slash/RPC command)
   is not implemented; `get_commands` exposes the built-in `mcp` command only.
+- Interactive `/login` implements the API-key flow only; browser OAuth/account
+  sign-in remains unavailable, matching the CLI limitation.
 - In-process TypeScript extension loading is not supported; built-in extension
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.

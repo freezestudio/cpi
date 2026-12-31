@@ -924,7 +924,9 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_TREE,
     TUI_OVERLAY_SEARCH,
     TUI_OVERLAY_MISSING_CWD,
-    TUI_OVERLAY_CONFIRM_DELETE
+    TUI_OVERLAY_CONFIRM_DELETE,
+    TUI_OVERLAY_AUTH,
+    TUI_OVERLAY_AUTH_INPUT
 } tui_overlay_kind_t;
 
 typedef enum tui_session_sort {
@@ -1011,6 +1013,8 @@ typedef struct tui_ui {
     char *sessions_rename_path;
     char *sessions_delete_path;
     char *pending_session_path;
+    bool auth_logout;
+    char *auth_provider;
     tui_action_override_t keybindings[TUI_ACTION_COUNT];
     int autocomplete_max;
     tui_overlay_t overlay;
@@ -2371,6 +2375,10 @@ static void tui_overlay_clear(tui_ui_t *ui) {
         free(ui->sessions_delete_path);
         ui->sessions_delete_path = NULL;
     }
+    if (ov->kind == TUI_OVERLAY_AUTH_INPUT) {
+        free(ui->auth_provider);
+        ui->auth_provider = NULL;
+    }
     for (size_t i = 0; i < ov->count; ++i) tui_item_free(&ov->items[i]);
     free(ov->items);
     free(ov->filtered);
@@ -2647,6 +2655,260 @@ static void tui_open_scoped_models_selector(tui_ui_t *ui) {
     tui_overlay_refilter(ui, true);
     ui->overlay.selected = 0;
     tui_scoped_models_update_note(ui);
+}
+
+static char *tui_auth_path(tui_ui_t *ui) {
+    return pi_path_join(ui->runtime->agent_dir, "auth.json");
+}
+
+static pi_json *tui_auth_load_object(const char *path, char **error) {
+    if (error != NULL) *error = NULL;
+    if (path == NULL || !pi_path_exists(path)) return pi_json_new_object();
+    char *read_error = NULL;
+    pi_json *value = pi_read_json_file(path, &read_error);
+    if (value == NULL || value->type != PI_JSON_OBJECT) {
+        pi_json_free(value);
+        if (error != NULL) {
+            *error = read_error != NULL ? read_error : pi_strdup("auth.json is not a JSON object");
+        } else {
+            free(read_error);
+        }
+        return NULL;
+    }
+    free(read_error);
+    return value;
+}
+
+static void tui_auth_add_provider(pi_strlist_t *providers, const char *provider) {
+    if (provider == NULL || provider[0] == '\0') return;
+    if (!pi_strlist_contains(providers, provider)) pi_strlist_push(providers, provider);
+}
+
+static void tui_auth_sort_providers(pi_strlist_t *providers) {
+    for (size_t i = 1; i < providers->count; ++i) {
+        char *value = providers->items[i];
+        size_t j = i;
+        while (j > 0) {
+            const char *left_name = pi_ca_provider_display_name(providers->items[j - 1]);
+            const char *value_name = pi_ca_provider_display_name(value);
+            int cmp = strcmp(left_name, value_name);
+            if (cmp == 0) cmp = strcmp(providers->items[j - 1], value);
+            if (cmp <= 0) break;
+            providers->items[j] = providers->items[j - 1];
+            j--;
+        }
+        providers->items[j] = value;
+    }
+}
+
+static bool tui_auth_provider_configured(tui_ui_t *ui, const char *provider) {
+    char *key = pi_ca_catalog_api_key(&ui->runtime->catalog, provider, NULL);
+    bool configured = key != NULL && key[0] != '\0';
+    free(key);
+    return configured;
+}
+
+static void tui_open_auth_selector(tui_ui_t *ui, bool logout) {
+    char *auth_path = tui_auth_path(ui);
+    char *error = NULL;
+    pi_json *auth = tui_auth_load_object(auth_path, &error);
+    if (auth == NULL && logout) {
+        tui_append_notice(ui, "Could not read auth.json.");
+        free(error);
+        free(auth_path);
+        return;
+    }
+    if (auth == NULL) auth = pi_json_new_object();
+    free(error);
+    pi_strlist_t providers;
+    pi_strlist_init(&providers);
+    if (logout) {
+        for (size_t i = 0; i < auth->u.object.count; ++i) {
+            tui_auth_add_provider(&providers, auth->u.object.pairs[i].key);
+        }
+        if (providers.count == 0) {
+            tui_append_notice(ui, "No stored credentials. Use /login first.");
+            pi_strlist_free(&providers);
+            pi_json_free(auth);
+            free(auth_path);
+            return;
+        }
+    } else {
+        for (size_t i = 0; i < ui->runtime->catalog.models.count; ++i) {
+            tui_auth_add_provider(&providers, ui->runtime->catalog.models.items[i].provider);
+        }
+        for (size_t i = 0; i < auth->u.object.count; ++i) {
+            tui_auth_add_provider(&providers, auth->u.object.pairs[i].key);
+        }
+    }
+    tui_auth_sort_providers(&providers);
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_AUTH;
+    ui->overlay.max_visible = 10;
+    ui->auth_logout = logout;
+    for (size_t i = 0; i < providers.count; ++i) {
+        const char *provider = providers.items[i];
+        char *secondary = NULL;
+        if (logout) {
+            pi_json *entry = pi_json_object_get(auth, provider);
+            const char *type = pi_json_value_string(entry, "type", "api_key");
+            secondary = pi_asprintf("%s · %s", provider,
+                                    type != NULL && strcmp(type, "oauth") == 0 ? "OAuth" : "API key");
+        } else {
+            secondary = pi_asprintf("%s · %s", provider,
+                                    tui_auth_provider_configured(ui, provider) ? "configured" : "not configured");
+        }
+        tui_overlay_add_item(ui, pi_ca_provider_display_name(provider), secondary, NULL, provider, false);
+        free(secondary);
+    }
+    ui->overlay.note = pi_strdup(logout ? "Stored credentials are removed from auth.json."
+                                        : "Select a provider to save an API key.");
+    pi_strlist_free(&providers);
+    pi_json_free(auth);
+    free(auth_path);
+    tui_overlay_refilter(ui, true);
+}
+
+static void tui_open_auth_input(tui_ui_t *ui, const char *provider) {
+    if (provider == NULL || provider[0] == '\0') return;
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_AUTH_INPUT;
+    ui->overlay.max_visible = 10;
+    ui->auth_logout = false;
+    ui->auth_provider = pi_strdup(provider);
+    tui_overlay_refilter(ui, true);
+}
+
+static int tui_auth_save_api_key(tui_ui_t *ui, const char *provider, const char *key, char **error_out) {
+    if (error_out != NULL) *error_out = NULL;
+    char *path = tui_auth_path(ui);
+    char *error = NULL;
+    pi_json *auth = tui_auth_load_object(path, &error);
+    if (auth == NULL) {
+        if (error_out != NULL) *error_out = error;
+        else free(error);
+        free(path);
+        return -1;
+    }
+    pi_json *entry = pi_json_new_object();
+    pi_json_object_set_cstr(entry, "type", "api_key");
+    pi_json_object_set_cstr(entry, "key", key);
+    pi_json_object_set(auth, provider, entry);
+    char *dir = pi_path_dirname(path);
+    pi_mkdir_p(dir);
+    free(dir);
+    int rc = pi_write_json_file(path, auth) == 0 ? 0 : -1;
+    if (rc == 0) chmod(path, 0600);
+    else if (error_out != NULL) *error_out = pi_strdup("could not write auth.json");
+    pi_json_free(auth);
+    free(path);
+    return rc;
+}
+
+static int tui_auth_remove_provider(tui_ui_t *ui, const char *provider, char **type_out,
+                                    bool *found_out, char **error_out) {
+    if (type_out != NULL) *type_out = NULL;
+    if (found_out != NULL) *found_out = false;
+    if (error_out != NULL) *error_out = NULL;
+    char *path = tui_auth_path(ui);
+    char *error = NULL;
+    pi_json *auth = tui_auth_load_object(path, &error);
+    if (auth == NULL) {
+        if (error_out != NULL) *error_out = error;
+        else free(error);
+        free(path);
+        return -1;
+    }
+    pi_json *entry = pi_json_object_get(auth, provider);
+    if (entry == NULL) {
+        pi_json_free(auth);
+        free(path);
+        return 0;
+    }
+    if (found_out != NULL) *found_out = true;
+    if (type_out != NULL) *type_out = pi_strdup(pi_json_value_string(entry, "type", "api_key"));
+    pi_json_object_remove(auth, provider);
+    int rc = pi_write_json_file(path, auth) == 0 ? 0 : -1;
+    if (rc != 0 && error_out != NULL) *error_out = pi_strdup("could not write auth.json");
+    pi_json_free(auth);
+    free(path);
+    return rc;
+}
+
+static void tui_auth_refresh_runtime_key(tui_ui_t *ui, const char *provider) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    if (runtime->model == NULL || runtime->model->provider == NULL || provider == NULL) return;
+    if (strcmp(runtime->model->provider, provider) != 0) return;
+    free(runtime->api_key);
+    runtime->api_key = pi_ca_catalog_api_key(&runtime->catalog, provider, runtime->options->api_key);
+}
+
+static void tui_auth_finish_login(tui_ui_t *ui) {
+    char *key = pi_str_trim_dup(ui->overlay.filter != NULL ? ui->overlay.filter : "");
+    if (key[0] == '\0') {
+        free(ui->overlay.note);
+        ui->overlay.note = pi_strdup("API key is required.");
+        free(key);
+        return;
+    }
+    char *provider = ui->auth_provider != NULL ? pi_strdup(ui->auth_provider) : NULL;
+    char *error = NULL;
+    int rc = provider != NULL ? tui_auth_save_api_key(ui, provider, key, &error) : -1;
+    char *message = NULL;
+    if (rc == 0) {
+        char *path = tui_auth_path(ui);
+        message = pi_asprintf("Saved API key for %s. Credentials saved to %s",
+                              pi_ca_provider_display_name(provider), path);
+        free(path);
+        tui_auth_refresh_runtime_key(ui, provider);
+    } else {
+        message = pi_asprintf("Could not save credentials%s%s",
+                              error != NULL ? ": " : "", error != NULL ? error : "");
+    }
+    tui_overlay_clear(ui);
+    if (message != NULL) tui_append_notice(ui, message);
+    free(message);
+    free(error);
+    free(provider);
+    free(key);
+}
+
+static void tui_auth_logout_provider(tui_ui_t *ui, const char *provider) {
+    if (provider == NULL || provider[0] == '\0') return;
+    char *type = NULL;
+    bool found = false;
+    char *error = NULL;
+    int rc = tui_auth_remove_provider(ui, provider, &type, &found, &error);
+    char *message = NULL;
+    if (rc != 0) {
+        message = pi_asprintf("Could not remove credentials%s%s",
+                              error != NULL ? ": " : "", error != NULL ? error : "");
+    } else if (!found) {
+        message = pi_asprintf("No stored credentials for %s. Environment variables and models.json config are unchanged.",
+                              pi_ca_provider_display_name(provider));
+    } else if (type != NULL && strcmp(type, "oauth") == 0) {
+        message = pi_asprintf("Logged out of %s.", pi_ca_provider_display_name(provider));
+    } else {
+        message = pi_asprintf("Removed stored API key for %s. Environment variables and models.json config are unchanged.",
+                              pi_ca_provider_display_name(provider));
+    }
+    if (rc == 0 && found) tui_auth_refresh_runtime_key(ui, provider);
+    tui_overlay_clear(ui);
+    if (message != NULL) tui_append_notice(ui, message);
+    free(message);
+    free(error);
+    free(type);
+}
+
+static char *tui_mask_secret(const char *text) {
+    size_t len = text != NULL ? strlen(text) : 0;
+    char *masked = pi_malloc(len + 1);
+    size_t out = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) masked[out++] = '*';
+    }
+    masked[out] = '\0';
+    return masked;
 }
 
 static void tui_open_thinking_selector(tui_ui_t *ui) {
@@ -3480,6 +3742,15 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
         tui_overlay_clear(ui);
         tui_resume_session_from_picker(ui, path);
         free(path);
+    } else if (ov->kind == TUI_OVERLAY_AUTH) {
+        char *provider = pi_strdup(item->value != NULL ? item->value : "");
+        if (ui->auth_logout) {
+            ui->auth_logout = false;
+            tui_auth_logout_provider(ui, provider);
+        } else {
+            tui_open_auth_input(ui, provider);
+        }
+        free(provider);
     } else if (ov->kind == TUI_OVERLAY_MISSING_CWD) {
         char *value = pi_strdup(item->value != NULL ? item->value : "cancel");
         char *path = ui->pending_session_path != NULL ? pi_strdup(ui->pending_session_path) : NULL;
@@ -3586,6 +3857,40 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         }
         if (key->type == PI_KEY_ENTER) {
             tui_sessions_finish_rename(ui);
+            return;
+        }
+        if (key->type == PI_KEY_BACKSPACE || key->type == PI_KEY_DELETE) {
+            if (ov->filter_len > 0) {
+                size_t pos = ov->filter_len;
+                while (pos > 0 && ((unsigned char)ov->filter[pos - 1] & 0xC0) == 0x80) pos--;
+                if (pos > 0) pos--;
+                ov->filter_len = pos;
+                ov->filter[pos] = '\0';
+            }
+            return;
+        }
+        if (key->type == PI_KEY_CHAR && key->text_len > 0 &&
+            memchr(key->text, '\n', key->text_len) == NULL &&
+            memchr(key->text, '\r', key->text_len) == NULL) {
+            if (ov->filter_len + key->text_len + 1 > ov->filter_cap) {
+                size_t cap = ov->filter_cap == 0 ? 64 : ov->filter_cap * 2;
+                while (cap < ov->filter_len + key->text_len + 1) cap *= 2;
+                ov->filter = pi_realloc(ov->filter, cap);
+                ov->filter_cap = cap;
+            }
+            memcpy(ov->filter + ov->filter_len, key->text, key->text_len);
+            ov->filter_len += key->text_len;
+            ov->filter[ov->filter_len] = '\0';
+        }
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_AUTH_INPUT) {
+        if (key->type == PI_KEY_ESCAPE || key->type == PI_KEY_CTRL_C) {
+            tui_open_auth_selector(ui, false);
+            return;
+        }
+        if (key->type == PI_KEY_ENTER) {
+            tui_auth_finish_login(ui);
             return;
         }
         if (key->type == PI_KEY_BACKSPACE || key->type == PI_KEY_DELETE) {
@@ -3825,6 +4130,45 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         tui_add_rule(out, width, &TC_BORDER);
         return;
     }
+    if (ov->kind == TUI_OVERLAY_AUTH_INPUT) {
+        tui_add_rule(out, width, &TC_BORDER);
+        tui_add_blank_line(out, width, 0, NULL);
+        char *title = pi_asprintf("Sign in to %s", pi_ca_provider_display_name(ui->auth_provider));
+        pi_buf_t b;
+        pi_buf_init(&b);
+        tui_append_styled(&b, title, &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        free(title);
+        char *subtitle = pi_asprintf("%s · API key", ui->auth_provider != NULL ? ui->auth_provider : "");
+        pi_buf_init(&b);
+        tui_append_styled(&b, subtitle, &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+        pi_buf_free(&b);
+        free(subtitle);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "> ", &TC_ACCENT, NULL, 0);
+        char *masked = tui_mask_secret(ov->filter);
+        if (masked[0] != '\0') tui_append_styled(&b, masked, &TC_TEXT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 0, NULL);
+        pi_buf_free(&b);
+        free(masked);
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_init(&b);
+        tui_append_styled(&b, "Enter save · Esc cancel", &TC_DIM, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+        pi_buf_free(&b);
+        if (ov->note != NULL && ov->note[0] != '\0') {
+            tui_add_blank_line(out, width, 0, NULL);
+            pi_buf_init(&b);
+            tui_append_styled(&b, ov->note, &TC_WARNING, NULL, 0);
+            tui_add_padded(out, pi_buf_cstr(&b), width, 2, NULL);
+            pi_buf_free(&b);
+        }
+        tui_add_rule(out, width, &TC_BORDER);
+        return;
+    }
     tui_add_rule(out, width, &TC_BORDER);
     if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) {
         tui_add_blank_line(out, width, 0, NULL);
@@ -3862,6 +4206,16 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         pi_buf_t title;
         pi_buf_init(&title);
         tui_append_styled(&title, "Delete Session?", &TC_WARNING, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        tui_add_blank_line(out, width, 0, NULL);
+    } else if (ov->kind == TUI_OVERLAY_AUTH) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, ui->auth_logout ? "Select provider to logout:"
+                                                   : "Select provider to configure:",
+                          &TC_ACCENT, NULL, 0);
         tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
         pi_buf_free(&title);
         tui_add_blank_line(out, width, 0, NULL);
@@ -4228,6 +4582,12 @@ static int tui_build_bottom(tui_ui_t *ui, tui_lines_t *bottom, int *cursor_x, bo
     *cursor_visible = true;
     if (ui->overlay.kind != TUI_OVERLAY_NONE) {
         tui_overlay_render(ui, bottom, width);
+        if (ui->overlay.kind == TUI_OVERLAY_AUTH_INPUT) {
+            char *masked = tui_mask_secret(ui->overlay.filter);
+            *cursor_x = 2 + (int)tui_ansi_width(masked);
+            free(masked);
+            return 5;
+        }
         *cursor_x = 2 + (int)tui_ansi_width(ui->overlay.filter != NULL ? ui->overlay.filter : "");
         return 1;
     }
@@ -4831,8 +5191,19 @@ static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) 
     } else if (strcmp(name, "trust") == 0) {
         runtime->settings.project_trusted = true;
         tui_append_notice(ui, "Project trusted for this session.");
-    } else if (strcmp(name, "login") == 0 || strcmp(name, "logout") == 0) {
-        tui_append_notice(ui, "Provider authentication is managed with: pi auth login/logout <provider>");
+    } else if (strcmp(name, "login") == 0) {
+        if (args[0] == '\0') {
+            tui_open_auth_selector(ui, false);
+        } else if (pi_ca_catalog_has_provider(&runtime->catalog, args)) {
+            tui_open_auth_input(ui, args);
+        } else {
+            char *message = pi_asprintf("Unknown provider \"%s\".", args);
+            tui_append_notice(ui, message);
+            free(message);
+        }
+    } else if (strcmp(name, "logout") == 0) {
+        if (args[0] == '\0') tui_open_auth_selector(ui, true);
+        else tui_auth_logout_provider(ui, args);
     } else if (strcmp(name, "scoped-models") == 0) {
         tui_open_scoped_models_selector(ui);
     } else if (strcmp(name, "share") == 0 || strcmp(name, "bug") == 0) {
@@ -5535,6 +5906,7 @@ static void tui_free_state(tui_ui_t *ui) {
     free(ui->pending_session_path);
     free(ui->sessions_rename_path);
     free(ui->sessions_delete_path);
+    free(ui->auth_provider);
     tui_keybindings_clear(ui);
     pthread_mutex_destroy(&ui->event_mutex);
 }

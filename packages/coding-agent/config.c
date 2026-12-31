@@ -380,6 +380,32 @@ bool pi_ca_catalog_has_provider(const pi_ca_model_catalog_t *catalog, const char
     return false;
 }
 
+const char *pi_ca_provider_display_name(const char *provider) {
+    static const struct { const char *id; const char *name; } names[] = {
+        {"openai", "OpenAI"}, {"openai-codex", "OpenAI Codex"}, {"anthropic", "Anthropic"},
+        {"google", "Google"}, {"google-ai-ultra", "Google AI Ultra"}, {"google-vertex", "Google Vertex"},
+        {"azure", "Azure OpenAI"}, {"amazon-bedrock", "Amazon Bedrock"}, {"deepseek", "DeepSeek"},
+        {"nvidia", "NVIDIA"}, {"github-copilot", "GitHub Copilot"}, {"mistral", "Mistral"},
+        {"groq", "Groq"}, {"cerebras", "Cerebras"}, {"xai", "xAI"}, {"openrouter", "OpenRouter"},
+        {"vercel-ai-gateway", "Vercel AI Gateway"}, {"zai", "ZAI"}, {"zai-coding-cn", "ZAI Coding CN"},
+        {"opencode", "OpenCode"}, {"opencode-go", "OpenCode Go"}, {"radius", "Radius"},
+        {"huggingface", "Hugging Face"}, {"fireworks", "Fireworks"}, {"together", "Together AI"},
+        {"baseten", "Baseten"}, {"kimi-coding", "Kimi For Coding"}, {"meta", "Meta"},
+        {"minimax", "MiniMax"}, {"minimax-cn", "MiniMax CN"}, {"moonshotai", "Moonshot AI"},
+        {"moonshotai-cn", "Moonshot AI CN"}, {"ant-ling", "Ant Ling"}, {"typesafe", "Typesafe"},
+        {"cloudflare-workers-ai", "Cloudflare Workers AI"}, {"cloudflare-ai-gateway", "Cloudflare AI Gateway"},
+        {"xiaomi", "Xiaomi MiMo"}, {"qwen-token-plan", "Qwen Token Plan"},
+        {"qwen-token-plan-cn", "Qwen Token Plan CN"},
+        {"qwen-token-plan-individual", "Qwen Token Plan Individual"},
+        {"qwen-token-plan-individual-cn", "Qwen Token Plan Individual CN"},
+        {NULL, NULL}
+    };
+    for (size_t i = 0; names[i].id != NULL; ++i) {
+        if (strcmp(names[i].id, provider) == 0) return names[i].name;
+    }
+    return provider != NULL ? provider : "unknown";
+}
+
 pi_json *pi_ca_catalog_available_json(const pi_ca_model_catalog_t *catalog) {
     return pi_ca_catalog_available_json_for(catalog, NULL);
 }

@@ -236,6 +236,7 @@ pi_ai_model_t *pi_ca_catalog_custom(pi_ca_model_catalog_t *catalog, const char *
 char *pi_ca_catalog_api_key(const pi_ca_model_catalog_t *catalog, const char *provider,
                             const char *explicit_key);
 bool pi_ca_catalog_has_provider(const pi_ca_model_catalog_t *catalog, const char *provider);
+const char *pi_ca_provider_display_name(const char *provider);
 pi_json *pi_ca_catalog_available_json(const pi_ca_model_catalog_t *catalog);
 pi_json *pi_ca_catalog_available_json_for(const pi_ca_model_catalog_t *catalog, const char *explicit_key);
 

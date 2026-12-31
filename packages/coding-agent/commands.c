@@ -327,32 +327,6 @@ static void print_auth_help(void) {
         "  --no-refresh            Do not refresh expired OAuth credentials during check\n");
 }
 
-static const char *provider_display_name(const char *provider) {
-    static const struct { const char *id; const char *name; } names[] = {
-        {"openai", "OpenAI"}, {"openai-codex", "OpenAI Codex"}, {"anthropic", "Anthropic"},
-        {"google", "Google"}, {"google-ai-ultra", "Google AI Ultra"}, {"google-vertex", "Google Vertex"},
-        {"azure", "Azure OpenAI"}, {"amazon-bedrock", "Amazon Bedrock"}, {"deepseek", "DeepSeek"},
-        {"nvidia", "NVIDIA"}, {"github-copilot", "GitHub Copilot"}, {"mistral", "Mistral"},
-        {"groq", "Groq"}, {"cerebras", "Cerebras"}, {"xai", "xAI"}, {"openrouter", "OpenRouter"},
-        {"vercel-ai-gateway", "Vercel AI Gateway"}, {"zai", "ZAI"}, {"zai-coding-cn", "ZAI Coding CN"},
-        {"opencode", "OpenCode"}, {"opencode-go", "OpenCode Go"}, {"radius", "Radius"},
-        {"huggingface", "Hugging Face"}, {"fireworks", "Fireworks"}, {"together", "Together AI"},
-        {"baseten", "Baseten"}, {"kimi-coding", "Kimi For Coding"}, {"meta", "Meta"},
-        {"minimax", "MiniMax"}, {"minimax-cn", "MiniMax CN"}, {"moonshotai", "Moonshot AI"},
-        {"moonshotai-cn", "Moonshot AI CN"}, {"ant-ling", "Ant Ling"}, {"typesafe", "Typesafe"},
-        {"cloudflare-workers-ai", "Cloudflare Workers AI"}, {"cloudflare-ai-gateway", "Cloudflare AI Gateway"},
-        {"xiaomi", "Xiaomi MiMo"}, {"qwen-token-plan", "Qwen Token Plan"},
-        {"qwen-token-plan-cn", "Qwen Token Plan CN"},
-        {"qwen-token-plan-individual", "Qwen Token Plan Individual"},
-        {"qwen-token-plan-individual-cn", "Qwen Token Plan Individual CN"},
-        {NULL, NULL}
-    };
-    for (size_t i = 0; names[i].id != NULL; ++i) {
-        if (strcmp(names[i].id, provider) == 0) return names[i].name;
-    }
-    return provider;
-}
-
 static const char *AUTH_LOGIN_PROVIDERS =
     "amazon-bedrock, ant-ling, anthropic, azure, baseten, cerebras, cloudflare-ai-gateway, "
     "cloudflare-workers-ai, deepseek, fireworks, github-copilot, google, google-ai-ultra, "
@@ -482,7 +456,7 @@ static int auth_login_command(const pi_ca_cli_options_t *options, int argc, char
     int rc = pi_write_json_file(auth_path, auth) == 0 ? 0 : 1;
     if (rc == 0) {
         chmod(auth_path, 0600);
-        printf("Saved API key for %s. Credentials saved to %s\n", provider_display_name(provider), auth_path);
+        printf("Saved API key for %s. Credentials saved to %s\n", pi_ca_provider_display_name(provider), auth_path);
     }
     pi_json_free(auth);
     free(line);
@@ -525,7 +499,7 @@ static int auth_logout_command(const pi_ca_cli_options_t *options, int argc, cha
     }
     if (entry == NULL) {
         printf("No stored credentials for %s. Environment variables and models.json config are unchanged.\n",
-               provider_display_name(provider));
+               pi_ca_provider_display_name(provider));
         pi_json_free(auth);
         free(auth_path);
         return 0;
@@ -534,9 +508,9 @@ static int auth_logout_command(const pi_ca_cli_options_t *options, int argc, cha
     pi_json_object_remove(auth, provider);
     int rc = pi_write_json_file(auth_path, auth) == 0 ? 0 : 1;
     if (rc == 0) {
-        if (strcmp(type, "oauth") == 0) printf("Logged out of %s.\n", provider_display_name(provider));
+        if (strcmp(type, "oauth") == 0) printf("Logged out of %s.\n", pi_ca_provider_display_name(provider));
         else printf("Removed stored API key for %s. Environment variables and models.json config are unchanged.\n",
-                    provider_display_name(provider));
+                    pi_ca_provider_display_name(provider));
     }
     free(type);
     pi_json_free(auth);

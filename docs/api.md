@@ -332,7 +332,7 @@ The CLI package is organized into modules under
 - `tools.c` — read, write, edit, bash, powershell, grep, find, ls, codemode,
   tool_search with Pi-compatible output truncation and selection rules
 - `config.c` — settings merge and trust, `models.json` catalog loading, auth
-  resolution
+  resolution and provider display names
 - `resources.c` — context files, structured system prompt sections and builder,
   skills (including `~/.agents/skills`), prompt templates, themes, extensions,
   command expansion, MCP config merging/overrides
