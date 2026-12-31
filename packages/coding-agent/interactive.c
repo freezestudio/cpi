@@ -2456,7 +2456,11 @@ static void tui_overlay_refilter(tui_ui_t *ui, bool reset_selected) {
     ov->filtered_count = 0;
     bool label_only = ov->kind == TUI_OVERLAY_SETTINGS;
     bool include_detail = ov->kind != TUI_OVERLAY_SETTINGS && ov->kind != TUI_OVERLAY_SESSIONS;
-    bool relevance = ov->kind == TUI_OVERLAY_SESSIONS && ui->sessions_sort == TUI_SESSION_SORT_RELEVANCE &&
+    /* Session searches rank results by fuzzy score in every sort mode so a
+     * direct name/message match is never outranked by a cwd-only match. The
+     * persisted sort order (Threaded/Recent/Relevance) selects the ordering
+     * of unfiltered lists. */
+    bool relevance = ov->kind == TUI_OVERLAY_SESSIONS &&
                      ov->filter != NULL && ov->filter[0] != '\0';
     double *scores = relevance && ov->count > 0 ? pi_malloc(ov->count * sizeof(double)) : NULL;
     for (size_t i = 0; i < ov->count; ++i) {

@@ -50,6 +50,13 @@ def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
                     break
                 data.extend(chunk)
     finally:
+        # Close the PTY master before waiting so a child that is blocked
+        # writing its terminal restore sequence gets EIO instead of keeping
+        # the test parent in waitpid forever with a full output buffer.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(pid, sig)
@@ -57,10 +64,15 @@ def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
                 pass
             if sig != signal.SIGKILL:
                 time.sleep(0.08)
-        try:
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                break
+            if waited == pid:
+                break
+            time.sleep(0.02)
     text = bytes(data).decode('utf-8', 'replace')
     if not strip:
         return text
@@ -85,8 +97,14 @@ except Exception as error:
     print(f'tui e2e skipped: pty unavailable ({error})')
     sys.exit(0)
 
-with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
-    root = Path(temp)
+# Use a short, fully resolved temp root. On macOS temporary directories live
+# under the `/var` -> `/private/var` symlink and are long enough to push the
+# missing-cwd menu labels past the 100-column test viewport. The process cwd is
+# canonical (getcwd returns `/private/...`), so expectations must use the
+# resolved path as well.
+temp_dir = '/tmp' if os.path.isdir('/tmp') else None
+with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
+    root = Path(temp).resolve()
     work = root / 'work'
     work.mkdir()
     base_env = os.environ.copy()

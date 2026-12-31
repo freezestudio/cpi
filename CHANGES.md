@@ -34,6 +34,17 @@
   keybindings, per-model override cycling and clearing, model-switch
   precedence, persistence, and RPC switch state.
 
+### Session picker reliability
+
+- Session listings now sort by sub-second file modification time with
+  deterministic creation-time and path tie-breakers, so sessions created in
+  the same second no longer reorder across filesystems.
+- Filtering sessions now ranks matches by fuzzy score in every sort mode, so
+  a direct session name or message match wins over a cwd-only match when
+  renaming, deleting, or resuming.
+- The TUI end-to-end test now uses a short, resolved temp root, matching the
+  canonical cwd reported by the process on macOS (`/private/...`).
+
 ### Codemode
 
 - Added optional chaining (`?.` property/index/call) with short-circuiting so

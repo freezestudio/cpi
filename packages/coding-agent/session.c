@@ -989,16 +989,34 @@ typedef struct session_list_item {
     char *cwd;
     char *parent_session;
     char *first_message;
+    char *created_at;
     long long modified;
     size_t message_count;
 } session_list_item_t;
+
+static long long session_stat_mtime_ms(const struct stat *st) {
+#if defined(_WIN32)
+    return (long long)st->st_mtime * 1000LL;
+#elif defined(__APPLE__)
+    return (long long)st->st_mtimespec.tv_sec * 1000LL + (long long)st->st_mtimespec.tv_nsec / 1000000LL;
+#else
+    return (long long)st->st_mtim.tv_sec * 1000LL + (long long)st->st_mtim.tv_nsec / 1000000LL;
+#endif
+}
 
 static int cmp_list_item(const void *a, const void *b) {
     const session_list_item_t *left = a;
     const session_list_item_t *right = b;
     if (left->modified > right->modified) return -1;
     if (left->modified < right->modified) return 1;
-    return 0;
+    /* Equal filesystem timestamps (coarse mtime granularity) fall back to the
+     * session creation timestamp, then the path, so ordering is deterministic
+     * across filesystems that return directory entries in arbitrary order. */
+    const char *lc = left->created_at != NULL ? left->created_at : "";
+    const char *rc = right->created_at != NULL ? right->created_at : "";
+    int cmp = strcmp(rc, lc);
+    if (cmp != 0) return cmp;
+    return strcmp(left->path, right->path);
 }
 
 pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool all_projects) {
@@ -1055,7 +1073,8 @@ pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool
             const pi_json *header = pi_ca_session_header(loaded);
             const char *parent = header != NULL ? pi_json_value_string(header, "parentSession", NULL) : NULL;
             item->parent_session = parent != NULL && parent[0] != '\0' ? pi_strdup(parent) : NULL;
-            item->modified = (long long)st.st_mtime * 1000LL;
+            item->created_at = pi_strdup(loaded->timestamp != NULL ? loaded->timestamp : "");
+            item->modified = session_stat_mtime_ms(&st);
             pi_json *messages = pi_ca_session_context_messages(loaded);
             item->message_count = messages->u.array.count;
             for (size_t m = 0; m < messages->u.array.count; ++m) {
@@ -1091,6 +1110,7 @@ pi_json *pi_ca_session_list(const char *agent_dir, const char *session_dir, bool
         free(items[i].cwd);
         free(items[i].parent_session);
         free(items[i].first_message);
+        free(items[i].created_at);
     }
     free(items);
     pi_strlist_free(&dirs);
