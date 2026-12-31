@@ -34,6 +34,22 @@
   keybindings, per-model override cycling and clearing, model-switch
   precedence, persistence, and RPC switch state.
 
+### Scoped model selector alignment
+
+- `/scoped-models` now preserves the configured/enabled model order for the
+  selector, startup model choice, interactive Ctrl+P cycling, and RPC
+  `cycle_model`. Reordering enabled entries with `app.models.reorderUp` /
+  `app.models.reorderDown` (Alt+Up/Down by default) is persisted on Ctrl+S.
+- Added the upstream `app.models.enableAll`, `app.models.clearAll`,
+  `app.models.toggleProvider` actions and Ctrl+X clear-all / Ctrl+P provider
+  toggle behavior. Filtered enable-all/clear-all affect matching rows only.
+- Configured enabled model IDs that are not currently available are listed as
+  unavailable, counted in the selector note, and retained when saved. Saving
+  an empty selection persists `enabledModels: []`; enabling all available
+  models removes the setting.
+- Added PTY and RPC coverage for reorder persistence, startup order, clear-all,
+  provider toggling, unavailable IDs, and ordered model cycling.
+
 ### Session picker reliability
 
 - Session listings now sort by sub-second file modification time with

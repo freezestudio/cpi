@@ -381,6 +381,8 @@ void pi_ca_cli_options_init(pi_ca_cli_options_t *options);
 void pi_ca_cli_options_free(pi_ca_cli_options_t *options);
 void pi_ca_runtime_init_struct(pi_ca_runtime_t *runtime);
 int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *options, char **error);
+bool pi_ca_model_matches_scope_token(const pi_ai_model_t *model, const char *token);
+size_t pi_ca_runtime_scoped_models(const pi_ca_runtime_t *runtime, const pi_ai_model_t ***out);
 int pi_ca_runtime_rebind_cwd(pi_ca_runtime_t *runtime, const char *cwd, char **error);
 void pi_ca_runtime_reload_session_state(pi_ca_runtime_t *runtime);
 void pi_ca_runtime_free(pi_ca_runtime_t *runtime);

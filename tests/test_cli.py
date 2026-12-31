@@ -173,6 +173,24 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
           [glob_state.get("state1"), glob_state.get("state2"), glob_state.get("state3")] ==
           ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(glob_state))
 
+    ordered_agent = root / "ordered-agent"
+    ordered_agent.mkdir()
+    (ordered_agent / "settings.json").write_text(json.dumps({
+        "enabledModels": ["openai/gpt-4o-mini", "openai/gpt-4o"],
+    }))
+    ordered_env = {**env, "PI_CODING_AGENT_DIR": str(ordered_agent),
+                   "OPENAI_API_KEY": "sk-test", "PI_OFFLINE": "1"}
+    result = run(["--mode", "rpc", "--no-session", "--offline"], ordered_env,
+                 input_text="\n".join(json.dumps(command) for command in commands) + "\n")
+    ordered_records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    ordered_state = {
+        record.get("id"): record.get("data", {}).get("model", {}).get("id")
+        for record in ordered_records if record.get("type") == "response"
+    }
+    check("enabledModels preserves configured order",
+          [ordered_state.get("state1"), ordered_state.get("state2"), ordered_state.get("state3")] ==
+          ["gpt-4o-mini", "gpt-4o", "gpt-4o-mini"], str(ordered_state))
+
     result = run(["--mode", "rpc", "--no-session", "--offline",
                   "--models", "openai/gpt-4[o]-*"], {**env, "OPENAI_API_KEY": "sk-test"},
                  input_text=json.dumps({"id": "state", "type": "get_state"}) + "\n")

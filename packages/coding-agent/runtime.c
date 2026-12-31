@@ -1353,43 +1353,83 @@ static int runtime_reset_tool_selection(pi_ca_runtime_t *runtime, char **error) 
     return 0;
 }
 
-static bool model_matches_extended_scope(const pi_ai_model_t *model, const char *scope) {
-    if (scope == NULL || scope[0] == '\0') return true;
-    pi_strlist_t tokens;
-    pi_strlist_init(&tokens);
-    pi_glob_split_patterns(scope, &tokens);
-    bool matched = false;
-    for (size_t t = 0; t < tokens.count && !matched; ++t) {
-        char *pattern = tokens.items[t];
-        if (pattern[0] == '=') {
-            char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
-                                     model->id != NULL ? model->id : "");
-            matched = pi_str_iequals(full, pattern + 1);
-            free(full);
-            continue;
-        }
-        char *colon = strrchr(pattern, ':');
-        if (colon != NULL && valid_thinking_level(colon + 1)) *colon = '\0';
+static bool model_matches_scope_token(const pi_ai_model_t *model, const char *token) {
+    if (model == NULL || token == NULL || token[0] == '\0') return false;
+    if (token[0] == '=') {
         char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
                                  model->id != NULL ? model->id : "");
-        char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
-                                model->id != NULL ? model->id : "", model->name != NULL ? model->name : "");
-        char *lower_hay = pi_str_lower(hay);
-        char *lower_pattern = pi_str_lower(pattern);
-        if (pi_glob_has_magic(pattern)) {
-            if (pi_glob_match(pattern, model->id != NULL ? model->id : "", PI_GLOB_CASE_INSENSITIVE) ||
-                pi_glob_match(pattern, full, PI_GLOB_CASE_INSENSITIVE) ||
-                pi_glob_match(pattern, hay, PI_GLOB_CASE_INSENSITIVE)) matched = true;
-        } else if (strstr(lower_hay, lower_pattern) != NULL || pi_fuzzy_match(lower_pattern, lower_hay).matches) {
-            matched = true;
-        }
+        bool matched = pi_str_iequals(full, token + 1);
         free(full);
-        free(hay);
-        free(lower_hay);
-        free(lower_pattern);
+        return matched;
     }
-    pi_strlist_free(&tokens);
+    char *pattern = pi_strdup(token);
+    char *colon = strrchr(pattern, ':');
+    if (colon != NULL && valid_thinking_level(colon + 1)) *colon = '\0';
+    char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
+                             model->id != NULL ? model->id : "");
+    char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
+                            model->id != NULL ? model->id : "", model->name != NULL ? model->name : "");
+    char *lower_hay = pi_str_lower(hay);
+    char *lower_pattern = pi_str_lower(pattern);
+    bool matched = false;
+    if (pi_glob_has_magic(pattern)) {
+        if (pi_glob_match(pattern, model->id != NULL ? model->id : "", PI_GLOB_CASE_INSENSITIVE) ||
+            pi_glob_match(pattern, full, PI_GLOB_CASE_INSENSITIVE) ||
+            pi_glob_match(pattern, hay, PI_GLOB_CASE_INSENSITIVE)) matched = true;
+    } else if (strstr(lower_hay, lower_pattern) != NULL || pi_fuzzy_match(lower_pattern, lower_hay).matches) {
+        matched = true;
+    }
+    free(full);
+    free(hay);
+    free(lower_hay);
+    free(lower_pattern);
+    free(pattern);
     return matched;
+}
+
+bool pi_ca_model_matches_scope_token(const pi_ai_model_t *model, const char *token) {
+    return model_matches_scope_token(model, token);
+}
+
+size_t pi_ca_runtime_scoped_models(const pi_ca_runtime_t *runtime, const pi_ai_model_t ***out) {
+    const pi_ai_model_t **items = NULL;
+    size_t count = 0, cap = 0;
+    if (out != NULL) *out = NULL;
+    if (runtime == NULL || out == NULL) return 0;
+    const char *scope = runtime->models_scope;
+    if (scope == NULL || scope[0] == '\0') {
+        for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+            if (count == cap) {
+                cap = cap == 0 ? 32 : cap * 2;
+                items = pi_realloc(items, cap * sizeof(*items));
+            }
+            items[count++] = &runtime->catalog.models.items[i];
+        }
+    } else {
+        pi_strlist_t tokens;
+        pi_strlist_init(&tokens);
+        pi_glob_split_patterns(scope, &tokens);
+        for (size_t t = 0; t < tokens.count; ++t) {
+            for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+                const pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
+                if (!model_matches_scope_token(candidate, tokens.items[t])) continue;
+                bool seen = false;
+                for (size_t k = 0; k < count; ++k) {
+                    if (strcmp(items[k]->provider, candidate->provider) == 0 &&
+                        strcmp(items[k]->id, candidate->id) == 0) { seen = true; break; }
+                }
+                if (seen) continue;
+                if (count == cap) {
+                    cap = cap == 0 ? 32 : cap * 2;
+                    items = pi_realloc(items, cap * sizeof(*items));
+                }
+                items[count++] = candidate;
+            }
+        }
+        pi_strlist_free(&tokens);
+    }
+    *out = items;
+    return count;
 }
 
 static void runtime_scan_session_selection(const pi_ca_runtime_t *runtime,
@@ -1491,9 +1531,10 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
             return -1;
         }
     } else if (runtime->models_scope != NULL && runtime->models_scope[0] != '\0') {
-        for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
-            pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
-            if (!model_matches_extended_scope(candidate, runtime->models_scope)) continue;
+        const pi_ai_model_t **scoped = NULL;
+        size_t scoped_count = pi_ca_runtime_scoped_models(runtime, &scoped);
+        for (size_t i = 0; i < scoped_count; ++i) {
+            const pi_ai_model_t *candidate = scoped[i];
             char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->api_key);
             bool available = key != NULL && key[0] != '\0';
             free(key);
@@ -1502,6 +1543,7 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
                 break;
             }
         }
+        free(scoped);
         if (runtime->model == NULL && !options->interactive && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
             if (error != NULL) {
                 if (options->models_scope != NULL && options->models_scope[0] != '\0') {
@@ -2285,10 +2327,10 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             const pi_ai_model_t **available = NULL;
             size_t available_count = 0;
             size_t available_cap = 0;
-            for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
-                pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
-                if (runtime->models_scope != NULL && runtime->models_scope[0] != '\0' &&
-                    !model_matches_extended_scope(candidate, runtime->models_scope)) continue;
+            const pi_ai_model_t **scoped = NULL;
+            size_t scoped_count = pi_ca_runtime_scoped_models(runtime, &scoped);
+            for (size_t i = 0; i < scoped_count; ++i) {
+                const pi_ai_model_t *candidate = scoped[i];
                 char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->options->api_key);
                 bool has_key = key != NULL && key[0] != '\0';
                 free(key);
@@ -2299,6 +2341,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 }
                 available[available_count++] = candidate;
             }
+            free(scoped);
             if (available_count <= 1) {
                 data = pi_json_new_null();
             } else {

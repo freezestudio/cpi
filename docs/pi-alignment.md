@@ -117,10 +117,14 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   `dark` palettes (including `light/dark`-style pairs), and Theme changes in
   `/settings` rebuild the transcript and persist immediately.
 - `/scoped-models` exposes the Pi model-cycling scope as an interactive menu
-  with enable/disable toggles, search, Ctrl+A enable-all, Ctrl+S persistence,
-  and immediate effects on Ctrl+P and RPC model cycling. The `enabledModels`
-  setting is read at startup, saved provider/model IDs use exact matching,
-  and enabling all available models removes the setting.
+  with enable/disable toggles, search, Ctrl+A enable-all, Ctrl+X clear-all,
+  Ctrl+P provider toggle, Alt+Up/Down reordering, and Ctrl+S persistence
+  through the configurable `app.models.*` actions. Enabled model order is
+  preserved for startup selection, Ctrl+P cycling, and RPC `cycle_model`.
+  Configured IDs that are not currently available are shown as unavailable
+  and retained on save. The `enabledModels` setting is read at startup, saved
+  provider/model IDs use exact matching, and enabling all available models
+  removes the setting.
 - The `/resume` picker supports Current Folder/All scopes on Tab, cwd display
   in All scope, name-or-first-message labels, and Pi's missing-cwd Continue /
   Fork / Cancel flow. Resuming a session from another project rebinds the
@@ -186,8 +190,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   completion inside an already-quoted path. Custom theme colors pass through
   the existing 256-color theme parser and are approximated in truecolor
   terminals.
-- The scoped-model selector does not yet display per-model thinking-level pins,
-  reorder entries, or show unavailable configured IDs. Model-scope and glob
+- Model-scope and glob
   matching supports a minimatch-style subset (`*`, `?`, `**`, character
   classes, brace lists, numeric/alpha ranges, escaping, case-insensitive
   matching, and nested extglob forms `@(...)`, `?(...)`, `+(...)`, `*(...)`,

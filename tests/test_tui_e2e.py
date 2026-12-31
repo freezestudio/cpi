@@ -289,6 +289,58 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     check('ctrl+p respects scoped models', 'gpt-4o-mini' in text[-800:] and
           'gpt-4o-2024' not in text[-800:], text[-1200:])
 
+
+    text = run('scoped-models-reorder', [(0.8, '/scoped-models\r'), (1.3, '\x1b[1;3B'),
+                                        (1.7, '\x13')],
+               duration=2.4, settings=scoped_settings)
+    saved = json.loads((root / 'agent-scoped-models-reorder' / 'settings.json').read_text())
+    check('scoped models reorder persists',
+          saved.get('enabledModels') == ['openai/gpt-4o-mini', 'openai/gpt-4o'], str(saved))
+
+    text = run('scoped-models-startup-order', [], duration=1.6,
+               settings={'enabledModels': ['openai/gpt-4o-mini', 'openai/gpt-4o']})
+    check('scoped models startup order', 'gpt-4o-mini' in text[-1500:] and
+          'gpt-4o-2024' not in text[-1500:], text[-1500:])
+
+    text = run('scoped-models-clear-all', [(0.8, '/scoped-models\r'), (1.3, '\x18'),
+                                           (1.7, '\x13')],
+               duration=2.4, settings=scoped_settings)
+    check('scoped models clear all', '0/39 models enabled' in text, text[-2500:])
+    saved = json.loads((root / 'agent-scoped-models-clear-all' / 'settings.json').read_text())
+    check('scoped models clear all persists empty list', saved.get('enabledModels') == [], str(saved))
+
+    text = run('scoped-models-toggle-provider',
+               [(0.8, '/scoped-models\r'), (1.3, '\x10')], duration=2.1,
+               settings={'enabledModels': ['openai/gpt-4o']})
+    check('scoped models toggle provider', 'All available models enabled' in text[-2500:],
+          text[-2500:])
+
+    unavailable_settings = {'enabledModels': ['openai/gpt-4o', 'openai/missing-model']}
+    text = run('scoped-models-unavailable',
+               [(0.8, '/scoped-models\r'), (1.5, '\x13')], duration=2.4,
+               settings=unavailable_settings)
+    check('scoped models unavailable item',
+          'missing-model' in text and 'unavailable' in text and
+          '1/39 models enabled' in text and '1 unavailable' in text, text[-3000:])
+    saved = json.loads((root / 'agent-scoped-models-unavailable' / 'settings.json').read_text())
+    check('scoped models unavailable persists',
+          saved.get('enabledModels') == ['openai/gpt-4o', 'openai/missing-model'], str(saved))
+
+    kb_scoped_agent = root / 'agent-scoped-models-keybinding'
+    kb_scoped_agent.mkdir()
+    (kb_scoped_agent / 'keybindings.json').write_text(json.dumps({
+        'app.models.clearAll': 'ctrl+y',
+    }))
+    text = run('scoped-models-keybinding-suppress',
+               [(0.8, '/scoped-models\r'), (1.3, '\x18')], duration=2.0,
+               agent=kb_scoped_agent, settings=scoped_settings)
+    check('scoped models keybinding suppress default',
+          '0/39 models enabled' not in text, text[-2000:])
+    text = run('scoped-models-keybinding-custom',
+               [(0.8, '/scoped-models\r'), (1.3, '\x19')], duration=2.0,
+               agent=kb_scoped_agent, settings=scoped_settings)
+    check('scoped models keybinding custom clear',
+          '0/39 models enabled' in text, text[-2000:])
     cross_agent = root / 'agent-cross-project'
     cross_agent.mkdir()
     other_project = root / 'other-project'
