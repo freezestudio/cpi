@@ -82,7 +82,10 @@ static tui_palette_t TUI_PALETTE = {
 #define TC_VIOLET TUI_PALETTE.violet
 #define TC_USER_BG TUI_PALETTE.user_bg
 
+static int TUI_TERMINAL_LIGHT = -1;
+
 static bool tui_terminal_is_light(void) {
+    if (TUI_TERMINAL_LIGHT >= 0) return TUI_TERMINAL_LIGHT != 0;
     const char *value = getenv("COLORFGBG");
     if (value == NULL || value[0] == '\0') return false;
     const char *bg = strrchr(value, ';');
@@ -91,6 +94,11 @@ static bool tui_terminal_is_light(void) {
     long index = strtol(bg, &end, 10);
     if (end == bg || index < 0) return false;
     return index >= 7;
+}
+
+static void tui_set_terminal_background(int r, int g, int b) {
+    double luminance = 0.2126 * (double)r + 0.7152 * (double)g + 0.0722 * (double)b;
+    TUI_TERMINAL_LIGHT = luminance >= 128.0;
 }
 
 static void tui_apply_theme(bool light) {
@@ -6752,6 +6760,11 @@ int pi_ca_runtime_interactive(pi_ca_runtime_t *runtime) {
     tui_ui_t ui;
     tui_init_state(&ui, runtime);
     pi_terminal_open(&ui.terminal, true);
+    int bg_r = 0, bg_g = 0, bg_b = 0;
+    if (pi_terminal_query_background_color(&ui.terminal, &bg_r, &bg_g, &bg_b, 100)) {
+        tui_set_terminal_background(bg_r, bg_g, bg_b);
+        tui_apply_runtime_settings(&ui);
+    }
     pi_screen_init(&ui.screen, &ui.terminal);
     runtime->ui_event_cb = tui_event_callback;
     runtime->ui_event_user = &ui;

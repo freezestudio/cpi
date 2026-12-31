@@ -20,7 +20,7 @@ def check(name, condition, detail=''):
         failures += 1
         print(f'FAIL: {name}: {detail}', file=sys.stderr)
 
-def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
+def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True, background=None):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(cwd)
@@ -29,6 +29,7 @@ def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
     data = bytearray()
     start = time.time()
     index = 0
+    responded = False
     end = start + duration
     try:
         while time.time() < end:
@@ -49,6 +50,14 @@ def capture(args, steps, duration, cwd, env, cols=100, rows=32, strip=True):
                 if not chunk:
                     break
                 data.extend(chunk)
+                if background and not responded and b'\x1b]11;?' in bytes(data):
+                    response = ('\x1b]11;rgb:ffff/ffff/ffff\x07' if background == 'light'
+                                else '\x1b]11;rgb:0000/0000/0000\x07')
+                    try:
+                        os.write(fd, response.encode())
+                    except OSError:
+                        pass
+                    responded = True
     finally:
         # Close the PTY master before waiting so a child that is blocked
         # writing its terminal restore sequence gets EIO instead of keeping
@@ -121,14 +130,16 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     })
     (root / 'home').mkdir()
 
-    def run(name, steps, duration=2.0, args=None, strip=True, settings=None, agent=None):
+    def run(name, steps, duration=2.0, args=None, strip=True, settings=None, agent=None,
+            background=None):
         agent_dir = agent if agent is not None else root / ('agent-' + name)
         agent_dir.mkdir(exist_ok=True)
         if settings is not None:
             (agent_dir / 'settings.json').write_text(json.dumps(settings))
         env = dict(base_env)
         env['PI_CODING_AGENT_DIR'] = str(agent_dir)
-        return capture(args or ['--no-session'], steps, duration, str(work), env, strip=strip)
+        return capture(args or ['--no-session'], steps, duration, str(work), env, strip=strip,
+                       background=background)
 
     def create_session(agent_dir, cwd, session_id, name, command):
         cwd.mkdir(parents=True, exist_ok=True)
@@ -230,6 +241,9 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     check('ctrl+shift+f search', 'Search transcript' in text and '1/2' in text, text[-2500:])
 
     light_border = '38;2;61;142;179'
+    text = run('theme-live-query', [], duration=1.6, strip=False, background='light')
+    check('live terminal background query applies system theme', light_border in text,
+          text[:2000])
     text = run('theme-setting', [], duration=1.5, strip=False, settings={'theme': 'light'})
     check('theme setting applies', light_border in text, text[:2000])
 

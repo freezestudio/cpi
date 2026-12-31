@@ -67,6 +67,16 @@
 - Added a raw-output PTY test asserting both normal and current highlight
   sequences around the matched text.
 
+### Live terminal color queries
+
+- Startup now queries the terminal background with OSC 11 and uses the
+  reported RGB to resolve `system` and `light/dark` theme pairs before falling
+  back to `COLORFGBG`. The key parser silently consumes OSC replies instead of
+  treating them as typed keys.
+- Added TUI parser unit tests for OSC 11 `rgb:`/`#hex` responses and response
+  filtering between keys, plus a PTY test that answers the startup query and
+  verifies the light theme is applied.
+
 ### Session picker keybindings
 
 - `/resume` picker actions now use configurable Pi action IDs:

@@ -53,6 +53,26 @@ int main(void) {
     CHECK(n == 1 && ev[0].type == PI_KEY_UP && ev[0].alt, "alt+up csi modifier");
     n = pi_key_parse("\x1b[112;6u", 8, ev, 8, &consumed);
     CHECK(n == 1 && ev[0].type == PI_KEY_CTRL_P && ev[0].ctrl && ev[0].shift, "kitty ctrl+shift+p");
+    int cr = 0, cg = 0, cb = 0;
+    CHECK(pi_terminal_parse_color_response("\x1b]11;rgb:ffff/8080/0000\x07",
+                                           sizeof("\x1b]11;rgb:ffff/8080/0000\x07") - 1,
+                                           &cr, &cg, &cb) &&
+          cr == 255 && cg == 128 && cb == 0, "osc 11 rgb response");
+    CHECK(pi_terminal_parse_color_response("\x1b]11;#ff8000\x1b\\",
+                                           sizeof("\x1b]11;#ff8000\x1b\\") - 1,
+                                           &cr, &cg, &cb) &&
+          cr == 255 && cg == 128 && cb == 0, "osc 11 hex response");
+    CHECK(!pi_terminal_parse_color_response("\x1b]10;rgb:ffff/ffff/ffff\x07",
+                                            sizeof("\x1b]10;rgb:ffff/ffff/ffff\x07") - 1,
+                                            &cr, &cg, &cb), "osc 10 ignored");
+    n = pi_key_parse("\x1b]11;rgb:0000/0000/0000\x1b\\",
+                     sizeof("\x1b]11;rgb:0000/0000/0000\x1b\\") - 1, ev, 8, &consumed);
+    CHECK(n == 0 && consumed == sizeof("\x1b]11;rgb:0000/0000/0000\x1b\\") - 1,
+          "osc color response ignored");
+    n = pi_key_parse("a\x1b]11;rgb:ffff/ffff/ffff\x07" "b",
+                     sizeof("a\x1b]11;rgb:ffff/ffff/ffff\x07" "b") - 1, ev, 8, &consumed);
+    CHECK(n == 2 && ev[0].type == PI_KEY_CHAR && ev[0].text[0] == 'a' &&
+          ev[1].type == PI_KEY_CHAR && ev[1].text[0] == 'b', "osc response between keys");
     pi_input_t input;
     pi_input_init(&input);
     pi_input_set_text(&input, "abc");

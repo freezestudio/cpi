@@ -93,6 +93,10 @@ void pi_terminal_write(const pi_terminal_t *terminal, const char *text);
 void pi_terminal_write_n(const pi_terminal_t *terminal, const char *text, size_t len);
 int pi_terminal_read_keys(pi_terminal_t *terminal, int timeout_ms,
                           pi_key_event_t *events, size_t max_events);
+bool pi_terminal_query_background_color(pi_terminal_t *terminal,
+                                        int *r, int *g, int *b, int timeout_ms);
+bool pi_terminal_parse_color_response(const char *data, size_t len,
+                                      int *r, int *g, int *b);
 size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t max_events, size_t *consumed);
 const char *pi_key_name(pi_key_type_t type);
 

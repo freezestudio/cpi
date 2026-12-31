@@ -120,7 +120,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   credentials with the same messages as `pi auth logout`.
 - The Theme setting and `--use-theme` apply built-in `system`, `light`, and
   `dark` palettes (including `light/dark`-style pairs), and Theme changes in
-  `/settings` rebuild the transcript and persist immediately.
+  `/settings` rebuild the transcript and persist immediately. At startup the
+  terminal is queried with OSC 11 for its background color; `system` and
+  `light/dark` pairs choose light or dark from that report, then fall back to
+  `COLORFGBG` when no reply arrives. Late or unsolicited OSC replies are
+  consumed silently by the key parser.
 - `/scoped-models` exposes the Pi model-cycling scope as an interactive menu
   with enable/disable toggles, search, Ctrl+A enable-all, Ctrl+X clear-all,
   Ctrl+P provider toggle, Alt+Up/Down reordering, and Ctrl+S persistence
@@ -194,9 +198,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
 - Transcript search is line-based and previews the active line; all visible
-  occurrences are highlighted inline. Live terminal color queries
-  are not implemented; `system` uses `COLORFGBG` and falls back to dark.
-  Custom theme colors pass through
+  occurrences are highlighted inline. Custom theme colors pass through
   the existing 256-color theme parser and are approximated in truecolor
   terminals.
 - Model-scope and glob

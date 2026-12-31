@@ -214,6 +214,24 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                 events[count++] = event;
                 continue;
             }
+            if (next == ']') {
+                /* OSC replies (terminal colors, clipboard, titles) are not
+                 * keyboard input; consume them silently. */
+                size_t j = i + 2;
+                bool complete = false;
+                while (j < len) {
+                    if (data[j] == '\a') { j++; complete = true; break; }
+                    if (data[j] == 0x1b && j + 1 < len && data[j + 1] == '\\') {
+                        j += 2;
+                        complete = true;
+                        break;
+                    }
+                    j++;
+                }
+                if (!complete) break;
+                i = j;
+                continue;
+            }
             if (next == '[') {
                 size_t j = i + 2;
                 while (j < len && !(data[j] >= 0x40 && data[j] <= 0x7e)) j++;
@@ -509,6 +527,119 @@ int pi_terminal_read_keys(pi_terminal_t *terminal, int timeout_ms,
         return 0;
     }
     return 0;
+}
+
+static int terminal_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool terminal_parse_hex_channel(const char *text, size_t len, int *out) {
+    if (len == 0 || len > 4) return false;
+    unsigned value = 0;
+    for (size_t i = 0; i < len; ++i) {
+        int digit = terminal_hex_digit(text[i]);
+        if (digit < 0) return false;
+        value = value * 16u + (unsigned)digit;
+    }
+    unsigned max = (1u << (4 * len)) - 1u;
+    *out = (int)((value * 255u + max / 2u) / max);
+    return true;
+}
+
+bool pi_terminal_parse_color_response(const char *data, size_t len, int *r, int *g, int *b) {
+    const char marker[] = "\x1b]11;";
+    const size_t marker_len = sizeof(marker) - 1;
+    for (size_t start = 0; start + marker_len <= len; ++start) {
+        if (memcmp(data + start, marker, marker_len) != 0) continue;
+        size_t end = start + marker_len;
+        while (end < len && data[end] != '\a' &&
+               !(data[end] == 0x1b && end + 1 < len && data[end + 1] == '\\')) end++;
+        if (end >= len) return false;
+        const char *value = data + start + marker_len;
+        size_t value_len = end - (start + marker_len);
+        if (value_len == 0) return false;
+        int cr = 0, cg = 0, cb = 0;
+        if (value[0] == '#') {
+            size_t hex_len = value_len - 1;
+            if (hex_len == 6) {
+                if (!terminal_parse_hex_channel(value + 1, 2, &cr) ||
+                    !terminal_parse_hex_channel(value + 3, 2, &cg) ||
+                    !terminal_parse_hex_channel(value + 5, 2, &cb)) return false;
+            } else if (hex_len == 12) {
+                if (!terminal_parse_hex_channel(value + 1, 4, &cr) ||
+                    !terminal_parse_hex_channel(value + 5, 4, &cg) ||
+                    !terminal_parse_hex_channel(value + 9, 4, &cb)) return false;
+            } else return false;
+        } else {
+            const char *p = value;
+            if (value_len >= 5 && memcmp(value, "rgba:", 5) == 0) p += 5;
+            else if (value_len >= 4 && memcmp(value, "rgb:", 4) == 0) p += 4;
+            else return false;
+            const char *end_value = value + value_len;
+            const char *slash1 = memchr(p, '/', (size_t)(end_value - p));
+            if (slash1 == NULL) return false;
+            const char *slash2 = memchr(slash1 + 1, '/', (size_t)(end_value - slash1 - 1));
+            if (slash2 == NULL) return false;
+            const char *third_end = memchr(slash2 + 1, '/', (size_t)(end_value - slash2 - 1));
+            if (third_end == NULL) third_end = end_value;
+            if (!terminal_parse_hex_channel(p, (size_t)(slash1 - p), &cr) ||
+                !terminal_parse_hex_channel(slash1 + 1, (size_t)(slash2 - slash1 - 1), &cg) ||
+                !terminal_parse_hex_channel(slash2 + 1, (size_t)(third_end - slash2 - 1), &cb)) return false;
+        }
+        if (r != NULL) *r = cr;
+        if (g != NULL) *g = cg;
+        if (b != NULL) *b = cb;
+        return true;
+    }
+    return false;
+}
+
+bool pi_terminal_query_background_color(pi_terminal_t *terminal,
+                                        int *r, int *g, int *b, int timeout_ms) {
+    if (terminal == NULL || !terminal->active) return false;
+    pi_terminal_write(terminal, "\x1b]11;?\x1b\\");
+    long long deadline = pi_now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        size_t start = 0;
+        bool found = false;
+        while (start + 5 <= terminal->pending_len) {
+            if (memcmp(terminal->pending + start, "\x1b]11;", 5) == 0) { found = true; break; }
+            start++;
+        }
+        if (found) {
+            size_t end = start + 5;
+            while (end < terminal->pending_len && terminal->pending[end] != '\a' &&
+                   !(terminal->pending[end] == 0x1b && end + 1 < terminal->pending_len &&
+                     terminal->pending[end + 1] == '\\')) end++;
+            if (end < terminal->pending_len) {
+                size_t seq_end = end + (terminal->pending[end] == '\a' ? 1 : 2);
+                bool ok = pi_terminal_parse_color_response(terminal->pending + start,
+                                                          seq_end - start, r, g, b);
+                memmove(terminal->pending + start, terminal->pending + seq_end,
+                        terminal->pending_len - seq_end);
+                terminal->pending_len -= seq_end - start;
+                return ok;
+            }
+        }
+        long long now = pi_now_ms();
+        if (now >= deadline || terminal->pending_len >= sizeof(terminal->pending)) break;
+        struct pollfd pfd;
+        pfd.fd = terminal->input_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int wait = (int)(deadline - now);
+        if (wait <= 0) break;
+        int ready = poll(&pfd, 1, wait);
+        if (ready <= 0) break;
+        ssize_t n = read(terminal->input_fd, terminal->pending + terminal->pending_len,
+                         sizeof(terminal->pending) - terminal->pending_len);
+        if (n <= 0) break;
+        terminal->pending_len += (size_t)n;
+    }
+    return false;
 }
 
 int pi_screen_init(pi_screen_t *screen, pi_terminal_t *terminal) {
