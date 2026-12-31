@@ -1,4 +1,4 @@
-#include "pi/schema/pi_schema.h"
+#include "schema/pi_schema.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

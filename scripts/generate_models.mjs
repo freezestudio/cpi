@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Generate packages/ai/src/models_generated.c from an installed @earendil-works/pi-ai package.
+// Generate packages/ai/models_generated.c from an installed @earendil-works/pi-ai package.
 // Usage: node scripts/generate_models.mjs <path-to-pi-ai-package> [output.c]
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,10 +11,10 @@ if (!pkgDir) {
   process.exit(1);
 }
 const outPath = process.argv[3] ||
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../packages/ai/src/models_generated.c');
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../packages/ai/models_generated.c');
 const mod = await import(pathToFileURL(path.join(pkgDir, 'dist/models.generated.js')).href);
 
-// Wire APIs implemented by packages/ai/src/providers.c.
+// Wire APIs implemented by packages/ai/providers.c.
 const SUPPORTED_APIS = new Set([
   'openai-completions',
   'openai-responses',

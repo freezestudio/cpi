@@ -1,5 +1,5 @@
-#include "pi/agent/pi_agent.h"
-#include "pi/base/pi_util.h"
+#include "agent/pi_agent.h"
+#include "base/pi_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

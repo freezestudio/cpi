@@ -46,8 +46,8 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 elseif(MSVC)
   add_compile_options(/W4 /wd4996 /utf-8)
   # The code base targets POSIX; on MSVC a compatibility header supplies the
-  # missing interfaces (see include/pi/base/pi_compat.h and include/compat).
-  add_compile_options("/FI${CMAKE_CURRENT_SOURCE_DIR}/include/pi/base/pi_compat.h")
+  # missing interfaces (see include/base/pi_compat.h and include/win32).
+  add_compile_options("/FI${CMAKE_CURRENT_SOURCE_DIR}/include/base/pi_compat.h")
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS=1)
   if(PI_WARNINGS_AS_ERRORS)
     add_compile_options(/WX)
@@ -55,10 +55,10 @@ elseif(MSVC)
 endif()
 
 add_library(pi_base STATIC
-  packages/base/src/json.c
-  packages/base/src/util.c
-  packages/base/src/process.c
-  packages/base/src/http.c
+  packages/base/json.c
+  packages/base/util.c
+  packages/base/process.c
+  packages/base/http.c
 )
 target_include_directories(pi_base PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -68,71 +68,71 @@ if(MSVC)
   # Shim headers (<unistd.h>, <pthread.h>, <poll.h>, <dirent.h>, ...) and the
   # Win32 implementations they rely on.
   target_include_directories(pi_base PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/compat/win32>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/win32>
   )
-  target_sources(pi_base PRIVATE packages/base/src/pi_win32.c)
+  target_sources(pi_base PRIVATE packages/base/pi_win32.c)
   target_link_libraries(pi_base PUBLIC bcrypt)
 endif()
 
-add_library(pi_schema STATIC packages/schema/src/schema.c)
+add_library(pi_schema STATIC packages/schema/schema.c)
 target_link_libraries(pi_schema PUBLIC pi_base ${PI_MATH_LIB})
 
-add_library(pi_telemetry STATIC packages/telemetry/src/telemetry.c)
+add_library(pi_telemetry STATIC packages/telemetry/telemetry.c)
 target_link_libraries(pi_telemetry PUBLIC pi_base ${PI_MATH_LIB})
 
 add_library(pi_ai STATIC
-  packages/ai/src/models.c
-  packages/ai/src/models_generated.c
-  packages/ai/src/providers.c
+  packages/ai/models.c
+  packages/ai/models_generated.c
+  packages/ai/providers.c
 )
 target_link_libraries(pi_ai PUBLIC pi_base ${PI_MATH_LIB})
 
-add_library(pi_agent STATIC packages/agent/src/agent.c)
+add_library(pi_agent STATIC packages/agent/agent.c)
 target_link_libraries(pi_agent PUBLIC pi_ai Threads::Threads)
 
-add_library(pi_mcp STATIC packages/mcp/src/mcp.c)
+add_library(pi_mcp STATIC packages/mcp/mcp.c)
 target_link_libraries(pi_mcp PUBLIC pi_base)
 
 add_library(pi_tui STATIC
-  packages/tui/src/fuzzy.c
-  packages/tui/src/tui.c
+  packages/tui/fuzzy.c
+  packages/tui/tui.c
 )
 target_link_libraries(pi_tui PUBLIC pi_base ${PI_MATH_LIB})
 
-add_library(pi_codemode STATIC packages/codemode/src/codemode.c)
+add_library(pi_codemode STATIC packages/codemode/codemode.c)
 target_link_libraries(pi_codemode PUBLIC pi_base pi_tui ${PI_MATH_LIB})
 
-add_library(pi_durable STATIC packages/durable/src/durable.c)
+add_library(pi_durable STATIC packages/durable/durable.c)
 target_link_libraries(pi_durable PUBLIC pi_base)
 
-add_library(pi_env STATIC packages/env/src/env.c)
+add_library(pi_env STATIC packages/env/env.c)
 target_link_libraries(pi_env PUBLIC pi_base)
 
-add_executable(pi-env packages/env/src/main.c)
+add_executable(pi-env packages/env/main.c)
 target_link_libraries(pi-env PRIVATE pi_env)
 
-add_library(pi_chord STATIC packages/chord/src/chord.c)
+add_library(pi_chord STATIC packages/chord/chord.c)
 target_link_libraries(pi_chord PUBLIC pi_base)
 
-add_library(pi_evals STATIC packages/evals/src/evals.c)
+add_library(pi_evals STATIC packages/evals/evals.c)
 target_link_libraries(pi_evals PUBLIC pi_base)
 
 add_library(pi_coding_agent STATIC
-  packages/coding-agent/src/main.c
-  packages/coding-agent/src/session.c
-  packages/coding-agent/src/tools.c
-  packages/coding-agent/src/config.c
-  packages/coding-agent/src/resources.c
-  packages/coding-agent/src/runtime.c
-  packages/coding-agent/src/interactive.c
-  packages/coding-agent/src/commands.c
+  packages/coding-agent/main.c
+  packages/coding-agent/session.c
+  packages/coding-agent/tools.c
+  packages/coding-agent/config.c
+  packages/coding-agent/resources.c
+  packages/coding-agent/runtime.c
+  packages/coding-agent/interactive.c
+  packages/coding-agent/commands.c
 )
 target_link_libraries(pi_coding_agent PUBLIC pi_base pi_ai pi_agent pi_mcp pi_tui pi_codemode pi_durable pi_telemetry pi_schema pi_chord pi_evals Threads::Threads)
 
-add_executable(pi packages/coding-agent/src/cli_entry.c)
+add_executable(pi packages/coding-agent/cli_entry.c)
 target_link_libraries(pi PRIVATE pi_coding_agent)
 
-add_executable(pith packages/coding-agent/src/cli_entry.c)
+add_executable(pith packages/coding-agent/cli_entry.c)
 target_link_libraries(pith PRIVATE pi_coding_agent)
 
 if(PI_BUILD_TESTS)
@@ -146,7 +146,7 @@ if(PI_BUILD_TESTS)
       PI_ENV_BINARY="${CMAKE_CURRENT_BINARY_DIR}/pi-env"
       MCP_SERVER_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_mock_server.py"
     )
-    target_include_directories(${name} PRIVATE packages/coding-agent/src)
+    target_include_directories(${name} PRIVATE packages/coding-agent)
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
   endfunction()
@@ -209,6 +209,11 @@ configure_package_config_file(
   INSTALL_DESTINATION lib/cmake/pi
 )
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/pi-config.cmake" DESTINATION lib/cmake/pi)
-install(DIRECTORY include/pi DESTINATION include)
+install(DIRECTORY
+  include/agent include/ai include/base include/chord include/codemode
+  include/coding_agent include/durable include/env include/evals include/mcp
+  include/schema include/telemetry include/tui
+  DESTINATION include
+)
 
 message(STATUS "Building pi ${PROJECT_VERSION} with ${CMAKE_C_COMPILER}")

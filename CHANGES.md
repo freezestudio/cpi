@@ -2,11 +2,23 @@
 
 ## Unreleased
 
+### Repository layout
+
+- Flattened the source tree: public headers live under `include/<package>/`
+  (for example `base/json.h`) and package implementations and private headers
+  live directly under `packages/<package>/` without an intermediate `src/`
+  level.
+- Moved the MSVC POSIX shim headers from `include/compat/win32/` to
+  `include/win32/`; they remain build-only and are excluded from installation.
+- Updated CMake source and include paths, the installed header layout, all
+  include directives, the model generation script, and documentation for the
+  flat layout.
+
 ### Platform
 
 - Added native Windows (MSVC) support. New files
-  `include/pi/base/pi_compat.h`, `include/compat/win32/*` and
-  `packages/base/src/pi_win32.c` provide the POSIX interfaces used by the
+  `include/base/pi_compat.h`, `include/win32/*` and
+  `packages/base/pi_win32.c` provide the POSIX interfaces used by the
   sources: `CreateProcess`-based spawn/wait/pipes with timeout termination,
   SRW-lock-backed pthread primitives, CRT-backed `poll`/`dirent`/`termios`/
   `ioctl`, a portable POSIX ERE implementation, and Windows CRT wrappers.
@@ -25,7 +37,7 @@
 ### Architecture
 
 - Reorganized the project into Pi-aligned C packages under `packages/` with
-  public headers under `include/pi/`.
+  public headers under `include/`.
 - Added independent CMake static libraries for base, schema, telemetry, ai,
   agent, mcp, tui, codemode, durable, env, chord, evals, and coding-agent.
 - Kept `pi` and `pith` executables and added the `pi-env` daemon executable.
@@ -93,7 +105,7 @@
 - Removed the legacy `pith` C API, `compat/` sources, `include/pith/` headers,
   and the `pith-core` target. The `pith` executable remains as a CLI alias.
 - Removed empty per-package `include` directories. Public headers use the
-  single `include/pi/` tree; package-private headers stay beside their sources.
+  single `include/` tree; package-private headers stay beside their sources.
 - Installed all static libraries with a CMake package export (`pi::` targets
   and `pi-config.cmake`).
 

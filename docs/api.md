@@ -1,17 +1,17 @@
 # Pi C API Reference
 
-Public headers live under `include/pi/<package>/`. Each package is an
+Public headers live under `include/<package>/`. Each package is an
 independent C11 static library linked through CMake targets `pi_<package>`.
 
 ## Base utilities (`pi_base`)
 
-Headers: `pi/base/json.h`, `pi/base/pi_util.h`, `pi/base/pi_http.h`,
-`pi/base/pi_process.h`.
+Headers: `base/json.h`, `base/pi_util.h`, `base/pi_http.h`,
+`base/pi_process.h`.
 
 ### Ordered JSON
 
 ```c
-#include "pi/base/json.h"
+#include "base/json.h"
 
 pi_json *value = pi_json_parse("{\"a\":1}", 7, NULL);
 pi_json *obj = pi_json_new_object();
@@ -30,8 +30,8 @@ cover strings, integers, doubles, and booleans.
 ### Strings, paths, files, and processes
 
 ```c
-#include "pi/base/pi_util.h"
-#include "pi/base/pi_process.h"
+#include "base/pi_util.h"
+#include "base/pi_process.h"
 
 pi_buf_t buf;
 pi_buf_init(&buf);
@@ -57,7 +57,7 @@ width/truncation, token estimation, and shell quoting.
 ### HTTP
 
 ```c
-#include "pi/base/pi_http.h"
+#include "base/pi_http.h"
 
 pi_http_headers_t headers;
 pi_http_headers_init(&headers);
@@ -73,7 +73,7 @@ callbacks for SSE responses.
 
 ## Schema (`pi_schema`)
 
-Header: `pi/schema/pi_schema.h`.
+Header: `schema/pi_schema.h`.
 
 ```c
 pi_schema_errors_t errors;
@@ -91,7 +91,7 @@ Errors carry JSON Pointer paths and failing keywords.
 
 ## Telemetry (`pi_telemetry`)
 
-Header: `pi/telemetry/pi_telemetry.h`.
+Header: `telemetry/pi_telemetry.h`.
 
 ```c
 pi_telemetry_t *telemetry = pi_telemetry_new();
@@ -108,7 +108,7 @@ Metrics aggregate count, sum, min, and max per name/kind/unit/attributes.
 
 ## AI providers (`pi_ai`)
 
-Header: `pi/ai/pi_ai.h`.
+Header: `ai/pi_ai.h`.
 
 ```c
 pi_ai_model_list_t models;
@@ -156,7 +156,7 @@ the environment at request time.
 
 ## Agent core (`pi_agent`)
 
-Header: `pi/agent/pi_agent.h`.
+Header: `agent/pi_agent.h`.
 
 ```c
 pi_agent_options_t options = {0};
@@ -186,7 +186,7 @@ would otherwise finish. Queue modes are `all` and `one-at-a-time`.
 
 ## MCP client (`pi_mcp`)
 
-Header: `pi/mcp/pi_mcp.h`.
+Header: `mcp/pi_mcp.h`.
 
 ```c
 pi_mcp_client_t *client = pi_mcp_client_new_stdio(
@@ -211,7 +211,7 @@ deferred loading, or hidden.
 
 ## TUI (`pi_tui`)
 
-Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
+Headers: `tui/pi_tui.h`, `tui/pi_fuzzy.h`.
 
 - Terminal raw mode, alternate screen, size detection, key reading
 - Key parser for UTF-8, arrows, navigation, delete, page keys, bracketed paste,
@@ -227,7 +227,7 @@ Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
 
 ## Codemode (`pi_codemode`)
 
-Header: `pi/codemode/pi_codemode.h`.
+Header: `codemode/pi_codemode.h`.
 
 ```c
 pi_codemode_context_t ctx = {
@@ -255,7 +255,7 @@ Globals include `tools.<name>`, `text()`, `image()`, `console.*`, `store()`,
 
 ## Durable runtime (`pi_durable`)
 
-Header: `pi/durable/pi_durable.h`.
+Header: `durable/pi_durable.h`.
 
 `pi_durable_open` opens an append-only JSONL commit log (or an in-memory
 session when passed `NULL`). Conversations form a forkable tree of typed
@@ -268,7 +268,7 @@ projects compaction-aware messages. Observers receive every durable commit.
 
 ## Remote environment (`pi_env`)
 
-Header: `pi/env/pi_env.h`.
+Header: `env/pi_env.h`.
 
 The wire protocol uses big-endian frames with request/result/error/event/
 cancel/ping types and a `PI-ENV <token>` sync line. `pi-env serve --token <hex>`
@@ -283,7 +283,7 @@ host-key options.
 
 ## Chord (`pi_chord`)
 
-Header: `pi/chord/pi_chord.h`.
+Header: `chord/pi_chord.h`.
 
 - `pi_chord_store_*`: persistent JSON document store with JSON Pointer get/set/
   delete, versioning, watchers, export/import
@@ -296,7 +296,7 @@ Header: `pi/chord/pi_chord.h`.
 
 ## Evals (`pi_evals`)
 
-Header: `pi/evals/pi_evals.h`.
+Header: `evals/pi_evals.h`.
 
 Suites collect cases, task text, expected output, and variants. A runner
 callback executes an arm and a scorer ranks it. `pi_eval_suite_run` repeats
@@ -306,7 +306,7 @@ returns a JSON report. `pi_eval_suite_write_report` persists it.
 ## Coding agent internals (`pi_coding_agent`)
 
 The CLI package is organized into modules under
-`packages/coding-agent/src/`:
+`packages/coding-agent/`:
 
 - `main.c` — argument parsing, validation, prompt assembly, print/JSON/RPC/
   interactive dispatch, legacy tool command

@@ -1,4 +1,4 @@
-#include "pi/tui/pi_fuzzy.h"
+#include "tui/pi_fuzzy.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

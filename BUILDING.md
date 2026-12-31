@@ -29,8 +29,8 @@ Notes:
   must be on `PATH` for provider HTTP requests and the `bash` tool.  The
   `pi.exe` binary itself has no POSIX runtime dependency.
 - A small compatibility layer supplies the POSIX interfaces used by the
-  sources: `include/pi/base/pi_compat.h`, the shim headers under
-  `include/compat/win32/`, and `packages/base/src/pi_win32.c` (Win32
+  sources: `include/base/pi_compat.h`, the shim headers under
+  `include/win32/`, and `packages/base/pi_win32.c` (Win32
   `CreateProcess` pipes/timeouts, SRW-lock-backed pthread subset, CRT
   `poll`/`dirent`/`termios` shims, and an ERE engine).  `CMakeLists.txt`
   force-includes `pi_compat.h` on MSVC and skips the `m` library.

@@ -1,5 +1,5 @@
-#include "pi/evals/pi_evals.h"
-#include "pi/base/pi_util.h"
+#include "evals/pi_evals.h"
+#include "base/pi_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

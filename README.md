@@ -31,8 +31,8 @@ Every other package in the Pi monorepo is represented under `packages/`.
 ```text
 .
 ├── CMakeLists.txt
-├── include/pi/
-│   ├── base/            # json.h, pi_util.h, pi_http.h, pi_process.h
+├── include/
+│   ├── base/            # json.h, pi_compat.h, pi_util.h, pi_http.h, pi_process.h
 │   ├── schema/          # pi_schema.h
 │   ├── telemetry/       # pi_telemetry.h
 │   ├── ai/              # pi_ai.h
@@ -44,21 +44,22 @@ Every other package in the Pi monorepo is represented under `packages/`.
 │   ├── env/             # pi_env.h
 │   ├── chord/           # pi_chord.h
 │   ├── evals/           # pi_evals.h
-│   └── coding_agent/    # public-facing CLI integration
+│   ├── coding_agent/    # public-facing CLI integration
+│   └── win32/           # MSVC POSIX shim headers (build-only)
 ├── packages/
-│   ├── base/src/
-│   ├── schema/src/
-│   ├── telemetry/src/
-│   ├── ai/src/
-│   ├── agent/src/
-│   ├── mcp/src/
-│   ├── tui/src/
-│   ├── codemode/src/
-│   ├── durable/src/
-│   ├── env/src/
-│   ├── chord/src/
-│   ├── evals/src/
-│   └── coding-agent/src/
+│   ├── base/            # implementation and package-private headers
+│   ├── schema/
+│   ├── telemetry/
+│   ├── ai/
+│   ├── agent/
+│   ├── mcp/
+│   ├── tui/
+│   ├── codemode/
+│   ├── durable/
+│   ├── env/
+│   ├── chord/
+│   ├── evals/
+│   └── coding-agent/
 ├── tests/               # C unit tests and Python CLI/provider tests
 └── docs/                # CLI, API, package and Pi alignment documentation
 ```
@@ -68,9 +69,10 @@ links the libraries and is consumed by the `pi` executable; `pith` is built from
 the same entry point as a command-name alias. The `pi-env` executable
 implements the remote environment daemon and path helper.
 
-All public headers live in the single `include/pi/` tree; implementations and
-package-private headers live under `packages/<package>/src/`. See
-[architecture notes](docs/architecture.md) for the layout rationale.
+All public headers live in the single `include/<package>/` tree; implementations
+and package-private headers live directly under `packages/<package>/`. The
+MSVC POSIX shims under `include/win32/` are build-only and are not installed.
+See [architecture notes](docs/architecture.md) for the layout rationale.
 
 ## Build and test
 

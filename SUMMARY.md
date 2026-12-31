@@ -6,7 +6,8 @@ This repository is a pure C11 reimplementation of the
 
 ## Structure
 
-- `include/pi/` — public headers grouped by package
+- `include/` — public headers grouped by package
+- `include/win32/` — build-only MSVC POSIX shim headers
 - `packages/base` — ordered JSON, buffers, paths, processes, HTTP, utilities
 - `packages/schema` — JSON Schema validation
 - `packages/telemetry` — spans, traces, metrics, rendering

@@ -1,5 +1,5 @@
-#include "pi/telemetry/pi_telemetry.h"
-#include "pi/base/pi_util.h"
+#include "telemetry/pi_telemetry.h"
+#include "base/pi_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

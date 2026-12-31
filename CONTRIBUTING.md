@@ -4,8 +4,8 @@
 
 - Use C11 and keep code warning-free under the configured CMake flags.
 - Keep comments minimal and in English; code should explain itself.
-- Keep public headers under `include/pi/<package>/` and implementations under
-  `packages/<package>/src/`.
+- Keep public headers under `include/<package>/` and implementations under
+  `packages/<package>/`.
 - Respect ownership conventions: public functions document ownership by name
   (`_new`, `_free`, `_copy`, `_get`), and callers free owned results.
 - Add unit tests for new package behavior and extend the Python CLI/provider
