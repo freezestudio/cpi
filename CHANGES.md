@@ -192,3 +192,16 @@
   transcript and persists the choice.
 - Added the `pi_editor_replace_range` TUI API, shared `pi_ca_collect_files`
   file collection, and PTY coverage for completion, search, and themes.
+
+### Scoped model selection
+
+- Added the interactive `/scoped-models` selector with enable/disable toggles,
+  search, Ctrl+A enable-all, Ctrl+S persistence, and live Ctrl+P/RPC scope
+  updates. The selector starts with enabled models first and reports the
+  enabled/total count.
+- Runtime model selection now reads the Pi `enabledModels` setting when
+  `--models` is not provided. Saved and toggled model IDs use exact
+  provider/model matching so `openai/gpt-4o` no longer includes
+  `openai/gpt-4o-2024-*`; enable-all removes the setting.
+- Added PTY and RPC tests covering the selector, persistence, exact IDs, and
+  scoped model cycling.

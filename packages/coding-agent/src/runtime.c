@@ -76,6 +76,37 @@ void pi_ca_runtime_init_struct(pi_ca_runtime_t *runtime) {
 
 static const char *THINKING_LEVELS[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max", NULL};
 
+static char *runtime_settings_models_scope(const pi_ca_settings_t *settings) {
+    pi_json *enabled = pi_ca_settings_get(settings, "enabledModels");
+    if (enabled == NULL || enabled->type != PI_JSON_ARRAY) {
+        pi_json_free(enabled);
+        return NULL;
+    }
+    pi_buf_t scope;
+    pi_buf_init(&scope);
+    for (size_t i = 0; i < enabled->u.array.count; ++i) {
+        const pi_json *entry = enabled->u.array.items[i];
+        const char *pattern = entry != NULL && entry->type == PI_JSON_STRING ? entry->u.string.ptr : NULL;
+        if (pattern == NULL || pattern[0] == '\0') continue;
+        char *copy = pi_strdup(pattern);
+        char *trimmed = pi_str_trim(copy);
+        if (trimmed[0] == '\0') { free(copy); continue; }
+        if (scope.len > 0) pi_buf_append_char(&scope, ',');
+        if (trimmed[0] != '=' && strchr(trimmed, '*') == NULL &&
+            strchr(trimmed, '?') == NULL && strchr(trimmed, '/') != NULL) {
+            pi_buf_append_char(&scope, '=');
+        }
+        pi_buf_append(&scope, trimmed);
+        free(copy);
+    }
+    pi_json_free(enabled);
+    if (scope.len == 0) {
+        pi_buf_free(&scope);
+        return NULL;
+    }
+    return pi_buf_steal(&scope);
+}
+
 static bool valid_thinking_level(const char *level) {
     if (level == NULL) return false;
     for (size_t i = 0; THINKING_LEVELS[i] != NULL; ++i) {
@@ -1295,6 +1326,14 @@ static bool model_matches_extended_scope(const pi_ai_model_t *model, const char 
     for (char *token = strtok_r(copy, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
         char *pattern = pi_str_trim(token);
         if (pattern[0] == '\0') continue;
+        if (pattern[0] == '=') {
+            char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
+                                     model->id != NULL ? model->id : "");
+            matched = pi_str_iequals(full, pattern + 1);
+            free(full);
+            if (matched) break;
+            continue;
+        }
         char *colon = strrchr(pattern, ':');
         if (colon != NULL && valid_thinking_level(colon + 1)) *colon = '\0';
         char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
@@ -1402,6 +1441,12 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     char *recorded_model = NULL;
     char *recorded_thinking = NULL;
     runtime_scan_session_selection(runtime, &recorded_provider, &recorded_model, &recorded_thinking);
+    free(runtime->models_scope);
+    if (options->models_scope != NULL && options->models_scope[0] != '\0') {
+        runtime->models_scope = pi_strdup(options->models_scope);
+    } else {
+        runtime->models_scope = runtime_settings_models_scope(&runtime->settings);
+    }
     char *model_thinking = NULL;
     if (options->model != NULL && options->model[0] != '\0') {
         runtime->model = runtime_resolve_model_pattern(runtime, options->model, &model_thinking, error);
@@ -1409,10 +1454,10 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
             free(recorded_provider); free(recorded_model); free(recorded_thinking);
             return -1;
         }
-    } else if (options->models_scope != NULL && options->models_scope[0] != '\0') {
+    } else if (runtime->models_scope != NULL && runtime->models_scope[0] != '\0') {
         for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
             pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
-            if (!model_matches_extended_scope(candidate, runtime->options->models_scope)) continue;
+            if (!model_matches_extended_scope(candidate, runtime->models_scope)) continue;
             char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->api_key);
             bool available = key != NULL && key[0] != '\0';
             free(key);
@@ -1422,7 +1467,13 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
             }
         }
         if (runtime->model == NULL && !options->interactive && !(options->mode != NULL && strcmp(options->mode, "rpc") == 0)) {
-            if (error != NULL) *error = pi_asprintf("No available models match --models: %s", options->models_scope);
+            if (error != NULL) {
+                if (options->models_scope != NULL && options->models_scope[0] != '\0') {
+                    *error = pi_asprintf("No available models match --models: %s", options->models_scope);
+                } else {
+                    *error = pi_asprintf("No available models match enabledModels: %s", runtime->models_scope);
+                }
+            }
             free(recorded_provider); free(recorded_model); free(recorded_thinking);
             return -1;
         }
@@ -1527,6 +1578,7 @@ void pi_ca_runtime_free(pi_ca_runtime_t *runtime) {
     pi_agent_free(runtime->agent);
     free(runtime->thinking_level);
     free(runtime->api_key);
+    free(runtime->models_scope);
     free(runtime->cwd);
     free(runtime->agent_dir);
     free(runtime->session_dir);
@@ -2165,8 +2217,8 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
             size_t available_cap = 0;
             for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
                 pi_ai_model_t *candidate = &runtime->catalog.models.items[i];
-                if (runtime->options->models_scope != NULL && runtime->options->models_scope[0] != '\0' &&
-                    !model_matches_extended_scope(candidate, runtime->options->models_scope)) continue;
+                if (runtime->models_scope != NULL && runtime->models_scope[0] != '\0' &&
+                    !model_matches_extended_scope(candidate, runtime->models_scope)) continue;
                 char *key = pi_ca_catalog_api_key(&runtime->catalog, candidate->provider, runtime->options->api_key);
                 bool has_key = key != NULL && key[0] != '\0';
                 free(key);
@@ -2206,7 +2258,7 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 data = pi_json_new_object();
                 pi_json_object_set(data, "model", pi_ai_model_to_json(runtime->model));
                 pi_json_object_set_cstr(data, "thinkingLevel", runtime->thinking_level);
-                pi_json_object_set_bool(data, "isScoped", runtime->options->models_scope != NULL && runtime->options->models_scope[0] != '\0');
+                pi_json_object_set_bool(data, "isScoped", runtime->models_scope != NULL && runtime->models_scope[0] != '\0');
             }
             free(available);
         } else if (strcmp(type, "get_available_models") == 0) {

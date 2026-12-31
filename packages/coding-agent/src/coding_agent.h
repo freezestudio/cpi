@@ -340,6 +340,7 @@ typedef struct pi_ca_runtime {
     pi_ca_tool_selection_t selection;
     char *thinking_level;
     char *api_key;
+    char *models_scope;
     char *cwd;
     char *agent_dir;
     char *session_dir;

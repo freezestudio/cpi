@@ -612,6 +612,7 @@ typedef struct tui_file_match {
 typedef enum tui_overlay_kind {
     TUI_OVERLAY_NONE = 0,
     TUI_OVERLAY_MODEL,
+    TUI_OVERLAY_SCOPED_MODELS,
     TUI_OVERLAY_THINKING,
     TUI_OVERLAY_SETTINGS,
     TUI_OVERLAY_SESSIONS,
@@ -847,6 +848,14 @@ static bool tui_model_in_scope(const pi_ai_model_t *model, const char *scope) {
     for (char *token = strtok_r(copy, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
         char *pattern = pi_str_trim(token);
         if (pattern[0] == '\0') continue;
+        if (pattern[0] == '=') {
+            char *full = pi_asprintf("%s/%s", model->provider != NULL ? model->provider : "",
+                                     model->id != NULL ? model->id : "");
+            matched = pi_str_iequals(full, pattern + 1);
+            free(full);
+            if (matched) break;
+            continue;
+        }
         char *colon = strrchr(pattern, ':');
         if (colon != NULL && tui_valid_thinking_level(colon + 1)) *colon = '\0';
         char *hay = pi_asprintf("%s/%s %s", model->provider != NULL ? model->provider : "",
@@ -891,7 +900,7 @@ static size_t tui_collect_models(tui_ui_t *ui, const pi_ai_model_t ***out, bool 
     pi_ca_runtime_t *runtime = ui->runtime;
     for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
         pi_ai_model_t *model = &runtime->catalog.models.items[i];
-        if (apply_scope && !tui_model_in_scope(model, runtime->options->models_scope)) continue;
+        if (apply_scope && !tui_model_in_scope(model, runtime->models_scope)) continue;
         if (!tui_model_available(ui, model)) continue;
         if (count == cap) {
             cap = cap == 0 ? 32 : cap * 2;
@@ -1070,6 +1079,18 @@ static void tui_save_setting_value(tui_ui_t *ui, const char *key, const pi_json 
     if (runtime->settings.merged != NULL) {
         tui_json_set_path(runtime->settings.merged, key, pi_json_copy(value));
     }
+}
+
+static void tui_remove_setting_value(tui_ui_t *ui, const char *key) {
+    if (ui == NULL || key == NULL) return;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *path = pi_path_join(runtime->agent_dir, "settings.json");
+    pi_json *disk = tui_load_json_object(path);
+    pi_json_object_remove(disk, key);
+    pi_write_json_file(path, disk);
+    pi_json_free(disk);
+    free(path);
+    if (runtime->settings.merged != NULL) pi_json_object_remove(runtime->settings.merged, key);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2153,6 +2174,132 @@ static void tui_open_model_selector(tui_ui_t *ui) {
     ui->overlay.note = pi_strdup("Model catalogs refreshed.");
 }
 
+static void tui_scoped_models_update_note(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    size_t enabled = 0;
+    for (size_t i = 0; i < ov->count; ++i) {
+        if (ov->items[i].checked) enabled++;
+    }
+    free(ov->note);
+    if (ov->count == 0) {
+        ov->note = pi_strdup("No models available. Use /login to add providers.");
+    } else if (enabled == ov->count) {
+        ov->note = pi_strdup("All available models enabled · session-only · Ctrl+S saves to settings.");
+    } else {
+        ov->note = pi_asprintf("%zu/%zu models enabled · session-only · Ctrl+S saves to settings.",
+                               enabled, ov->count);
+    }
+}
+
+static void tui_scoped_models_sync(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    size_t enabled = 0;
+    pi_buf_t scope;
+    pi_buf_init(&scope);
+    for (size_t i = 0; i < ov->count; ++i) {
+        const tui_item_t *item = &ov->items[i];
+        if (!item->checked) continue;
+        enabled++;
+        if (scope.len > 0) pi_buf_append_char(&scope, ',');
+        pi_buf_append_char(&scope, '=');
+        pi_buf_append(&scope, item->value != NULL ? item->value : "");
+    }
+    if (enabled == ov->count) {
+        free(runtime->models_scope);
+        runtime->models_scope = NULL;
+    } else if (enabled > 0) {
+        free(runtime->models_scope);
+        runtime->models_scope = pi_buf_steal(&scope);
+    }
+    pi_buf_free(&scope);
+    tui_scoped_models_update_note(ui);
+}
+
+static void tui_scoped_models_toggle(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL) return;
+    if (item->checked) {
+        size_t enabled = 0;
+        for (size_t i = 0; i < ov->count; ++i) {
+            if (ov->items[i].checked) enabled++;
+        }
+        if (enabled <= 1) {
+            free(ov->note);
+            ov->note = pi_strdup("At least one model must remain enabled.");
+            return;
+        }
+    }
+    item->checked = !item->checked;
+    tui_scoped_models_sync(ui);
+}
+
+static void tui_scoped_models_enable_all(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    for (size_t i = 0; i < ov->count; ++i) ov->items[i].checked = true;
+    free(ui->runtime->models_scope);
+    ui->runtime->models_scope = NULL;
+    tui_scoped_models_update_note(ui);
+}
+
+static void tui_save_scoped_models(tui_ui_t *ui) {
+    tui_overlay_t *ov = &ui->overlay;
+    if (ov->count == 0) {
+        free(ov->note);
+        ov->note = pi_strdup("No models available to save.");
+        return;
+    }
+    size_t enabled = 0;
+    for (size_t i = 0; i < ov->count; ++i) {
+        if (ov->items[i].checked) enabled++;
+    }
+    if (enabled == 0) {
+        for (size_t i = 0; i < ov->count; ++i) ov->items[i].checked = true;
+        free(ui->runtime->models_scope);
+        ui->runtime->models_scope = NULL;
+        enabled = ov->count;
+    }
+    if (enabled == ov->count || enabled == 0) {
+        tui_remove_setting_value(ui, "enabledModels");
+    } else {
+        pi_json *array = pi_json_new_array();
+        for (size_t i = 0; i < ov->count; ++i) {
+            if (ov->items[i].checked && ov->items[i].value != NULL) {
+                pi_json_array_push_cstr(array, ov->items[i].value);
+            }
+        }
+        tui_save_setting_value(ui, "enabledModels", array);
+        pi_json_free(array);
+    }
+    free(ov->note);
+    ov->note = pi_strdup("Model selection saved to settings.");
+}
+
+static void tui_open_scoped_models_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_SCOPED_MODELS;
+    ui->overlay.max_visible = 10;
+    const pi_ai_model_t **models = NULL;
+    size_t count = tui_collect_models(ui, &models, false);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < count; ++i) {
+            const pi_ai_model_t *model = models[i];
+            bool enabled = tui_model_in_scope(model, ui->runtime->models_scope);
+            if ((pass == 0) != enabled) continue;
+            char *value = pi_asprintf("%s/%s", model->provider, model->id);
+            char *detail = pi_asprintf("Model Name: %s", model->name != NULL ? model->name : model->id);
+            tui_overlay_add_item(ui, model->id, model->provider, detail, value, enabled);
+            free(value);
+            free(detail);
+        }
+    }
+    free(models);
+    tui_overlay_refilter(ui, true);
+    ui->overlay.selected = 0;
+    tui_scoped_models_update_note(ui);
+}
+
 static void tui_open_thinking_selector(tui_ui_t *ui) {
     tui_overlay_clear(ui);
     ui->overlay.kind = TUI_OVERLAY_THINKING;
@@ -2613,7 +2760,9 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
         tui_overlay_clear(ui);
         return;
     }
-    if (ov->kind == TUI_OVERLAY_MODEL) {
+    if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) {
+        tui_scoped_models_toggle(ui);
+    } else if (ov->kind == TUI_OVERLAY_MODEL) {
         char *value = pi_strdup(item->value);
         tui_overlay_clear(ui);
         tui_set_model_value(ui, value);
@@ -2745,6 +2894,10 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
             return;
         case PI_KEY_CTRL_S:
             if (ov->kind == TUI_OVERLAY_MODEL) tui_save_default_model(ui);
+            else if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) tui_save_scoped_models(ui);
+            return;
+        case PI_KEY_CTRL_A:
+            if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) tui_scoped_models_enable_all(ui);
             return;
         case PI_KEY_BACKSPACE:
         case PI_KEY_DELETE:
@@ -2794,7 +2947,7 @@ static void tui_overlay_render_line(tui_ui_t *ui, tui_lines_t *out, int width, c
     if (selected) tui_begin_style(&b, &TC_ACCENT, NULL, 0);
     else tui_begin_style(&b, &TC_TEXT, NULL, 0);
     pi_buf_append(&b, selected ? "→ " : "  ");
-    if (kind == TUI_OVERLAY_MODEL) {
+    if (kind == TUI_OVERLAY_MODEL || kind == TUI_OVERLAY_SCOPED_MODELS) {
         pi_buf_append(&b, item->checked ? "✓ " : "  ");
         pi_buf_append(&b, item->label);
         if (item->secondary != NULL) {
@@ -2880,6 +3033,20 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         return;
     }
     tui_add_rule(out, width, &TC_BORDER);
+    if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, "Model Configuration", &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        pi_buf_t subtitle;
+        pi_buf_init(&subtitle);
+        tui_append_styled(&subtitle, "Enable or disable models for Ctrl+P cycling.", &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&subtitle), width, 0, NULL);
+        pi_buf_free(&subtitle);
+        tui_add_blank_line(out, width, 0, NULL);
+    }
     if (ov->kind == TUI_OVERLAY_MODEL) {
         tui_add_blank_line(out, width, 0, NULL);
         pi_buf_t info; pi_buf_init(&info);
@@ -2956,6 +3123,7 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     }
     const char *hint = "Enter to select · Escape/Ctrl+C to cancel";
     if (ov->kind == TUI_OVERLAY_MODEL) hint = "Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) hint = "Enter toggles · Ctrl+A enable all · Ctrl+S save · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_SETTINGS) hint = "Type to search · enter/space to change · escape/ctrl+c to cancel";
     else if (ov->kind == TUI_OVERLAY_SESSIONS) hint = "Enter to resume · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_FORK) hint = "Enter to fork · Escape/Ctrl+C to cancel";
@@ -3824,7 +3992,7 @@ static void tui_dispatch_command(tui_ui_t *ui, const char *text, bool *running) 
     } else if (strcmp(name, "login") == 0 || strcmp(name, "logout") == 0) {
         tui_append_notice(ui, "Provider authentication is managed with: pi auth login/logout <provider>");
     } else if (strcmp(name, "scoped-models") == 0) {
-        tui_append_notice(ui, "Configure scoped models with --models or the modelsScope setting.");
+        tui_open_scoped_models_selector(ui);
     } else if (strcmp(name, "share") == 0 || strcmp(name, "bug") == 0) {
         tui_append_notice(ui, "This command is not available in this build.");
     } else {

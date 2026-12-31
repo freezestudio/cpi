@@ -98,6 +98,31 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     result = run(["--list-models", "sonnet"], {**env, "OPENAI_API_KEY": "sk-test"})
     check("list models no match", result.returncode == 0 and 'No models matching "sonnet"' in result.stdout, result.stdout + result.stderr)
 
+    scoped_agent = root / "scoped-agent"
+    scoped_agent.mkdir()
+    (scoped_agent / "settings.json").write_text(json.dumps({
+        "enabledModels": ["openai/gpt-4o", "openai/gpt-4o-mini"],
+    }))
+    scoped_env = {**env, "PI_CODING_AGENT_DIR": str(scoped_agent),
+                  "OPENAI_API_KEY": "sk-test", "PI_OFFLINE": "1"}
+    commands = [
+        {"id": "state1", "type": "get_state"},
+        {"id": "cycle1", "type": "cycle_model"},
+        {"id": "state2", "type": "get_state"},
+        {"id": "cycle2", "type": "cycle_model"},
+        {"id": "state3", "type": "get_state"},
+    ]
+    result = run(["--mode", "rpc", "--no-session", "--offline"], scoped_env,
+                 input_text="\n".join(json.dumps(command) for command in commands) + "\n")
+    scoped_records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    scoped_state = {
+        record.get("id"): record.get("data", {}).get("model", {}).get("id")
+        for record in scoped_records if record.get("type") == "response"
+    }
+    check("enabledModels loads exact scope",
+          [scoped_state.get("state1"), scoped_state.get("state2"), scoped_state.get("state3")] ==
+          ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(scoped_state))
+
     result = run(["mcp", "add", "demo", "--", "python3", str(root / "nonexistent.py")], env)
     check("mcp add", result.returncode == 0 and (agent / "mcp.json").exists(), result.stderr)
     result = run(["mcp", "remove", "demo"], env)

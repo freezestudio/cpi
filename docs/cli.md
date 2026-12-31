@@ -169,12 +169,18 @@ The terminal appearance is taken from `COLORFGBG` when available, and
 Changing Theme in `/settings` applies immediately and is persisted.
 
 Slash commands include `/settings` (35 Pi-aligned settings), `/model`,
-`/thinking`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`, `/name`, `/session`,
-`/compact`, `/export`, `/import`, `/copy`, `/reload`, `/mcp`, `/hotkeys`,
-`/help`, and `/changelog`. Session pickers are searchable with the keyboard;
-`Esc` cancels a dialog and `Ctrl+C` clears the editor before a second press
-exits. Settings changed in the menu are persisted to `settings.json` where
-applicable.
+`/thinking`, `/scoped-models`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`,
+`/name`, `/session`, `/compact`, `/export`, `/import`, `/copy`, `/reload`,
+`/mcp`, `/hotkeys`, `/help`, and `/changelog`. Session pickers are searchable
+with the keyboard; `Esc` cancels a dialog and `Ctrl+C` clears the editor
+before a second press exits. Settings changed in the menu are persisted to
+`settings.json` where applicable.
+
+`/scoped-models` toggles which available models are used by Ctrl+P and RPC
+cycling. Its changes are session-only until saved with `Ctrl+S`; `Ctrl+A`
+enables all available models. The same scope can be configured through the
+`enabledModels` setting (or explicitly with `--models`), with saved
+provider/model IDs matched exactly.
 
 **JSON mode** emits one compact JSON object per line. The first record is the
 session header. Subsequent records include `agent_start`, `turn_start`,

@@ -195,6 +195,34 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     saved = json.loads((root / 'agent-theme-switch' / 'settings.json').read_text())
     check('theme switch persists', saved.get('theme') == 'light', str(saved))
 
+    scoped_settings = {'enabledModels': ['openai/gpt-4o', 'openai/gpt-4o-mini']}
+    text = run('scoped-models-menu', [(0.8, '/scoped-models\r')], duration=2.0,
+               settings=scoped_settings)
+    check('scoped models menu', 'Model Configuration' in text and '2/39 models enabled' in text,
+          text[-3000:])
+    check('scoped models exact ids', '✓ gpt-4o ' in text and '✓ gpt-4o-mini ' in text and
+          '✓ gpt-4o-2024-08-06' not in text, text[-3000:])
+
+    text = run('scoped-models-save', [(0.8, '/scoped-models\r'), (1.3, 'gpt-4.1'),
+                                      (1.7, '\r'), (2.0, '\x13')],
+               duration=2.6, settings=scoped_settings)
+    check('scoped models save', 'Model selection saved to settings.' in text, text[-2000:])
+    saved = json.loads((root / 'agent-scoped-models-save' / 'settings.json').read_text())
+    enabled = saved.get('enabledModels', [])
+    check('scoped models persisted', len(enabled) == 3 and 'openai/gpt-4.1' in enabled, str(saved))
+
+    text = run('scoped-models-all', [(0.8, '/scoped-models\r'), (1.3, '\x01'),
+                                     (1.6, '\x13')],
+               duration=2.3, settings=scoped_settings)
+    saved = json.loads((root / 'agent-scoped-models-all' / 'settings.json').read_text())
+    check('scoped models enable all removes setting', 'enabledModels' not in saved, str(saved))
+
+    text = run('scoped-models-cycle', [(0.8, '/scoped-models\r'), (1.3, '\x1b'),
+                                       (1.6, '\x10')],
+               duration=2.2, settings=scoped_settings)
+    check('ctrl+p respects scoped models', 'gpt-4o-mini' in text[-800:] and
+          'gpt-4o-2024' not in text[-800:], text[-1200:])
+
 if failures:
     sys.exit(1)
 print('tui e2e tests passed')

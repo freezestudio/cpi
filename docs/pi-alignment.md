@@ -110,6 +110,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 - The Theme setting and `--use-theme` apply built-in `system`, `light`, and
   `dark` palettes (including `light/dark`-style pairs), and Theme changes in
   `/settings` rebuild the transcript and persist immediately.
+- `/scoped-models` exposes the Pi model-cycling scope as an interactive menu
+  with enable/disable toggles, search, Ctrl+A enable-all, Ctrl+S persistence,
+  and immediate effects on Ctrl+P and RPC model cycling. The `enabledModels`
+  setting is read at startup, saved provider/model IDs use exact matching,
+  and enabling all available models removes the setting.
 
 ## Known differences
 
@@ -139,6 +144,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   terminal color queries are not implemented; `system` uses `COLORFGBG` and
   falls back to dark. `@file` completion inserts quoted paths with spaces, but
   does not continue completion inside an already-quoted path.
+- The scoped-model selector does not yet model per-model thinking-level pins,
+  reorder entries, or show unavailable configured IDs; `--models`/glob
+  matching remains cpi's simple matcher rather than Pi's minimatch resolver.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
