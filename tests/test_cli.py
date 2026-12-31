@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
     glob_agent = root / "glob-agent"
     glob_agent.mkdir()
     (glob_agent / "settings.json").write_text(json.dumps({
-        "enabledModels": ["openai/gpt-{4o,4o-mini}", "openai/gpt-4[o]-mini"],
+        "enabledModels": ["openai/gpt-{4o,4o-mini}", "openai/gpt-@(4o)-mini"],
     }))
     glob_env = {**env, "PI_CODING_AGENT_DIR": str(glob_agent),
                 "OPENAI_API_KEY": "sk-test", "PI_OFFLINE": "1"}
@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
         record.get("id"): record.get("data", {}).get("model", {}).get("id")
         for record in glob_records if record.get("type") == "response"
     }
-    check("enabledModels supports glob braces and classes",
+    check("enabledModels supports glob braces, classes, and extglob",
           [glob_state.get("state1"), glob_state.get("state2"), glob_state.get("state3")] ==
           ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(glob_state))
 

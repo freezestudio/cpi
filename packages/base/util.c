@@ -228,6 +228,7 @@ bool pi_glob_has_magic(const char *pattern) {
             continue;
         }
         if (*p == '*' || *p == '?' || *p == '[' || *p == '{') return true;
+        if ((*p == '@' || *p == '+' || *p == '!') && p[1] == '(') return true;
     }
     return false;
 }
@@ -286,9 +287,63 @@ static int glob_class_match(const char *p, char c, bool nocase, bool pathname, s
     return negate ? !matched : matched;
 }
 
-static bool glob_match_here(const char *p, const char *t, unsigned flags) {
-    bool nocase = (flags & PI_GLOB_CASE_INSENSITIVE) != 0;
-    bool pathname = (flags & PI_GLOB_PATHNAME) != 0;
+typedef struct glob_expand_context {
+    int budget;
+    int depth;
+    int steps;
+    unsigned flags;
+} glob_expand_context_t;
+
+static bool glob_match_here(const char *p, const char *t, glob_expand_context_t *ctx);
+
+static const char *glob_extglob_end(const char *open_paren) {
+    int depth = 1;
+    bool in_class = false;
+    const char *q = open_paren + 1;
+    while (*q != '\0') {
+        if (*q == '\\' && q[1] != '\0') { q += 2; continue; }
+        if (in_class) {
+            if (*q == ']') in_class = false;
+            q++;
+            continue;
+        }
+        if (*q == '[') { in_class = true; q++; continue; }
+        if (*q == '(') depth++;
+        else if (*q == ')') {
+            depth--;
+            if (depth == 0) return q + 1;
+        }
+        q++;
+    }
+    return NULL;
+}
+
+static void glob_extglob_split(const char *start, const char *end, pi_strlist_t *out) {
+    size_t depth = 0;
+    bool in_class = false;
+    const char *seg = start;
+    for (const char *q = start; q < end; ++q) {
+        if (*q == '\\' && q + 1 < end) { q++; continue; }
+        if (in_class) { if (*q == ']') in_class = false; continue; }
+        if (*q == '[') { in_class = true; continue; }
+        if (*q == '(') { depth++; continue; }
+        if (*q == ')') { if (depth > 0) depth--; continue; }
+        if (*q == '|' && depth == 0) {
+            pi_strlist_push_owned(out, pi_strndup(seg, (size_t)(q - seg)));
+            seg = q + 1;
+        }
+    }
+    pi_strlist_push_owned(out, pi_strndup(seg, (size_t)(end - seg)));
+}
+
+static bool glob_is_extglob(const char *p) {
+    return (*p == '@' || *p == '?' || *p == '+' || *p == '*' || *p == '!') && p[1] == '(';
+}
+
+static bool glob_match_here(const char *p, const char *t, glob_expand_context_t *ctx) {
+    if (ctx->steps-- <= 0) return false;
+    bool nocase = (ctx->flags & PI_GLOB_CASE_INSENSITIVE) != 0;
+    bool pathname = (ctx->flags & PI_GLOB_PATHNAME) != 0;
     while (*p != '\0') {
         if (*p == '\\') {
             if (p[1] == '\0') return *t == '\\';
@@ -298,36 +353,85 @@ static bool glob_match_here(const char *p, const char *t, unsigned flags) {
             t++;
             continue;
         }
+        if (glob_is_extglob(p)) {
+            const char *end = glob_extglob_end(p + 1);
+            if (end != NULL) {
+                pi_strlist_t alts;
+                pi_strlist_init(&alts);
+                glob_extglob_split(p + 2, end - 1, &alts);
+                char *group = pi_strndup(p, (size_t)(end - p));
+                char op = *p;
+                const char *rest = end;
+                bool matched = false;
+                if (op == '!') {
+                    size_t limit = strlen(t);
+                    if (pathname) {
+                        const char *slash = strchr(t, '/');
+                        if (slash != NULL) limit = (size_t)(slash - t);
+                    }
+                    for (size_t k = 0; k <= limit && !matched; ++k) {
+                        char *prefix = pi_strndup(t, k);
+                        bool excluded = false;
+                        for (size_t i = 0; i < alts.count; ++i) {
+                            if (glob_match_here(alts.items[i], prefix, ctx)) { excluded = true; break; }
+                        }
+                        free(prefix);
+                        if (!excluded && glob_match_here(rest, t + k, ctx)) matched = true;
+                    }
+                } else {
+                    if (op == '*' || op == '?') {
+                        matched = glob_match_here(rest, t, ctx);
+                    }
+                    for (size_t i = 0; i < alts.count && !matched; ++i) {
+                        const char *alt = alts.items[i];
+                        char *combined = pi_asprintf("%s%s", alt, rest);
+                        if (glob_match_here(combined, t, ctx)) matched = true;
+                        free(combined);
+                        if (matched) break;
+                        if (op == '+' || op == '*') {
+                            if (!glob_match_here(alt, "", ctx)) {
+                                char *repeat = pi_asprintf("%s%s%s", alt, group, rest);
+                                if (glob_match_here(repeat, t, ctx)) matched = true;
+                                free(repeat);
+                            }
+                        }
+                    }
+                }
+                free(group);
+                pi_strlist_free(&alts);
+                return matched;
+            }
+        }
         if (*p == '*') {
             if (pathname && p[1] == '*') {
                 while (p[1] == '*') p++;
                 p++;
                 if (*p == '/') {
-                    if (glob_match_here(p + 1, t, flags)) return true;
+                    if (glob_match_here(p + 1, t, ctx)) return true;
                     for (const char *s = t; *s != '\0'; ++s) {
-                        if (*s == '/' && glob_match_here(p + 1, s + 1, flags)) return true;
+                        if (*s == '/' && glob_match_here(p + 1, s + 1, ctx)) return true;
                     }
                     return false;
                 }
-                if (glob_match_here(p, t, flags)) return true;
+                if (glob_match_here(p, t, ctx)) return true;
                 for (const char *s = t; *s != '\0'; ++s) {
-                    if (glob_match_here(p, s + 1, flags)) return true;
+                    if (glob_match_here(p, s + 1, ctx)) return true;
                 }
                 return false;
             }
             p++;
             if (!pathname) {
                 for (;;) {
-                    if (glob_match_here(p, t, flags)) return true;
+                    if (glob_match_here(p, t, ctx)) return true;
                     if (*t == '\0') break;
                     t++;
                 }
                 return false;
             }
-            if (glob_match_here(p, t, flags)) return true;
+            if (glob_match_here(p, t, ctx)) return true;
             while (*t != '\0' && *t != '/') {
                 t++;
-                if (glob_match_here(p, t, flags)) return true;
+                if (glob_match_here(p, t, ctx)) return true;
             }
             return false;
         }
@@ -503,19 +607,13 @@ static char *glob_replace_brace(const char *pattern, size_t open, size_t close,
     return out;
 }
 
-typedef struct glob_expand_context {
-    int budget;
-    int depth;
-    unsigned flags;
-} glob_expand_context_t;
-
 static bool glob_match_expanded(const char *pattern, const char *text, glob_expand_context_t *ctx);
 
 static bool glob_match_expanded_body(const char *pattern, const char *text, glob_expand_context_t *ctx) {
     size_t len = strlen(pattern);
     size_t open = 0, close = 0;
     if (!glob_find_brace(pattern, len, &open, &close)) {
-        return glob_match_here(pattern, text, ctx->flags);
+        return glob_match_here(pattern, text, ctx);
     }
     const char *content = pattern + open + 1;
     size_t clen = close - open - 1;
@@ -582,6 +680,7 @@ bool pi_glob_match(const char *pattern, const char *text, unsigned flags) {
     glob_expand_context_t ctx;
     ctx.budget = 2048;
     ctx.depth = 0;
+    ctx.steps = 200000;
     ctx.flags = flags;
     return glob_match_expanded(pattern, text, &ctx);
 }

@@ -80,6 +80,26 @@ int main(void) {
     CHECK(pi_glob_match("src/{a,b}/**/*.c", "src/b/nested/x.c", PI_GLOB_PATHNAME), "glob pathname braces");
     CHECK(pi_glob_match("src/**", "src/a/b", PI_GLOB_PATHNAME), "glob pathname trailing double star");
     CHECK(!pi_glob_match("a[/]b", "a/b", PI_GLOB_PATHNAME), "glob pathname class slash");
+    CHECK(pi_glob_match("@(gpt-4o|gpt-4.1)", "gpt-4.1", 0), "glob extglob exactly one");
+    CHECK(!pi_glob_match("@(gpt-4o|gpt-4.1)", "gpt-4o-mini", 0), "glob extglob exactly one reject");
+    CHECK(pi_glob_match("gpt-?(4o|4.1)", "gpt-", 0), "glob extglob optional zero");
+    CHECK(pi_glob_match("gpt-?(4o|4.1)", "gpt-4o", 0), "glob extglob optional one");
+    CHECK(!pi_glob_match("gpt-?(4o|4.1)", "gpt-4o4o", 0), "glob extglob optional reject");
+    CHECK(pi_glob_match("gpt-+(4o|mini)", "gpt-4ominimini", 0), "glob extglob one or more");
+    CHECK(!pi_glob_match("gpt-+(4o|mini)", "gpt-", 0), "glob extglob plus requires one");
+    CHECK(pi_glob_match("gpt-*(4o|mini)", "gpt-", 0), "glob extglob zero or more");
+    CHECK(pi_glob_match("gpt-*(4o|mini)", "gpt-4ominimini", 0), "glob extglob zero or more repeat");
+    CHECK(pi_glob_match("!(gpt-4o|gpt-4.1)", "claude", 0), "glob extglob negation match");
+    CHECK(!pi_glob_match("!(gpt-4o|gpt-4.1)", "gpt-4o", 0), "glob extglob negation reject");
+    CHECK(pi_glob_match("src/!(*.md|*.txt)", "src/a.c", PI_GLOB_PATHNAME), "glob extglob negation pathname");
+    CHECK(!pi_glob_match("src/!(*.md|*.txt)", "src/a.md", PI_GLOB_PATHNAME), "glob extglob negation pathname reject");
+    CHECK(!pi_glob_match("src/!(*.md)", "src/sub/a.c", PI_GLOB_PATHNAME), "glob extglob negation stays in segment");
+    CHECK(pi_glob_match("@(a|@(b|c))", "c", 0), "glob nested extglob");
+    CHECK(pi_glob_match("@(a|@(b|c))d", "cd", 0), "glob nested extglob suffix");
+    CHECK(pi_glob_match("*.@(js|ts)", "main.ts", 0), "glob extglob extension");
+    CHECK(pi_glob_match("@(GPT-4o|gpt-4.1)", "gpt-4o", PI_GLOB_CASE_INSENSITIVE), "glob extglob nocase");
+    CHECK(pi_glob_has_magic("@(a|b)") && pi_glob_has_magic("+(a)") && pi_glob_has_magic("!(a)"),
+          "glob extglob magic detection");
     CHECK(pi_glob_has_magic("{a,b}") && pi_glob_has_magic("[ab]") && !pi_glob_has_magic("literal"), "glob magic detection");
     pi_strlist_t patterns;
     pi_strlist_init(&patterns);

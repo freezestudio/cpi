@@ -57,6 +57,9 @@ width/truncation, token estimation, and shell quoting.
 Glob helpers match Pi-style patterns: `pi_glob_match(pattern, text, flags)`
 supports `*`, `?`, `**`, `[abc]`/`[!a-z]` character classes, `{a,b}` brace
 lists, numeric and alphabetic `{1..3}`/`{a..c}` ranges, and backslash escapes.
+Extglob groups `@(...)`, `?(...)`, `+(...)`, `*(...)`, and `!(...)` support
+`|` alternatives and nested groups; `PI_GLOB_PATHNAME` keeps them within a
+single path segment.
 `PI_GLOB_CASE_INSENSITIVE` enables case-insensitive matching and
 `PI_GLOB_PATHNAME` restricts `*`/`?`/classes to path segments while `**`
 crosses directories. `pi_glob_split_patterns` splits comma-separated pattern

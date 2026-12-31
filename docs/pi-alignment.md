@@ -188,9 +188,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   terminals.
 - The scoped-model selector does not yet display per-model thinking-level pins,
   reorder entries, or show unavailable configured IDs. Model-scope and glob
-  matching now supports a minimatch-style subset (`*`, `?`, `**`, character
-  classes, brace lists, numeric/alpha ranges, escaping, and case-insensitive
-  matching); extglob forms such as `@(a|b)` and `!(a)` are not implemented.
+  matching supports a minimatch-style subset (`*`, `?`, `**`, character
+  classes, brace lists, numeric/alpha ranges, escaping, case-insensitive
+  matching, and nested extglob forms `@(...)`, `?(...)`, `+(...)`, `*(...)`,
+  and `!(...)`). Leading `!` negation of a whole pattern is not implemented;
+  `!(...)` is always treated as an extglob group.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
