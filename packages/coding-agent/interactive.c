@@ -300,6 +300,22 @@ typedef enum tui_action {
     TUI_ACTION_TREE_UNFOLD_OR_DOWN,
     TUI_ACTION_TREE_EDIT_LABEL,
     TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP,
+    TUI_ACTION_EDITOR_CURSOR_UP,
+    TUI_ACTION_EDITOR_CURSOR_DOWN,
+    TUI_ACTION_EDITOR_CURSOR_LEFT,
+    TUI_ACTION_EDITOR_CURSOR_RIGHT,
+    TUI_ACTION_EDITOR_CURSOR_WORD_LEFT,
+    TUI_ACTION_EDITOR_CURSOR_WORD_RIGHT,
+    TUI_ACTION_EDITOR_CURSOR_LINE_START,
+    TUI_ACTION_EDITOR_CURSOR_LINE_END,
+    TUI_ACTION_EDITOR_DELETE_CHAR_BACKWARD,
+    TUI_ACTION_EDITOR_DELETE_CHAR_FORWARD,
+    TUI_ACTION_EDITOR_DELETE_WORD_BACKWARD,
+    TUI_ACTION_EDITOR_DELETE_WORD_FORWARD,
+    TUI_ACTION_EDITOR_DELETE_TO_LINE_START,
+    TUI_ACTION_EDITOR_DELETE_TO_LINE_END,
+    TUI_ACTION_INPUT_NEW_LINE,
+    TUI_ACTION_INPUT_SUBMIT,
     TUI_ACTION_COUNT
 } tui_action_t;
 
@@ -359,6 +375,22 @@ static const tui_action_def_t TUI_ACTIONS[] = {
     {"app.tree.unfoldOrDown", "alt+right,ctrl+right"},
     {"app.tree.editLabel", "shift+l"},
     {"app.tree.toggleLabelTimestamp", "shift+t"},
+    {"tui.editor.cursorUp", "up"},
+    {"tui.editor.cursorDown", "down"},
+    {"tui.editor.cursorLeft", "left,ctrl+b"},
+    {"tui.editor.cursorRight", "right,ctrl+f"},
+    {"tui.editor.cursorWordLeft", "alt+left,ctrl+left,alt+b"},
+    {"tui.editor.cursorWordRight", "alt+right,ctrl+right,alt+f"},
+    {"tui.editor.cursorLineStart", "home,ctrl+a"},
+    {"tui.editor.cursorLineEnd", "end,ctrl+e"},
+    {"tui.editor.deleteCharBackward", "backspace,shift+backspace"},
+    {"tui.editor.deleteCharForward", "delete,shift+delete,ctrl+d"},
+    {"tui.editor.deleteWordBackward", "ctrl+w,alt+backspace"},
+    {"tui.editor.deleteWordForward", "alt+d,alt+delete"},
+    {"tui.editor.deleteToLineStart", "ctrl+u"},
+    {"tui.editor.deleteToLineEnd", "ctrl+k"},
+    {"tui.input.newLine", "shift+enter,ctrl+j"},
+    {"tui.input.submit", "enter"},
 };
 
 _Static_assert(sizeof(TUI_ACTIONS) / sizeof(TUI_ACTIONS[0]) == TUI_ACTION_COUNT,
@@ -6325,7 +6357,8 @@ static bool tui_action_is_overlay_only(int action) {
            (action >= TUI_ACTION_SESSION_TOGGLE_NAMED_FILTER &&
             action <= TUI_ACTION_SESSION_DELETE_NONINVASIVE) ||
            (action >= TUI_ACTION_TREE_FILTER_DEFAULT &&
-            action <= TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP);
+            action <= TUI_ACTION_TREE_TOGGLE_LABEL_TIMESTAMP) ||
+           (action >= TUI_ACTION_EDITOR_CURSOR_UP && action <= TUI_ACTION_INPUT_SUBMIT);
 }
 
 static int tui_action_for_key(tui_ui_t *ui, const pi_key_event_t *key) {
@@ -6558,6 +6591,47 @@ static bool tui_execute_action(tui_ui_t *ui, int action, const pi_key_event_t *k
     }
 }
 
+static bool tui_editor_action_canonical(int action, pi_key_event_t *event) {
+    memset(event, 0, sizeof(*event));
+    switch (action) {
+        case TUI_ACTION_EDITOR_CURSOR_UP: event->type = PI_KEY_UP; return true;
+        case TUI_ACTION_EDITOR_CURSOR_DOWN: event->type = PI_KEY_DOWN; return true;
+        case TUI_ACTION_EDITOR_CURSOR_LEFT: event->type = PI_KEY_LEFT; return true;
+        case TUI_ACTION_EDITOR_CURSOR_RIGHT: event->type = PI_KEY_RIGHT; return true;
+        case TUI_ACTION_EDITOR_CURSOR_WORD_LEFT: event->type = PI_KEY_LEFT; event->alt = true; return true;
+        case TUI_ACTION_EDITOR_CURSOR_WORD_RIGHT: event->type = PI_KEY_RIGHT; event->alt = true; return true;
+        case TUI_ACTION_EDITOR_CURSOR_LINE_START: event->type = PI_KEY_HOME; return true;
+        case TUI_ACTION_EDITOR_CURSOR_LINE_END: event->type = PI_KEY_END; return true;
+        case TUI_ACTION_EDITOR_DELETE_CHAR_BACKWARD: event->type = PI_KEY_BACKSPACE; return true;
+        case TUI_ACTION_EDITOR_DELETE_CHAR_FORWARD: event->type = PI_KEY_DELETE; return true;
+        case TUI_ACTION_EDITOR_DELETE_WORD_BACKWARD: event->type = PI_KEY_CTRL_W; event->ctrl = true; return true;
+        case TUI_ACTION_EDITOR_DELETE_WORD_FORWARD: event->type = PI_KEY_DELETE; event->alt = true; return true;
+        case TUI_ACTION_EDITOR_DELETE_TO_LINE_START: event->type = PI_KEY_CTRL_U; event->ctrl = true; return true;
+        case TUI_ACTION_EDITOR_DELETE_TO_LINE_END: event->type = PI_KEY_CTRL_K; event->ctrl = true; return true;
+        case TUI_ACTION_INPUT_NEW_LINE: event->type = PI_KEY_SHIFT_ENTER; return true;
+        case TUI_ACTION_INPUT_SUBMIT: event->type = PI_KEY_ENTER; return true;
+        default: return false;
+    }
+}
+
+/* Returns 0 when the key is unhandled, 1 when mapped into `out`, and 2 when
+ * the key is the suppressed default of an overridden editor action. */
+static int tui_editor_map_key(tui_ui_t *ui, const pi_key_event_t *key, pi_key_event_t *out) {
+    bool swallow = false;
+    for (int action = TUI_ACTION_EDITOR_CURSOR_UP; action <= TUI_ACTION_INPUT_SUBMIT; ++action) {
+        tui_action_override_t *override = &ui->keybindings[action];
+        if (override->overridden) {
+            if (tui_key_spec_list_matches(&override->keys, key)) {
+                if (tui_editor_action_canonical(action, out)) return 1;
+            }
+            if (tui_key_defaults_match(TUI_ACTIONS[action].defaults, key)) swallow = true;
+        } else if (tui_key_defaults_match(TUI_ACTIONS[action].defaults, key)) {
+            if (tui_editor_action_canonical(action, out)) return 1;
+        }
+    }
+    return swallow ? 2 : 0;
+}
+
 static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
     if (key->type == PI_KEY_MOUSE) {
         tui_handle_mouse(ui, key);
@@ -6614,12 +6688,16 @@ static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *runnin
         }
     }
     pi_key_event_t mapped = *key;
-    if (mapped.type == PI_KEY_CTRL_D) mapped.type = PI_KEY_DELETE;
-    if (mapped.type == PI_KEY_CHAR && mapped.text_len == 1 &&
-        (mapped.text[0] == '\n' || mapped.text[0] == '\r')) {
-        mapped.type = PI_KEY_CTRL_J;
-        mapped.text_len = 0;
-        mapped.text[0] = '\0';
+    int editor_map = tui_editor_map_key(ui, key, &mapped);
+    if (editor_map == 2) return;
+    if (editor_map == 0) {
+        if (mapped.type == PI_KEY_CTRL_D) mapped.type = PI_KEY_DELETE;
+        if (mapped.type == PI_KEY_CHAR && mapped.text_len == 1 &&
+            (mapped.text[0] == '\n' || mapped.text[0] == '\r')) {
+            mapped.type = PI_KEY_CTRL_J;
+            mapped.text_len = 0;
+            mapped.text[0] = '\0';
+        }
     }
     char *before = pi_editor_get_text(&ui->editor);
     bool was_open = ui->ac_open;

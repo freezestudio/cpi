@@ -2162,6 +2162,13 @@ static size_t word_boundary_backward(const char *text, size_t pos) {
     return pos;
 }
 
+static size_t word_boundary_forward(const char *text, size_t len, size_t pos) {
+    if (pos > len) pos = len;
+    while (pos < len && isspace((unsigned char)text[pos])) pos++;
+    while (pos < len && !isspace((unsigned char)text[pos])) pos++;
+    return pos;
+}
+
 bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
     if (editor->line_count == 0) {
         editor_add_line(editor, "");
@@ -2225,7 +2232,11 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             }
             return true;
         case PI_KEY_DELETE:
-            if (editor->col < current_len) {
+            if (editor->col < current_len && key->alt) {
+                size_t next = word_boundary_forward(editor->lines[editor->row], current_len, editor->col);
+                line_delete(&editor->lines[editor->row], &current_len, editor->col, next);
+            }
+            else if (editor->col < current_len) {
                 size_t next = utf8_next_boundary(editor->lines[editor->row], current_len, editor->col);
                 line_delete(&editor->lines[editor->row], &current_len, editor->col, next);
             }
@@ -2239,14 +2250,20 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             }
             return true;
         case PI_KEY_LEFT:
-            if (editor->col > 0) editor->col = utf8_prev_boundary(editor->lines[editor->row], editor->col);
+            if (key->alt && editor->col > 0) {
+                editor->col = word_boundary_backward(editor->lines[editor->row], editor->col);
+            }
+            else if (editor->col > 0) editor->col = utf8_prev_boundary(editor->lines[editor->row], editor->col);
             else if (editor->row > 0) {
                 editor->row--;
                 editor->col = strlen(editor->lines[editor->row]);
             }
             return true;
         case PI_KEY_RIGHT:
-            if (editor->col < current_len) editor->col = utf8_next_boundary(editor->lines[editor->row], current_len, editor->col);
+            if (key->alt && editor->col < current_len) {
+                editor->col = word_boundary_forward(editor->lines[editor->row], current_len, editor->col);
+            }
+            else if (editor->col < current_len) editor->col = utf8_next_boundary(editor->lines[editor->row], current_len, editor->col);
             else if (editor->row + 1 < editor->line_count) {
                 editor->row++;
                 editor->col = 0;

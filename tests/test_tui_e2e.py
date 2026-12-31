@@ -775,6 +775,29 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
     text = run('keybindings-suppress', [(0.8, '\x0f')], duration=1.5, agent=keybinding_agent)
     check('keybinding suppresses default', 'Tool output: expanded' not in text, text[-1500:])
 
+    editor_agent = root / 'agent-editor-keybindings'
+    editor_agent.mkdir()
+    (editor_agent / 'keybindings.json').write_text(json.dumps({
+        'tui.editor.cursorLeft': 'ctrl+y',
+        'tui.editor.deleteWordForward': 'ctrl+n',
+    }))
+    text = run('editor-custom-left',
+               [(0.8, 'abc'), (1.1, '\x19'), (1.4, 'X')], duration=1.9,
+               agent=editor_agent)
+    check('editor custom cursor left', text.rstrip().endswith('abXc'), text[-1500:])
+    text = run('editor-suppress-left',
+               [(0.8, 'abc'), (1.1, '\x1b[D'), (1.4, 'X')], duration=1.9,
+               agent=editor_agent)
+    check('editor default left suppressed', text.rstrip().endswith('abcX'), text[-1500:])
+    text = run('editor-word-left',
+               [(0.8, 'foo bar'), (1.1, '\x1b[1;3D'), (1.4, 'X')], duration=2.0,
+               agent=editor_agent)
+    check('editor word left default', text.rstrip().endswith('foo Xbar'), text[-1500:])
+    text = run('editor-delete-word-forward-custom',
+               [(0.8, 'foo bar'), (1.1, '\x01'), (1.4, '\x0e'), (1.7, 'X')],
+               duration=2.2, agent=editor_agent)
+    check('editor custom delete word forward', text.rstrip().endswith('X bar'), text[-1500:])
+
 if failures:
     sys.exit(1)
 print('tui e2e tests passed')

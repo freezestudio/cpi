@@ -84,6 +84,16 @@
   exact values when `COLORTERM` reports truecolor support.
 - Updated the custom-theme PTY test to assert an exact non-palette RGB value.
 
+### Configurable editor keybindings
+
+- Editor cursor, word/line movement, character/word/line deletion, newline,
+  and submit actions are now exposed under Pi's `tui.editor.*` and
+  `tui.input.*` action IDs. Custom bindings override defaults and suppress the
+  replaced default key; editor handling also gained word-left/word-right and
+  delete-word-forward operations.
+- Added PTY coverage for custom editor movement/deletion bindings, default-key
+  suppression, and word navigation.
+
 ### Session picker keybindings
 
 - `/resume` picker actions now use configurable Pi action IDs:
