@@ -50,9 +50,15 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   building, context edits, branch summaries, custom messages, labels,
   model/thinking changes, usage entries, migration of v1/v2, forking/cloning,
   discovery by path/ID/prefix, and HTML export.
+- System messages match Pi's section order and text (`preamble`, `tools`,
+  `rules`, `docs`, `skills`, `model`, `cwd`), tool snippets/guidelines, PHP-style
+  tool order, exact built-in tool descriptions/schemas, `constrainedSampling`,
+  XML-escaped skills with YAML block-scalar frontmatter support, and package
+  docs paths (`PI_PACKAGE_DIR` or the repository root).
 - JSON and RPC events emit Pi-shaped system messages (structured `sections` and
   `toolsAdded`), user content blocks, assistant usage/response metadata/
-  duration/thinking level, tool-result duration, and queue/thinking events.
+  duration/thinking level, tool-result duration, `tool_execution_update`
+  progress for bash, structured tool results, and queue/thinking events.
 - RPC mode implements the documented command set, JSONL framing, response
   correlation, parse errors, and streaming session events. Prompts run on a
   worker thread so steering, follow-up, abort, queue clearing, and state reads
@@ -68,6 +74,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Context token estimates follow Pi's per-message rules (image blocks count as
   4800 characters, `excludeFromContext` is respected, and the last assistant
   usage anchors trailing-message estimates).
+- `get_commands` reports skill/prompt source metadata (`source`, `scope`,
+  `origin`, `baseDir`) alongside built-in extension commands.
+- Cross-project `--session` prompts to fork into the current directory like Pi;
+  session lookup errors and cancellation messages match Pi.
 - Built-in tools implement Pi's truncation limits (2000 lines / 50KB), tail
   truncation for bash with temp-file saving, exact unique edit replacements
   against original content, `.gitignore`-aware grep/find, ls formatting, image
@@ -97,9 +107,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
 
 - The codemode runtime is a compact C JavaScript subset interpreter, not
   QuickJS/WASM; advanced JavaScript features and the external `models.*` APIs
-  are limited. MCP exposure and nested codemode calls are implemented, but the
-  full discovery namespace metadata and demotion of non-declarable schemas are
-  simplified.
+  are limited. MCP exposure, nested codemode calls, schema normalization, and
+  demotion of non-declarable MCP schemas to codemode exposure are implemented,
+  while full discovery namespace metadata remains simplified.
 - Microsoft Bedrock, Google Vertex, Azure-native, and Mistral-native wire APIs
   are not separately implemented; cloud payloads can target supported APIs
   through `models.json`. The generated built-in catalog currently contains the
@@ -111,12 +121,15 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.
 - The interactive session picker lists the current project only; cross-project
-  resume/fork selection and inline image rendering are not implemented in the
-  TUI. Extension widgets/dialogs, `@file` autocomplete, mouse interaction,
-  theme switching, `--tui-mode regular` (fullscreen alternate screen is always
-  used) and full syntax highlighting remain limited. Some metadata-only settings
-  (transport, TUI/fullscreen layout options, theme) are persisted but do not
-  alter C behavior yet.
+  resume selection and inline image rendering are not implemented in the TUI.
+  Extension widgets/dialogs, `@file` autocomplete, mouse interaction, theme
+  switching, `--tui-mode regular` (fullscreen alternate screen is always used)
+  remain limited. Some metadata-only settings (transport, TUI/fullscreen layout
+  options, theme) are persisted but do not alter C behavior yet.
+- TUI markdown rendering covers headings, lists, tables, blockquotes, code
+  fences, links, emphasis/strikethrough and common language syntax coloring,
+  but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
+  surfaces remain compact.
 - TUI key handling enables bracketed paste and decodes common modified CSI/CSI-u
   keys, but does not enable the Kitty keyboard protocol; `super` bindings are
   therefore unavailable and `Ctrl+Shift+P` depends on the terminal's legacy

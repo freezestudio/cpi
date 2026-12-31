@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <limits.h>
 
 void pi_ca_resources_init(pi_ca_resources_t *resources) {
     memset(resources, 0, sizeof(*resources));
@@ -29,6 +31,9 @@ void pi_ca_resources_free(pi_ca_resources_t *resources) {
         free(resources->skills[i].description);
         free(resources->skills[i].file_path);
         free(resources->skills[i].base_dir);
+        free(resources->skills[i].source);
+        free(resources->skills[i].scope);
+        free(resources->skills[i].source_base_dir);
         free(resources->skills[i].body);
     }
     free(resources->skills);
@@ -38,6 +43,9 @@ void pi_ca_resources_free(pi_ca_resources_t *resources) {
         free(resources->templates[i].argument_hint);
         free(resources->templates[i].content);
         free(resources->templates[i].file_path);
+        free(resources->templates[i].source);
+        free(resources->templates[i].scope);
+        free(resources->templates[i].source_base_dir);
     }
     free(resources->templates);
     pi_strlist_free(&resources->extensions);
@@ -48,41 +56,149 @@ void pi_ca_resources_free(pi_ca_resources_t *resources) {
     memset(resources, 0, sizeof(*resources));
 }
 
+static char *unquote_yaml_scalar(const char *value) {
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t' || value[len - 1] == '\r')) len--;
+    if (len >= 2 && ((value[0] == '"' && value[len - 1] == '"') || (value[0] == '\'' && value[len - 1] == '\''))) {
+        char quote = value[0];
+        pi_buf_t buf;
+        pi_buf_init(&buf);
+        for (size_t i = 1; i + 1 < len; ++i) {
+            char c = value[i];
+            if (quote == '"' && c == '\\' && i + 2 < len) {
+                char next = value[++i];
+                if (next == 'n') pi_buf_append_char(&buf, '\n');
+                else if (next == 't') pi_buf_append_char(&buf, '\t');
+                else if (next == 'r') pi_buf_append_char(&buf, '\r');
+                else pi_buf_append_char(&buf, next);
+            } else if (quote == '\'' && c == '\'' && i + 2 < len && value[i + 1] == '\'') {
+                pi_buf_append_char(&buf, '\'');
+                i++;
+            } else {
+                pi_buf_append_char(&buf, c);
+            }
+        }
+        return pi_buf_steal(&buf);
+    }
+    char *copy = pi_strndup(value, len);
+    return copy;
+}
+
 static char *parse_frontmatter(const char *raw, pi_json **frontmatter_out) {
     pi_json *fm = pi_json_new_object();
     const char *body = raw;
     if (pi_str_startswith(raw, "---\n") || pi_str_startswith(raw, "---\r\n")) {
-        const char *start = strchr(raw, '\n') + 1;
-        const char *end = strstr(start, "\n---");
-        if (end != NULL) {
-            char *block = pi_strndup(start, (size_t)(end - start));
-            char *cursor = block;
-            while (*cursor != '\0') {
-                char *line_end = strchr(cursor, '\n');
-                if (line_end != NULL) *line_end = '\0';
-                char *line = pi_str_trim(cursor);
-                char *colon = strchr(line, ':');
-                if (colon != NULL) {
-                    *colon = '\0';
-                    char *key = pi_str_trim(line);
-                    char *value = pi_str_trim(colon + 1);
-                    if (value[0] == '"' && strlen(value) >= 2 && value[strlen(value) - 1] == '"') {
-                        value[strlen(value) - 1] = '\0';
-                        value++;
-                    } else if (value[0] == '\'' && strlen(value) >= 2 && value[strlen(value) - 1] == '\'') {
-                        value[strlen(value) - 1] = '\0';
-                        value++;
-                    }
-                    pi_json_object_set_cstr(fm, key, value);
-                }
-                if (line_end == NULL) break;
-                cursor = line_end + 1;
-            }
-            free(block);
-            const char *after = end + 4;
-            if (*after == '\r') after++;
-            if (*after == '\n') after++;
+        const char *first_end = strchr(raw, '\n');
+        const char *p = first_end + 1;
+        const char *fm_end = NULL;
+        const char *scan = p;
+        while (*scan != '\0') {
+            const char *line_end = strchr(scan, '\n');
+            size_t line_len = line_end != NULL ? (size_t)(line_end - scan) : strlen(scan);
+            if (line_len > 0 && scan[line_len - 1] == '\r') line_len--;
+            if (line_len == 3 && strncmp(scan, "---", 3) == 0) { fm_end = scan; break; }
+            if (line_end == NULL) break;
+            scan = line_end + 1;
+        }
+        if (fm_end != NULL) {
+            const char *after = fm_end;
+            const char *line_end = strchr(after, '\n');
+            if (line_end != NULL) after = line_end + 1;
+            else after = after + 3;
             body = after;
+            pi_strlist_t lines;
+            pi_strlist_init(&lines);
+            const char *cursor = p;
+            while (cursor < fm_end) {
+                const char *le = strchr(cursor, '\n');
+                const char *limit = fm_end;
+                if (le != NULL && le < limit) {
+                    char *line = pi_strndup(cursor, (size_t)(le - cursor));
+                    if (strlen(line) > 0 && line[strlen(line) - 1] == '\r') line[strlen(line) - 1] = '\0';
+                    pi_strlist_push_owned(&lines, line);
+                    cursor = le + 1;
+                } else {
+                    char *line = pi_strndup(cursor, (size_t)(fm_end - cursor));
+                    if (strlen(line) > 0 && line[strlen(line) - 1] == '\r') line[strlen(line) - 1] = '\0';
+                    pi_strlist_push_owned(&lines, line);
+                    break;
+                }
+            }
+            for (size_t i = 0; i < lines.count; ++i) {
+                const char *line = lines.items[i];
+                size_t indent = 0;
+                while (line[indent] == ' ') indent++;
+                if (line[indent] == '\0' || line[indent] == '#') continue;
+                if (indent > 0) continue;
+                const char *colon = strchr(line, ':');
+                if (colon == NULL) continue;
+                char *key = pi_strndup(line, (size_t)(colon - line));
+                char *k = pi_str_trim(key);
+                memmove(key, k, strlen(k) + 1);
+                const char *value = colon + 1;
+                while (*value == ' ' || *value == '\t') value++;
+                size_t vlen = strlen(value);
+                while (vlen > 0 && (value[vlen - 1] == ' ' || value[vlen - 1] == '\t' || value[vlen - 1] == '\r')) vlen--;
+                char *vraw = pi_strndup(value, vlen);
+                bool block = vlen > 0 && (vraw[0] == '|' || vraw[0] == '>');
+                if (block) {
+                    bool folded = vraw[0] == '>';
+                    bool strip = strchr(vraw, '-') != NULL;
+                    size_t j = i + 1;
+                    pi_strlist_t block_lines;
+                    pi_strlist_init(&block_lines);
+                    size_t common_indent = (size_t)-1;
+                    while (j < lines.count) {
+                        const char *bl = lines.items[j];
+                        size_t bi = 0;
+                        while (bl[bi] == ' ') bi++;
+                        if (bl[bi] == '\0') { pi_strlist_push(&block_lines, ""); j++; continue; }
+                        if (bi == 0) break;
+                        if (common_indent == (size_t)-1 || bi < common_indent) common_indent = bi;
+                        pi_strlist_push(&block_lines, bl);
+                        j++;
+                    }
+                    if (common_indent == (size_t)-1) common_indent = 0;
+                    pi_buf_t out;
+                    pi_buf_init(&out);
+                    bool prev_text = false;
+                    for (size_t b = 0; b < block_lines.count; ++b) {
+                        const char *bl = block_lines.items[b];
+                        size_t bi = 0;
+                        while (bi < common_indent && bl[bi] == ' ') bi++;
+                        const char *text = bl + bi;
+                        if (folded) {
+                            if (text[0] == '\0') {
+                                pi_buf_append_char(&out, '\n');
+                                prev_text = false;
+                            } else {
+                                if (prev_text) pi_buf_append_char(&out, ' ');
+                                pi_buf_append(&out, text);
+                                prev_text = true;
+                            }
+                        } else {
+                            pi_buf_append(&out, text);
+                            if (b + 1 < block_lines.count) pi_buf_append_char(&out, '\n');
+                        }
+                    }
+                    if (!strip) {
+                        if (out.len == 0 || out.data[out.len - 1] != '\n') pi_buf_append_char(&out, '\n');
+                    } else {
+                        while (out.len > 0 && out.data[out.len - 1] == '\n') out.len--;
+                    }
+                    pi_json_object_set_cstr(fm, key, pi_buf_cstr(&out));
+                    pi_buf_free(&out);
+                    pi_strlist_free(&block_lines);
+                    i = j - 1;
+                } else {
+                    char *unquoted = unquote_yaml_scalar(vraw);
+                    pi_json_object_set_cstr(fm, key, unquoted);
+                    free(unquoted);
+                }
+                free(vraw);
+                free(key);
+            }
+            pi_strlist_free(&lines);
         }
     }
     if (frontmatter_out != NULL) *frontmatter_out = fm;
@@ -142,7 +258,8 @@ static char *read_first_existing_file(const char *a, const char *b) {
     return NULL;
 }
 
-static void add_skill(pi_ca_resources_t *resources, const char *file_path, const char *base_dir) {
+static void add_skill(pi_ca_resources_t *resources, const char *file_path, const char *base_dir,
+                      const char *source, const char *scope, const char *source_base_dir) {
     char *raw = pi_read_file(file_path, NULL);
     if (raw == NULL) return;
     pi_json *fm = NULL;
@@ -152,6 +269,12 @@ static void add_skill(pi_ca_resources_t *resources, const char *file_path, const
     const char *desc = pi_json_value_string(fm, "description", NULL);
     if (name == NULL || desc == NULL) {
         pi_strlist_push_owned(&resources->diagnostics, pi_asprintf("warning: skill %s missing name or description", file_path));
+        pi_json_free(fm);
+        free(body);
+        return;
+    }
+    if (strlen(name) > 64 || strlen(desc) > 1024) {
+        pi_strlist_push_owned(&resources->diagnostics, pi_asprintf("warning: skill %s exceeds name or description limit", file_path));
         pi_json_free(fm);
         free(body);
         return;
@@ -174,19 +297,22 @@ static void add_skill(pi_ca_resources_t *resources, const char *file_path, const
     skill->description = pi_strdup(desc);
     skill->file_path = pi_strdup(file_path);
     skill->base_dir = pi_strdup(base_dir);
+    skill->source = pi_strdup(source != NULL ? source : "local");
+    skill->scope = pi_strdup(scope != NULL ? scope : "temporary");
+    skill->source_base_dir = pi_strdup(source_base_dir != NULL ? source_base_dir : base_dir);
     skill->body = body;
-    int disable = 0;
-    pi_json_object_get(fm, "disable-model-invocation");
     const char *disable_text = pi_json_value_string(fm, "disable-model-invocation", "false");
-    if (pi_parse_bool_setting(disable_text, (bool *)&disable)) skill->disable_model_invocation = disable != 0;
+    bool disable = false;
+    if (pi_parse_bool_setting(disable_text, &disable)) skill->disable_model_invocation = disable;
     pi_json_free(fm);
 }
 
-static void scan_skills_dir(pi_ca_resources_t *resources, const char *dir) {
+static void scan_skills_dir_meta(pi_ca_resources_t *resources, const char *dir,
+                                 const char *source, const char *scope, const char *source_base_dir) {
     if (!pi_path_is_dir(dir)) return;
     char *skill_md = pi_path_join(dir, "SKILL.md");
     if (pi_path_is_file(skill_md)) {
-        add_skill(resources, skill_md, dir);
+        add_skill(resources, skill_md, dir, source, scope, source_base_dir);
         free(skill_md);
         return;
     }
@@ -205,16 +331,75 @@ static void scan_skills_dir(pi_ca_resources_t *resources, const char *dir) {
     for (size_t i = 0; i < entries.count; ++i) {
         char *child = pi_path_join(dir, entries.items[i]);
         if (pi_path_is_dir(child)) {
-            scan_skills_dir(resources, child);
+            scan_skills_dir_meta(resources, child, source, scope, source_base_dir);
         } else if (pi_str_endswith(child, ".md")) {
-            add_skill(resources, child, dir);
+            add_skill(resources, child, dir, source, scope, source_base_dir);
         }
         free(child);
     }
     pi_strlist_free(&entries);
 }
 
-static void scan_templates_dir(pi_ca_resources_t *resources, const char *dir) {
+static void add_template_file(pi_ca_resources_t *resources, const char *child,
+                              const char *source, const char *scope, const char *source_base_dir) {
+    char *raw = pi_read_file(child, NULL);
+    if (raw == NULL) return;
+    pi_json *fm = NULL;
+    char *body = parse_frontmatter(raw, &fm);
+    free(raw);
+    char *base = pi_path_basename(child);
+    size_t blen = strlen(base);
+    if (blen > 3 && pi_str_endswith(base, ".md")) base[blen - 3] = '\0';
+    const char *name = base;
+    const char *description = pi_json_value_string(fm, "description", NULL);
+    char *auto_description = NULL;
+    if (description == NULL || description[0] == '\0') {
+        description = "";
+        const char *scan = body;
+        while (*scan != '\0') {
+            const char *line_end = strchr(scan, '\n');
+            size_t line_len = line_end != NULL ? (size_t)(line_end - scan) : strlen(scan);
+            while (line_len > 0 && (scan[line_len - 1] == '\r' || scan[line_len - 1] == ' ' || scan[line_len - 1] == '\t')) line_len--;
+            size_t lead = 0;
+            while (lead < line_len && (scan[lead] == ' ' || scan[lead] == '\t')) lead++;
+            if (lead < line_len) {
+                size_t take = line_len - lead > 60 ? 60 : line_len - lead;
+                auto_description = pi_strndup(scan + lead, take);
+                if (line_len - lead > 60) {
+                    char *with = pi_asprintf("%s...", auto_description);
+                    free(auto_description);
+                    auto_description = with;
+                }
+                description = auto_description;
+                break;
+            }
+            if (line_end == NULL) break;
+            scan = line_end + 1;
+        }
+    }
+    if (resources->template_count == resources->template_cap) {
+        size_t cap = resources->template_cap == 0 ? 8 : resources->template_cap * 2;
+        resources->templates = pi_realloc(resources->templates, cap * sizeof(pi_ca_prompt_template_t));
+        resources->template_cap = cap;
+    }
+    pi_ca_prompt_template_t *tpl = &resources->templates[resources->template_count++];
+    memset(tpl, 0, sizeof(*tpl));
+    tpl->name = pi_strdup(name);
+    tpl->description = pi_strdup(description);
+    const char *hint = pi_json_value_string(fm, "argument-hint", NULL);
+    tpl->argument_hint = hint != NULL ? pi_strdup(hint) : NULL;
+    tpl->content = body;
+    tpl->file_path = pi_strdup(child);
+    tpl->source = pi_strdup(source != NULL ? source : "local");
+    tpl->scope = pi_strdup(scope != NULL ? scope : "temporary");
+    tpl->source_base_dir = pi_strdup(source_base_dir != NULL ? source_base_dir : "");
+    pi_json_free(fm);
+    free(auto_description);
+    free(base);
+}
+
+static void scan_templates_dir_meta(pi_ca_resources_t *resources, const char *dir,
+                                    const char *source, const char *scope, const char *source_base_dir) {
     if (!pi_path_is_dir(dir)) return;
     DIR *dp = opendir(dir);
     if (dp == NULL) return;
@@ -230,38 +415,15 @@ static void scan_templates_dir(pi_ca_resources_t *resources, const char *dir) {
     for (size_t i = 0; i < entries.count; ++i) {
         char *child = pi_path_join(dir, entries.items[i]);
         if (pi_path_is_dir(child)) {
-            scan_templates_dir(resources, child);
+            scan_templates_dir_meta(resources, child, source, scope, source_base_dir);
         } else if (pi_str_endswith(child, ".md")) {
-            char *raw = pi_read_file(child, NULL);
-            if (raw != NULL) {
-                pi_json *fm = NULL;
-                char *body = parse_frontmatter(raw, &fm);
-                free(raw);
-                char *base = pi_path_basename(child);
-                size_t blen = strlen(base);
-                if (blen > 3) base[blen - 3] = '\0';
-                const char *name = pi_json_value_string(fm, "name", base);
-                if (resources->template_count == resources->template_cap) {
-                    size_t cap = resources->template_cap == 0 ? 8 : resources->template_cap * 2;
-                    resources->templates = pi_realloc(resources->templates, cap * sizeof(pi_ca_prompt_template_t));
-                    resources->template_cap = cap;
-                }
-                pi_ca_prompt_template_t *tpl = &resources->templates[resources->template_count++];
-                memset(tpl, 0, sizeof(*tpl));
-                tpl->name = pi_strdup(name);
-                tpl->description = pi_strdup(pi_json_value_string(fm, "description", ""));
-                const char *hint = pi_json_value_string(fm, "argument-hint", NULL);
-                tpl->argument_hint = hint != NULL ? pi_strdup(hint) : NULL;
-                tpl->content = body;
-                tpl->file_path = pi_strdup(child);
-                pi_json_free(fm);
-                free(base);
-            }
+            add_template_file(resources, child, source, scope, source_base_dir);
         }
         free(child);
     }
     pi_strlist_free(&entries);
 }
+
 
 static void add_extension_path(pi_ca_resources_t *resources, const char *path) {
     if (path == NULL || path[0] == '\0') return;
@@ -313,7 +475,8 @@ static void scan_resource_dir(pi_ca_resources_t *resources, const char *dir, boo
 }
 
 static void load_setting_paths(pi_ca_resources_t *resources, const pi_json *settings, const char *key,
-                               const char *base_dir, bool is_extension) {
+                               const char *base_dir, bool is_extension, const char *scope,
+                               const char *source_base_dir) {
     if (settings == NULL) return;
     pi_json *array = pi_json_object_get(settings, key);
     if (array == NULL || array->type != PI_JSON_ARRAY) return;
@@ -347,9 +510,9 @@ static void load_setting_paths(pi_ca_resources_t *resources, const pi_json *sett
         char *path = pi_path_is_absolute(resolved) ? pi_strdup(resolved) : pi_path_join(base_dir, resolved);
         free(resolved);
         if (strcmp(key, "skills") == 0) {
-            scan_skills_dir(resources, path);
+            scan_skills_dir_meta(resources, path, "local", scope, source_base_dir);
         } else if (strcmp(key, "prompts") == 0) {
-            scan_templates_dir(resources, path);
+            scan_templates_dir_meta(resources, path, "local", scope, source_base_dir);
         } else if (strcmp(key, "extensions") == 0) {
             if (pi_path_is_dir(path)) scan_resource_dir(resources, path, true);
             else add_extension_path(resources, path);
@@ -405,66 +568,50 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
 
     if (!no_skills) {
         char *home = pi_home_dir();
-        char *home_agents_skills = pi_path_join(home, ".agents/skills");
-        scan_skills_dir(resources, home_agents_skills);
+        char *home_agents = pi_path_join(home, ".agents");
+        char *home_agents_skills = pi_path_join(home_agents, "skills");
+        scan_skills_dir_meta(resources, home_agents_skills, "auto", "user", home_agents);
         free(home_agents_skills);
         free(home);
         if (settings != NULL && settings->project_trusted) {
-            char *project_agents = pi_path_join(cwd != NULL ? cwd : ".", ".agents/skills");
-            scan_skills_dir(resources, project_agents);
+            char *project_cwd = pi_path_join(cwd != NULL ? cwd : ".", ".agents");
+            char *project_agents = pi_path_join(project_cwd, "skills");
+            scan_skills_dir_meta(resources, project_agents, "auto", "project", project_cwd);
             free(project_agents);
+            free(project_cwd);
         }
-        scan_skills_dir(resources, agent_skills);
-        if (settings != NULL && settings->project_trusted) scan_skills_dir(resources, project_skills);
+        scan_skills_dir_meta(resources, agent_skills, "auto", "user", agent_dir);
+        if (settings != NULL && settings->project_trusted) scan_skills_dir_meta(resources, project_skills, "auto", "project", project_dir);
         if (settings != NULL) {
-            load_setting_paths(resources, settings->agents, "skills", agent_dir, false);
-            if (settings->project_trusted) load_setting_paths(resources, settings->project, "skills", project_dir, false);
+            load_setting_paths(resources, settings->agents, "skills", agent_dir, false, "user", agent_dir);
+            if (settings->project_trusted) load_setting_paths(resources, settings->project, "skills", project_dir, false, "project", project_dir);
         }
     }
     if (extra_skills != NULL) {
         for (size_t i = 0; i < extra_skills->count; ++i) {
             char *path = pi_path_absolute(extra_skills->items[i]);
-            if (pi_path_is_dir(path)) scan_skills_dir(resources, path);
-            else add_skill(resources, path, pi_path_dirname(path));
+            char *parent = pi_path_dirname(path);
+            if (pi_path_is_dir(path)) scan_skills_dir_meta(resources, path, "local", "temporary", path);
+            else add_skill(resources, path, parent, "local", "temporary", parent);
+            free(parent);
             free(path);
         }
     }
     if (!no_prompts) {
-        scan_templates_dir(resources, agent_prompts);
-        if (settings != NULL && settings->project_trusted) scan_templates_dir(resources, project_prompts);
+        scan_templates_dir_meta(resources, agent_prompts, "auto", "user", agent_dir);
+        if (settings != NULL && settings->project_trusted) scan_templates_dir_meta(resources, project_prompts, "auto", "project", project_dir);
         if (settings != NULL) {
-            load_setting_paths(resources, settings->agents, "prompts", agent_dir, false);
-            if (settings->project_trusted) load_setting_paths(resources, settings->project, "prompts", project_dir, false);
+            load_setting_paths(resources, settings->agents, "prompts", agent_dir, false, "user", agent_dir);
+            if (settings->project_trusted) load_setting_paths(resources, settings->project, "prompts", project_dir, false, "project", project_dir);
         }
     }
     if (extra_templates != NULL) {
         for (size_t i = 0; i < extra_templates->count; ++i) {
             char *path = pi_path_absolute(extra_templates->items[i]);
-            if (pi_path_is_dir(path)) scan_templates_dir(resources, path);
-            else if (pi_path_is_file(path)) {
-                char *raw = pi_read_file(path, NULL);
-                if (raw != NULL) {
-                    pi_json *fm = NULL;
-                    char *body = parse_frontmatter(raw, &fm);
-                    free(raw);
-                    char *base = pi_path_basename(path);
-                    if (pi_str_endswith(base, ".md")) base[strlen(base) - 3] = '\0';
-                    pi_ca_prompt_template_t tpl;
-                    memset(&tpl, 0, sizeof(tpl));
-                    tpl.name = pi_strdup(pi_json_value_string(fm, "name", base));
-                    tpl.description = pi_strdup(pi_json_value_string(fm, "description", ""));
-                    tpl.content = body;
-                    tpl.file_path = pi_strdup(path);
-                    if (resources->template_count == resources->template_cap) {
-                        size_t cap = resources->template_cap == 0 ? 8 : resources->template_cap * 2;
-                        resources->templates = pi_realloc(resources->templates, cap * sizeof(pi_ca_prompt_template_t));
-                        resources->template_cap = cap;
-                    }
-                    resources->templates[resources->template_count++] = tpl;
-                    pi_json_free(fm);
-                    free(base);
-                }
-            }
+            char *parent = pi_path_dirname(path);
+            if (pi_path_is_dir(path)) scan_templates_dir_meta(resources, path, "local", "temporary", path);
+            else if (pi_path_is_file(path)) add_template_file(resources, path, "local", "temporary", pi_path_is_dir(path) ? path : parent);
+            free(parent);
             free(path);
         }
     }
@@ -472,8 +619,8 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
         scan_resource_dir(resources, agent_extensions, true);
         if (settings != NULL && settings->project_trusted) scan_resource_dir(resources, project_extensions, true);
         if (settings != NULL) {
-            load_setting_paths(resources, settings->agents, "extensions", agent_dir, true);
-            if (settings->project_trusted) load_setting_paths(resources, settings->project, "extensions", project_dir, true);
+            load_setting_paths(resources, settings->agents, "extensions", agent_dir, true, "user", agent_dir);
+            if (settings->project_trusted) load_setting_paths(resources, settings->project, "extensions", project_dir, true, "project", project_dir);
         }
     }
     if (extra_extensions != NULL) {
@@ -486,8 +633,8 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
     scan_resource_dir(resources, agent_themes, false);
     if (settings != NULL && settings->project_trusted) scan_resource_dir(resources, project_themes, false);
     if (settings != NULL) {
-        load_setting_paths(resources, settings->agents, "themes", agent_dir, false);
-        if (settings->project_trusted) load_setting_paths(resources, settings->project, "themes", project_dir, false);
+        load_setting_paths(resources, settings->agents, "themes", agent_dir, false, "user", agent_dir);
+        if (settings->project_trusted) load_setting_paths(resources, settings->project, "themes", project_dir, false, "project", project_dir);
     }
     if (extra_themes != NULL) {
         for (size_t i = 0; i < extra_themes->count; ++i) scan_resource_dir(resources, extra_themes->items[i], false);
@@ -506,28 +653,73 @@ int pi_ca_resources_load(pi_ca_resources_t *resources, const char *cwd, const ch
     return 0;
 }
 
-char *pi_ca_format_skills(const pi_ca_resources_t *resources) {
+static void xml_append_escaped(pi_buf_t *buf, const char *text) {
+    if (text == NULL) return;
+    for (const char *p = text; *p != '\0'; ++p) {
+        switch (*p) {
+            case '&': pi_buf_append(buf, "&amp;"); break;
+            case '<': pi_buf_append(buf, "&lt;"); break;
+            case '>': pi_buf_append(buf, "&gt;"); break;
+            case '"': pi_buf_append(buf, "&quot;"); break;
+            case '\'': pi_buf_append(buf, "&apos;"); break;
+            default: pi_buf_append_char(buf, *p); break;
+        }
+    }
+}
+
+static char *format_skills_for_reader(const pi_ca_resources_t *resources, const char *reader) {
     pi_buf_t buf;
     pi_buf_init(&buf);
-    bool header = false;
+    bool any = false;
+    for (size_t i = 0; i < resources->skill_count; ++i) {
+        if (!resources->skills[i].disable_model_invocation) { any = true; break; }
+    }
+    if (!any) return pi_buf_steal(&buf);
+    pi_buf_append(&buf, "The following skills provide specialized instructions for specific tasks.\n");
+    if (reader != NULL && strcmp(reader, "read") == 0) {
+        pi_buf_append(&buf, "Use the read tool to load a skill's file when the task matches its description.\n");
+    } else if (reader != NULL && strcmp(reader, "bash") == 0) {
+        pi_buf_append(&buf, "Use bash to load a skill's file when the task matches its description.\n");
+    } else {
+        pi_buf_append(&buf, "Load a skill's file when the task matches its description.\n");
+    }
+    pi_buf_append(&buf, "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>");
     for (size_t i = 0; i < resources->skill_count; ++i) {
         const pi_ca_skill_t *skill = &resources->skills[i];
         if (skill->disable_model_invocation) continue;
-        if (!header) {
-            pi_buf_append(&buf, "<available_skills>\n");
-            header = true;
-        }
         pi_buf_append(&buf, "\n  <skill>\n    <name>");
-        pi_buf_append(&buf, skill->name);
+        xml_append_escaped(&buf, skill->name);
         pi_buf_append(&buf, "</name>\n    <description>");
-        pi_buf_append(&buf, skill->description);
+        xml_append_escaped(&buf, skill->description);
         pi_buf_append(&buf, "</description>\n    <location>");
-        pi_buf_append(&buf, skill->file_path);
-        pi_buf_append(&buf, "</location>\n  </skill>\n");
+        xml_append_escaped(&buf, skill->file_path);
+        pi_buf_append(&buf, "</location>\n  </skill>");
     }
-    if (header) pi_buf_append(&buf, "\n</available_skills>");
-    if (buf.len == 0) pi_buf_append(&buf, "");
+    pi_buf_append(&buf, "\n</available_skills>");
     return pi_buf_steal(&buf);
+}
+
+char *pi_ca_format_skills(const pi_ca_resources_t *resources) {
+    return format_skills_for_reader(resources, "read");
+}
+
+static char *ca_package_dir(void) {
+    const char *env = getenv("PI_PACKAGE_DIR");
+    if (env != NULL && env[0] != '\0') return pi_path_absolute(env);
+    char exe[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len > 0) {
+        exe[len] = '\0';
+        char *dir = pi_path_dirname(exe);
+        char *parent = pi_path_dirname(dir);
+        char *readme = pi_path_join(parent, "README.md");
+        bool has_readme = pi_path_is_file(readme);
+        free(readme);
+        if (has_readme) { free(dir); return parent; }
+        free(parent);
+        return dir;
+    }
+    return pi_path_absolute(".");
 }
 
 static void sections_set_wrapped(pi_json *sections, const char *name, const char *content) {
@@ -588,21 +780,47 @@ pi_json *pi_ca_build_system_sections(const pi_ca_resources_t *resources, const c
         }
         for (size_t i = 0; i < tool_count; ++i) {
             if (selection != NULL && !pi_ca_tool_selection_enabled(selection, tools[i].name)) continue;
-            if (tools[i].guidelines != NULL && tools[i].guidelines[0] != '\0') pi_strlist_push(&rules, tools[i].guidelines);
+            if (tools[i].guidelines == NULL || tools[i].guidelines[0] == '\0') continue;
+            char *copy = pi_strdup(tools[i].guidelines);
+            char *save = NULL;
+            for (char *line = strtok_r(copy, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+                char *trimmed = pi_str_trim(line);
+                if (trimmed[0] != '\0') pi_strlist_push(&rules, trimmed);
+            }
+            free(copy);
         }
         pi_strlist_push(&rules, "Be concise in your responses");
         pi_strlist_push(&rules, "Show file paths clearly when working with files");
         int rule_lines = 0;
         for (size_t i = 0; i < rules.count; ++i) {
+            char *rule = pi_str_trim(rules.items[i]);
+            if (rule[0] == '\0') continue;
             bool dup = false;
-            for (size_t j = 0; j < i; ++j) if (strcmp(rules.items[i], rules.items[j]) == 0) dup = true;
+            for (size_t j = 0; j < i; ++j) {
+                char *prev = pi_str_trim(rules.items[j]);
+                if (strcmp(rule, prev) == 0) dup = true;
+            }
             if (dup) continue;
             if (rule_lines++ > 0) pi_buf_append_char(&rules_buf, '\n');
-            pi_buf_appendf(&rules_buf, "- %s", rules.items[i]);
+            pi_buf_appendf(&rules_buf, "- %s", rule);
         }
         pi_strlist_free(&rules);
         sections_set_wrapped(sections, "rules", pi_buf_cstr(&rules_buf));
         pi_buf_free(&rules_buf);
+
+        char *package_dir = ca_package_dir();
+        char *docs = pi_asprintf(
+            "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n"
+            "- Main documentation: %s/README.md\n"
+            "- Additional docs: %s/docs\n"
+            "- Examples: %s/examples (extensions, custom tools, SDK)\n"
+            "- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n"
+            "- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n"
+            "- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.",
+            package_dir, package_dir, package_dir);
+        sections_set_wrapped(sections, "docs", docs);
+        free(docs);
+        free(package_dir);
     }
     pi_buf_t addendum;
     pi_buf_init(&addendum);
@@ -632,11 +850,17 @@ pi_json *pi_ca_build_system_sections(const pi_ca_resources_t *resources, const c
         pi_buf_free(&ctx);
     }
     if (resources != NULL && resources->skill_count > 0) {
-        char *skills = pi_ca_format_skills(resources);
+        const char *reader = NULL;
+        if (selection != NULL && (selection->read || selection->bash)) {
+            reader = selection->read ? "read" : "bash";
+        } else if (selection == NULL) {
+            reader = "read";
+        } else {
+            reader = "indirect";
+        }
+        char *skills = format_skills_for_reader(resources, reader);
         if (skills != NULL && skills[0] != '\0') {
-            char *content = pi_asprintf("The following skills provide specialized instructions. When a task matches a skill description, read its SKILL.md file before proceeding.\n\n%s", skills);
-            sections_set_wrapped(sections, "skills", content);
-            free(content);
+            sections_set_wrapped(sections, "skills", skills);
         }
         free(skills);
     }
@@ -654,7 +878,10 @@ pi_json *pi_ca_build_system_sections(const pi_ca_resources_t *resources, const c
         free(content);
     }
     if (cwd != NULL && cwd[0] != '\0') {
-        sections_set_wrapped(sections, "cwd", cwd);
+        char *slash_cwd = pi_strdup(cwd);
+        for (char *p = slash_cwd; *p != '\0'; ++p) if (*p == '\\') *p = '/';
+        sections_set_wrapped(sections, "cwd", slash_cwd);
+        free(slash_cwd);
     }
     return sections;
 }

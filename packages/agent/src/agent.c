@@ -15,6 +15,7 @@ struct pi_agent {
     pi_agent_options_t options;
     char *system_prompt;
     pi_json *system_message;
+    const pi_ai_usage_t *stream_usage;
     char *thinking_level;
     pi_json *messages;
     pi_json *tools;
@@ -42,10 +43,6 @@ static void emit_event(pi_agent_t *agent, const char *type, pi_json *event) {
 static int ai_request_cancelled(void *user_data) {
     pi_agent_t *agent = user_data;
     return agent != NULL && agent->aborted ? 1 : 0;
-}
-
-static pi_json *make_usage_json(const pi_ai_usage_t *usage) {
-    return pi_ai_usage_to_json(usage);
 }
 
 static int find_tool(const pi_agent_t *agent, const char *name) {
@@ -223,6 +220,24 @@ static pi_json *make_user_message(const char *text) {
     return msg;
 }
 
+static pi_json *usage_basic_json(const pi_ai_usage_t *usage) {
+    pi_json *object = pi_json_new_object();
+    pi_json_object_set_int(object, "input", usage != NULL ? usage->input : 0);
+    pi_json_object_set_int(object, "output", usage != NULL ? usage->output : 0);
+    pi_json_object_set_int(object, "cacheRead", usage != NULL ? usage->cache_read : 0);
+    pi_json_object_set_int(object, "cacheWrite", usage != NULL ? usage->cache_write : 0);
+    pi_json_object_set_int(object, "totalTokens", usage != NULL ? usage->total_tokens : 0);
+    pi_json *cost = pi_json_new_object();
+    pi_json_object_set_double(cost, "input", usage != NULL ? usage->cost.input : 0);
+    pi_json_object_set_double(cost, "output", usage != NULL ? usage->cost.output : 0);
+    pi_json_object_set_double(cost, "cacheRead", usage != NULL ? usage->cost.cache_read : 0);
+    pi_json_object_set_double(cost, "cacheWrite", usage != NULL ? usage->cost.cache_write : 0);
+    double total = usage != NULL ? usage->cost.input + usage->cost.output + usage->cost.cache_read + usage->cost.cache_write : 0;
+    pi_json_object_set_double(cost, "total", total);
+    pi_json_object_set(object, "cost", cost);
+    return object;
+}
+
 static void emit_message(pi_agent_t *agent, const char *type, const pi_json *message) {
     pi_json *event = pi_json_new_object();
     pi_json_object_set(event, "message", pi_json_copy(message));
@@ -239,7 +254,9 @@ static int ai_event_bridge(const char *event_type, const pi_json *event, void *u
     pi_agent_t *agent = user_data;
     if (agent->aborted) return 1;
     pi_json *wrapper = pi_json_new_object();
-    pi_json_object_set(wrapper, "usage", make_usage_json(&agent->last_usage));
+    pi_ai_usage_t zero_usage;
+    memset(&zero_usage, 0, sizeof(zero_usage));
+    pi_json_object_set(wrapper, "usage", pi_ai_usage_to_json(agent->stream_usage != NULL ? agent->stream_usage : &zero_usage));
     pi_json_object_set(wrapper, "assistantMessageEvent", pi_json_copy(event));
     (void)event_type;
     emit_event(agent, "message_update", wrapper);
@@ -266,11 +283,6 @@ static void pop_queued(pi_agent_t *agent, pi_json *queue, bool all, pi_json *out
         if (!all) break;
     }
     pthread_mutex_unlock(&agent->lock);
-}
-
-static void emit_queue_state(pi_agent_t *agent) {
-    pi_json *queue = pi_agent_get_queue(agent);
-    emit_event(agent, "queue_update", queue);
 }
 
 static size_t queue_count(pi_agent_t *agent, pi_json *queue) {
@@ -337,7 +349,7 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
         pi_json_object_set_cstr(pending, "model", agent->model->id != NULL ? agent->model->id : "");
         pi_ai_usage_t zero_usage;
         memset(&zero_usage, 0, sizeof(zero_usage));
-        pi_json_object_set(pending, "usage", pi_ai_usage_to_json(&zero_usage));
+        pi_json_object_set(pending, "usage", usage_basic_json(&zero_usage));
         pi_json_object_set_cstr(pending, "stopReason", "pending");
         pi_json_object_set_int(pending, "timestamp", (long long)pi_now_ms());
         emit_message(agent, "message_start", pending);
@@ -363,7 +375,9 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
             request.on_event = ai_event_bridge;
             request.user_data = agent;
             request.is_cancelled = ai_request_cancelled;
+            agent->stream_usage = &response.usage;
             int rc = pi_ai_complete(agent->model, &request, &response);
+            agent->stream_usage = NULL;
             if (rc == 0 && response.error_message == NULL) {
                 ok = true;
                 break;
@@ -448,6 +462,18 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_object_set_cstr(start_event, "toolName", call_name);
                     pi_json_object_set(start_event, "args", args != NULL ? pi_json_copy(args) : pi_json_new_object());
                     emit_event(agent, "tool_execution_start", start_event);
+                    pi_json *tool_args_snapshot = args != NULL ? pi_json_copy(args) : pi_json_new_object();
+                    bool emit_bash_updates = strcmp(call_name, "bash") == 0;
+                    if (emit_bash_updates) {
+                        pi_json *update = pi_json_new_object();
+                        pi_json_object_set_cstr(update, "toolCallId", call_id);
+                        pi_json_object_set_cstr(update, "toolName", call_name);
+                        pi_json_object_set(update, "args", pi_json_copy(tool_args_snapshot));
+                        pi_json *partial = pi_json_new_object();
+                        pi_json_object_set(partial, "content", pi_json_new_array());
+                        pi_json_object_set(update, "partialResult", partial);
+                        emit_event(agent, "tool_execution_update", update);
+                    }
 
                     uint64_t start_time = pi_monotonic_ms();
                     pi_json *result_content = NULL;
@@ -485,9 +511,40 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                         pi_json_object_set_cstr(text_block, "text", "");
                         pi_json_array_push(result_content, text_block);
                     }
+                    if (emit_bash_updates) {
+                        char *partial_text = pi_ai_content_text_alloc(result_content);
+                        bool has_text = partial_text != NULL && partial_text[0] != '\0';
+                        free(partial_text);
+                        if (has_text) {
+                            pi_json *update = pi_json_new_object();
+                            pi_json_object_set_cstr(update, "toolCallId", call_id);
+                            pi_json_object_set_cstr(update, "toolName", call_name);
+                            pi_json_object_set(update, "args", pi_json_copy(tool_args_snapshot));
+                            pi_json *partial = pi_json_new_object();
+                            pi_json_object_set(partial, "content", pi_json_copy(result_content));
+                            pi_json_object_set(partial, "details", pi_json_new_object());
+                            pi_json_object_set(update, "partialResult", partial);
+                            emit_event(agent, "tool_execution_update", update);
+                        }
+                    }
+                    pi_json_free(tool_args_snapshot);
+                    pi_json *message_details = result_details != NULL ? pi_json_copy(result_details) : NULL;
+                    pi_json *structured_content = NULL;
+                    if (message_details != NULL) {
+                        structured_content = pi_json_object_get(message_details, "structuredContent");
+                        if (structured_content != NULL) {
+                            structured_content = pi_json_copy(structured_content);
+                            pi_json_object_remove(message_details, "structuredContent");
+                            if (message_details->type == PI_JSON_OBJECT && message_details->u.object.count == 0) {
+                                pi_json_free(message_details);
+                                message_details = NULL;
+                            }
+                        }
+                    }
                     pi_json *result_object = pi_json_new_object();
                     pi_json_object_set(result_object, "content", pi_json_copy(result_content));
-                    if (result_details != NULL) pi_json_object_set(result_object, "details", pi_json_copy(result_details));
+                    if (structured_content != NULL) pi_json_object_set(result_object, "structuredContent", structured_content);
+                    if (message_details != NULL) pi_json_object_set(result_object, "details", pi_json_copy(message_details));
                     pi_json *end_event = pi_json_new_object();
                     pi_json_object_set_cstr(end_event, "toolCallId", call_id);
                     pi_json_object_set_cstr(end_event, "toolName", call_name);
@@ -501,14 +558,17 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_object_set_cstr(tool_msg, "role", "toolResult");
                     pi_json_object_set_cstr(tool_msg, "toolCallId", call_id);
                     pi_json_object_set_cstr(tool_msg, "toolName", call_name);
-                    pi_json_object_set(tool_msg, "content", result_content);
-                    if (result_details != NULL) pi_json_object_set(tool_msg, "details", result_details);
+                    pi_json_object_set(tool_msg, "content", pi_json_copy(result_content));
+                    if (message_details != NULL) pi_json_object_set(tool_msg, "details", pi_json_copy(message_details));
                     pi_json_object_set_bool(tool_msg, "isError", is_error);
                     pi_json_object_set_int(tool_msg, "durationMs", tool_duration_ms);
                     pi_json_object_set_int(tool_msg, "timestamp", (long long)pi_now_ms());
                     pi_json_array_push(tool_results, pi_json_copy(tool_msg));
                     append_and_emit_message(agent, tool_msg);
-                    pi_json_array_push(run_messages, pi_json_copy(tool_results->u.array.items[tool_results->u.array.count - 1]));
+                    pi_json_array_push(run_messages, pi_json_copy(tool_msg));
+                    pi_json_free(result_content);
+                    pi_json_free(result_details);
+                    pi_json_free(message_details);
                 }
             }
         }
@@ -535,7 +595,6 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                 pi_json_array_push(run_messages, pi_json_copy(msg));
             }
             pi_json_free(queued);
-            emit_queue_state(agent);
             pi_json_free(tool_results);
         } else {
             if (queue_count(agent, agent->steering) > 0) {
@@ -550,8 +609,7 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_array_push(run_messages, pi_json_copy(msg));
                 }
                 pi_json_free(queued);
-                emit_queue_state(agent);
-                pi_json_free(tool_results);
+                    pi_json_free(tool_results);
             } else if (queue_count(agent, agent->follow_up) > 0) {
                 pi_json *queued = pi_json_new_array();
                 bool all = agent->follow_up_mode != NULL && strcmp(agent->follow_up_mode, "all") == 0;
@@ -564,8 +622,7 @@ static int run_loop(pi_agent_t *agent, int max_turns, pi_json *initial_user) {
                     pi_json_array_push(run_messages, pi_json_copy(msg));
                 }
                 pi_json_free(queued);
-                emit_queue_state(agent);
-                pi_json_free(tool_results);
+                    pi_json_free(tool_results);
             } else {
                 pi_json_free(tool_results);
                 finished = true;

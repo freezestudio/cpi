@@ -30,27 +30,35 @@
     "\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}},\"required\":[\"path\",\"content\"]}"
 #define SCHEMA_EDIT \
     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"}," \
-    "\"edits\":{\"type\":\"array\",\"description\":\"One or more targeted replacements matched against the original file\"," \
-    "\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"]}}}," \
+    "\"edits\":{\"type\":\"array\",\"description\":\"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.\"," \
+    "\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\",\"description\":\"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.\"},\"newText\":{\"type\":\"string\",\"description\":\"Replacement text for this targeted edit.\"}},\"required\":[\"oldText\",\"newText\"]}}}," \
     "\"required\":[\"path\",\"edits\"]}"
 #define SCHEMA_BASH \
     "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"}," \
     "\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}"
 #define SCHEMA_GREP \
-    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," \
-    "\"glob\":{\"type\":\"string\"},\"ignoreCase\":{\"type\":\"boolean\"},\"literal\":{\"type\":\"boolean\"}," \
-    "\"context\":{\"type\":\"number\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"pattern\"]}"
+    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Search pattern (regex or literal string)\"}," \
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search (default: current directory)\"}," \
+    "\"glob\":{\"type\":\"string\",\"description\":\"Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth\"}," \
+    "\"ignoreCase\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default: false)\"}," \
+    "\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal string instead of regex (default: false)\"}," \
+    "\"context\":{\"type\":\"number\",\"description\":\"Number of lines to show before and after each match (default: 0)\"}," \
+    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of matches to return (default: 100)\"}},\"required\":[\"pattern\"]}"
 #define SCHEMA_FIND \
-    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," \
-    "\"limit\":{\"type\":\"number\"}},\"required\":[\"pattern\"]}"
+    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth\"}," \
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory to search in (default: current directory)\"}," \
+    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of results (default: 1000)\"}},\"required\":[\"pattern\"]}"
 #define SCHEMA_LS \
-    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}}}"
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list (default: current directory)\"}," \
+    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of entries to return (default: 500)\"}}}"
 #define SCHEMA_CODEMODE \
     "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Raw JavaScript source.\"}},\"required\":[\"code\"]}"
 #define SCHEMA_TOOL_SEARCH \
-    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"query\"]}"
+    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"}," \
+    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"}},\"required\":[\"query\"]}"
 #define SCHEMA_POWERSHELL \
-    "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"}},\"required\":[\"command\"]}"
+    "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"}," \
+    "\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}"
 
 void pi_ca_tool_result_init(pi_ca_tool_result_t *result) {
     memset(result, 0, sizeof(*result));
@@ -1201,25 +1209,36 @@ static int tool_tool_search(const pi_json *args, pi_ca_tool_context_t *ctx,
 }
 
 static const pi_ca_tool_def_t TOOLS[] = {
-    {"read", "Read text files and supported images. Returns file contents. Output is truncated to 2000 lines or 50KB (whichever is hit first).",
-     "Read file contents", "Use read to examine files instead of cat or sed.", SCHEMA_READ, tool_read, false},
-    {"write", "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
-     "Create or overwrite files", "Use write only for new files or complete rewrites.", SCHEMA_WRITE, tool_write, false},
-    {"edit", "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.",
-     "Make precise file edits with exact text replacement", "Use edit for targeted changes. Batch changes to one file in a single call.", SCHEMA_EDIT, tool_edit, false},
-    {"bash", "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last 2000 lines or 50KB. If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-     "Execute bash commands (ls, grep, find, etc)", "You can inspect PI_* environment variables for current model and session details.", SCHEMA_BASH, tool_bash, false},
-    {"powershell", "Execute a PowerShell command in the current working directory.", "Execute PowerShell commands", "", SCHEMA_POWERSHELL, tool_powershell, false},
-    {"grep", "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
-     "Search file contents for patterns (respects .gitignore)", "", SCHEMA_GREP, tool_grep, false},
-    {"find", "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit first).",
-     "Find files by glob pattern (respects .gitignore)", "", SCHEMA_FIND, tool_find, false},
-    {"ls", "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
-     "List directory contents", "", SCHEMA_LS, tool_ls, false},
-    {"codemode", "Run a JavaScript script that calls other tools through tools.<name>(args). Supports top-level await and return, Promise.allSettled, console.log, text(), image(), store()/load(). Only the script's output reaches the model.",
-     "Run JavaScript that calls other tools", "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.", SCHEMA_CODEMODE, tool_codemode, true},
-    {"tool_search", "Search tools that are not declared to the model and declare the matches for the next call.",
-     "Search deferred tools", "", SCHEMA_TOOL_SEARCH, tool_tool_search, true}
+    {"read",
+     "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+     "Read file contents", "Use read to examine files instead of cat or sed.", SCHEMA_READ, tool_read, false, true},
+    {"bash",
+     "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+     "Execute bash commands (ls, grep, find, etc.)", "You can inspect PI_* environment variables for current model and session details.", SCHEMA_BASH, tool_bash, false, true},
+    {"edit",
+     "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+     "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+     "Use edit for targeted changes. Batch changes to one file in a single call.\nEach edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+     SCHEMA_EDIT, tool_edit, false, true},
+    {"write",
+     "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+     "Create or overwrite files", "Use write only for new files or complete rewrites.", SCHEMA_WRITE, tool_write, false, true},
+    {"grep",
+     "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
+     "Search file contents for patterns (respects .gitignore)", "", SCHEMA_GREP, tool_grep, false, false},
+    {"find",
+     "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit first).",
+     "Find files by glob pattern (respects .gitignore)", "", SCHEMA_FIND, tool_find, false, false},
+    {"ls",
+     "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
+     "List directory contents", "", SCHEMA_LS, tool_ls, false, false},
+    {"powershell",
+     "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+     "Execute PowerShell commands", "You can inspect PI_* environment variables for current model and session details.", SCHEMA_POWERSHELL, tool_powershell, false, true},
+    {"codemode", "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`; only what you `return` or `text()` comes back, so filter, join and count inside the script.",
+     "Run JavaScript that calls other tools", "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.", SCHEMA_CODEMODE, tool_codemode, true, false},
+    {"tool_search", "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`.",
+     "Search for tools that are not loaded yet and load the matches", "", SCHEMA_TOOL_SEARCH, tool_tool_search, true, false}
 };
 
 const pi_ca_tool_def_t *pi_ca_tools_all(size_t *count) {
@@ -1399,6 +1418,12 @@ pi_json *pi_ca_tools_definitions(const pi_ca_tool_selection_t *selection, size_t
         pi_json *params = pi_json_parse(tools[i].parameters_json, strlen(tools[i].parameters_json), &perr);
         free(perr);
         pi_json_object_set(entry, "parameters", params != NULL ? params : pi_json_new_object());
+        if (tools[i].constrained_sampling) {
+            pi_json *sampling = pi_json_new_object();
+            pi_json_object_set_cstr(sampling, "type", "json_schema");
+            pi_json_object_set_cstr(sampling, "strict", "prefer");
+            pi_json_object_set(entry, "constrainedSampling", sampling);
+        }
         pi_json_array_push(definitions, entry);
     }
     if (out_count != NULL) *out_count = definitions->u.array.count;

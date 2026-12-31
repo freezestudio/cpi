@@ -124,6 +124,25 @@ typedef struct pi_theme {
     int code_bg;
     int user_fg;
     int assistant_fg;
+    int md_heading;
+    int md_link;
+    int md_link_url;
+    int md_code;
+    int md_code_block;
+    int md_code_block_border;
+    int md_quote;
+    int md_quote_border;
+    int md_hr;
+    int md_list_bullet;
+    int syntax_comment;
+    int syntax_keyword;
+    int syntax_function;
+    int syntax_variable;
+    int syntax_string;
+    int syntax_number;
+    int syntax_type;
+    int syntax_operator;
+    int syntax_punctuation;
     bool truecolor;
 } pi_theme_t;
 

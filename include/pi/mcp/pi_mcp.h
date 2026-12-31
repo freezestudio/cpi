@@ -60,6 +60,8 @@ int pi_mcp_config_add_http(pi_json *config, const char *name, const char *url,
                            const pi_json *headers);
 int pi_mcp_config_remove(pi_json *config, const char *name);
 char *pi_mcp_tool_full_name(const char *server, const char *tool);
+bool pi_mcp_input_schema_declarable(const pi_json *schema);
+pi_json *pi_mcp_normalize_input_schema(const pi_json *schema);
 
 #ifdef __cplusplus
 }

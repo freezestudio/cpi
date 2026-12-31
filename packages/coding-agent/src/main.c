@@ -1160,6 +1160,12 @@ int pi_cli_main(int argc, char **argv) {
     if (options.mode == NULL && options.print) options.mode = pi_strdup("text");
     pi_ca_runtime_t runtime;
     if (pi_ca_runtime_init(&runtime, &options, &error) != 0) {
+        if (runtime.session_aborted) {
+            free(error);
+            pi_ca_runtime_free(&runtime);
+            pi_ca_cli_options_free(&options);
+            return 0;
+        }
         fprintf(stderr, "Error: %s\n", error != NULL ? error : "Initialization failed");
         free(error);
         pi_ca_cli_options_free(&options);

@@ -157,3 +157,20 @@
 - Added an optional PTY end-to-end TUI test (`tests/test_tui_e2e.py`) and
   expanded TUI unit coverage for modified keys, Kitty CSI-u input, UTF-8 editor
   movement, Ctrl+J newline, Ctrl+O behavior and word deletion.
+### Additional alignment
+
+- Built-in tool metadata (order, descriptions, parameter schemas, snippets,
+  guidelines, and `constrainedSampling`) now matches Pi, including exact system
+  `docs`/`skills` sections, XML escaping, and YAML block-scalar frontmatter.
+- JSON/RPC events emit live current-turn usage, bash `tool_execution_update`
+  events, structured tool results, and no spurious queue updates; `get_commands`
+  includes built-in MCP command metadata and skill/prompt source metadata.
+- Cross-project `--session` prompts to fork a session into the current
+  directory with Pi-compatible messages.
+- Expanded TUI themes (markdown/syntax tokens with variable and OKHSL/OKLCH
+  color resolution), markdown rendering (headings, lists, tables, blockquotes,
+  links, emphasis, strikethrough, fenced code), and multi-language syntax
+  highlighting.
+- MCP input schemas are normalized for declaration, direct tools with
+  non-declarable property names are demoted to codemode exposure, and
+  `tool_search` skips non-declarable MCP tools like Pi.

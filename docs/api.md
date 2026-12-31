@@ -217,7 +217,7 @@ Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
 - Key parser for UTF-8, arrows, navigation, delete, page keys, bracketed paste,
   Kitty shift-enter, and modifier sequences
 - Differential screen buffer with resize and fullscreen redraw
-- Themes, ANSI styling, markdown rendering, simple syntax highlighting
+- Themes (markdown and syntax color tokens, variable/OKHSL/OKLCH resolution), ANSI styling, markdown rendering (headings, lists, tables, blockquotes, links, emphasis, fenced code), and multi-language syntax highlighting
 - Single-line input, multiline editor with history, fuzzy select list, scroll
   view, loader frames, UTF-8 width and truncation
 - Fuzzy matching and filtering aligned with Pi's scoring (anchors, consecutive

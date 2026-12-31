@@ -166,6 +166,19 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     check("json user content blocks", user_starts and isinstance(user_starts[0]["message"].get("content"), list), str(user_starts[:1]))
     assistant_ends = [e for e in events if e.get("type") == "message_end" and e.get("message", {}).get("role") == "assistant"]
     check("json assistant metadata", assistant_ends and "durationMs" in assistant_ends[-1]["message"] and assistant_ends[-1]["message"].get("thinkingLevel") in ("off", "medium"), str(assistant_ends[-1:]))
+    sections = system_starts[0]["message"].get("sections", {}) if system_starts else {}
+    check("json system sections aligned", "Pi documentation" in sections.get("docs", "") and
+          "- read: Read file contents" in sections.get("tools", "") and
+          "- bash: Execute bash commands (ls, grep, find, etc.)" in sections.get("tools", ""),
+          str(list(sections)))
+    tools_added = system_starts[0]["message"].get("toolsAdded", []) if system_starts else []
+    read_tool = next((t for t in tools_added if t.get("name") == "read"), {})
+    check("json tool metadata aligned", [t.get("name") for t in tools_added] == ["read", "bash", "edit", "write"] and
+          read_tool.get("constrainedSampling", {}).get("strict") == "prefer" and
+          "Read the contents of a file." in read_tool.get("description", ""), str(tools_added[:1]))
+    check("json bash tool updates", any(e.get("type") == "tool_execution_update" and e.get("toolName") == "bash" for e in events), str(types))
+    tool_ends = [e for e in events if e.get("type") == "tool_execution_end" and e.get("toolName") == "bash"]
+    check("json tool structured content", tool_ends and "structuredContent" in tool_ends[-1].get("result", {}), str(tool_ends[-1:]))
 
     # Anthropic model with base URL override via models.json
     models = {"providers": {"myanth": {"baseUrl": f"http://127.0.0.1:{port}", "api": "anthropic-messages", "apiKey": "k",
@@ -228,6 +241,11 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     check("rpc stats tokens", stats.get("totalMessages") == 1 and stats.get("contextUsage", {}).get("tokens") == expected_tokens, str(stats))
     check("rpc commands", responses.get("7", {}).get("success") is True, str(responses.get("7")))
     check("rpc state message count", responses.get("8", {}).get("data", {}).get("messageCount") == 1, str(responses.get("8")))
+    rpc_commands = responses.get("7", {}).get("data", {}).get("commands", [])
+    mcp_cmd = next((c for c in rpc_commands if c.get("name") == "mcp"), {})
+    check("rpc command metadata", mcp_cmd.get("source") == "extension" and
+          mcp_cmd.get("sourceInfo", {}).get("path") == "builtin:mcp" and
+          mcp_cmd.get("sourceInfo", {}).get("source") == "builtin", str(rpc_commands[:2]))
     check("rpc parse error", any(r.get("command") == "parse" and r.get("success") is False for r in records), str(records[-1] if records else ""))
 
     result = run(["--mode", "rpc", "--no-session", "--provider", "myapi", "--model", "mymodel"], env,

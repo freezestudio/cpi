@@ -56,6 +56,7 @@ typedef struct pi_ca_tool_def {
     const char *parameters_json;
     pi_ca_tool_run_fn run;
     bool builtin_extension;
+    bool constrained_sampling;
 } pi_ca_tool_def_t;
 
 typedef struct pi_ca_tool_selection {
@@ -91,6 +92,9 @@ typedef struct pi_ca_skill {
     char *description;
     char *file_path;
     char *base_dir;
+    char *source;
+    char *scope;
+    char *source_base_dir;
     char *body;
     bool disable_model_invocation;
 } pi_ca_skill_t;
@@ -101,6 +105,9 @@ typedef struct pi_ca_prompt_template {
     char *argument_hint;
     char *content;
     char *file_path;
+    char *source;
+    char *scope;
+    char *source_base_dir;
 } pi_ca_prompt_template_t;
 
 typedef struct pi_ca_resources {
@@ -362,6 +369,7 @@ typedef struct pi_ca_runtime {
     bool rpc_worker_active;
     bool rpc_worker_done;
     bool rpc_worker_go;
+    bool session_aborted;
 } pi_ca_runtime_t;
 
 void pi_ca_cli_options_init(pi_ca_cli_options_t *options);

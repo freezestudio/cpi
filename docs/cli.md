@@ -79,7 +79,10 @@ URL of a selected model.
 Constraints match Pi: `--fork` cannot be combined with `--session`,
 `--continue`, `--resume`, or `--no-session`; `--session-id` cannot be combined
 with `--session`, `--continue`, or `--resume`. An explicit `--session` takes
-precedence over continuation and resume flags.
+precedence over continuation and resume flags. When `--session <id>` resolves
+to a session from a different project, the prompt reports the stored project
+directory and asks whether to fork it into the current directory; declining
+prints `Aborted.` and exits successfully.
 
 Session files are append-only JSONL v3 files stored by default at
 `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl`. They

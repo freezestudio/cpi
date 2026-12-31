@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -239,13 +240,32 @@ static const char *runtime_mcp_tool_exposure(const pi_ca_mcp_connection_t *conn,
     return "codemode";
 }
 
+static const pi_json *runtime_mcp_find_tool(const pi_ca_mcp_connection_t *conn, const char *tool_name) {
+    if (conn == NULL || tool_name == NULL || conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) return NULL;
+    for (size_t i = 0; i < conn->tools->u.array.count; ++i) {
+        const pi_json *tool = conn->tools->u.array.items[i];
+        if (tool != NULL && strcmp(pi_json_value_string(tool, "name", ""), tool_name) == 0) return tool;
+    }
+    return NULL;
+}
+
+static const char *runtime_mcp_effective_exposure(const pi_ca_mcp_connection_t *conn, const char *tool_name) {
+    const char *exposure = runtime_mcp_tool_exposure(conn, tool_name);
+    if (strcmp(exposure, "direct") == 0) {
+        const pi_json *tool = runtime_mcp_find_tool(conn, tool_name);
+        const pi_json *schema = tool != NULL ? pi_json_object_get(tool, "inputSchema") : NULL;
+        if (!pi_mcp_input_schema_declarable(schema)) return "codemode";
+    }
+    return exposure;
+}
+
 static bool runtime_mcp_has_exposure(const pi_ca_runtime_t *runtime, const char *exposure) {
     for (size_t i = 0; i < runtime->mcp_count; ++i) {
         const pi_ca_mcp_connection_t *conn = &runtime->mcp[i];
         if (conn->tools == NULL || conn->tools->type != PI_JSON_ARRAY) continue;
         for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
             const char *name = pi_json_value_string(conn->tools->u.array.items[j], "name", "");
-            if (strcmp(runtime_mcp_tool_exposure(conn, name), exposure) == 0) return true;
+            if (strcmp(runtime_mcp_effective_exposure(conn, name), exposure) == 0) return true;
         }
     }
     return false;
@@ -480,13 +500,14 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
         for (size_t j = 0; j < conn->tools->u.array.count; ++j) {
             const pi_json *tool = conn->tools->u.array.items[j];
             const char *tool_name = pi_json_value_string(tool, "name", "");
-            const char *exposure = runtime_mcp_tool_exposure(conn, tool_name);
+            const char *exposure = runtime_mcp_effective_exposure(conn, tool_name);
             if (strcmp(exposure, "direct") != 0) continue;
             char *full = pi_mcp_tool_full_name(conn->name, tool_name);
             if (!mcp_tool_selected(runtime->options, full)) { free(full); continue; }
             const char *description = pi_json_value_string(tool, "description", "");
-            pi_json *schema = pi_json_object_get(tool, "inputSchema");
-            pi_agent_set_tool(runtime->agent, full, description, schema != NULL ? schema : NULL);
+            pi_json *schema = pi_mcp_normalize_input_schema(pi_json_object_get(tool, "inputSchema"));
+            pi_agent_set_tool(runtime->agent, full, description, schema);
+            pi_json_free(schema);
             free(full);
         }
     }
@@ -503,8 +524,9 @@ static void runtime_configure_tools(pi_ca_runtime_t *runtime) {
         }
         const pi_json *mcp_tool = runtime_find_mcp_tool(runtime, loaded_name);
         if (mcp_tool != NULL) {
-            pi_agent_set_tool(runtime->agent, loaded_name, pi_json_value_string(mcp_tool, "description", ""),
-                              pi_json_object_get(mcp_tool, "inputSchema"));
+            pi_json *schema = pi_mcp_normalize_input_schema(pi_json_object_get(mcp_tool, "inputSchema"));
+            pi_agent_set_tool(runtime->agent, loaded_name, pi_json_value_string(mcp_tool, "description", ""), schema);
+            pi_json_free(schema);
         }
     }
     if (runtime_mcp_resource_tools_enabled(runtime)) {
@@ -769,15 +791,15 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
         for (size_t ti = 0; ti < conn->tools->u.array.count; ++ti) {
             const pi_json *tool = conn->tools->u.array.items[ti];
             const char *mcp_tool_name = pi_json_value_string(tool, "name", "");
-            const char *exposure = runtime_mcp_tool_exposure(conn, mcp_tool_name);
+            const char *exposure = runtime_mcp_effective_exposure(conn, mcp_tool_name);
             if (strcmp(exposure, "hidden") == 0) continue;
             char *full = pi_mcp_tool_full_name(conn->name, mcp_tool_name);
             if (!mcp_tool_selected(runtime->options, full)) { free(full); continue; }
             pi_json *entry = pi_json_new_object();
             pi_json_object_set_cstr(entry, "name", full);
             pi_json_object_set(entry, "description", pi_json_new_cstr(pi_json_value_string(tool, "description", "")));
-            pi_json *schema = pi_json_object_get(tool, "inputSchema");
-            pi_json_object_set(entry, "parameters", schema != NULL ? pi_json_copy(schema) : pi_json_new_object());
+            pi_json *schema = pi_mcp_normalize_input_schema(pi_json_object_get(tool, "inputSchema"));
+            pi_json_object_set(entry, "parameters", schema);
             pi_json_array_push(all_tools, entry);
             free(full);
         }
@@ -816,7 +838,8 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
             for (size_t ti = 0; ti < conn->tools->u.array.count; ++ti) {
                 const pi_json *tool = conn->tools->u.array.items[ti];
                 const char *mcp_tool_name = pi_json_value_string(tool, "name", "");
-                if (strcmp(runtime_mcp_tool_exposure(conn, mcp_tool_name), "deferred") != 0) continue;
+                if (strcmp(runtime_mcp_effective_exposure(conn, mcp_tool_name), "deferred") != 0) continue;
+                if (!pi_mcp_input_schema_declarable(pi_json_object_get(tool, "inputSchema"))) continue;
                 char *full = pi_mcp_tool_full_name(conn->name, mcp_tool_name);
                 if (!mcp_tool_selected(runtime->options, full) || pi_strlist_contains(&runtime->loaded_tools, full)) {
                     free(full);
@@ -830,8 +853,9 @@ static int runtime_tool_callback(const char *tool_name, const pi_json *args,
                 free(lower_h);
                 if (!match) { free(full); continue; }
                 pi_strlist_push(&runtime->loaded_tools, full);
-                pi_json *params = pi_json_object_get(tool, "inputSchema");
+                pi_json *params = pi_mcp_normalize_input_schema(pi_json_object_get(tool, "inputSchema"));
                 if (runtime->agent != NULL) pi_agent_set_tool(runtime->agent, full, description, params);
+                pi_json_free(params);
                 if (mcp_matches.len > 0) pi_buf_append_char(&mcp_matches, '\n');
                 pi_buf_appendf(&mcp_matches, "- %s: %s", full, description);
                 changed = true;
@@ -1115,8 +1139,52 @@ static char *select_initial_session_path(pi_ca_runtime_t *runtime, char **error)
             runtime->session = pi_ca_session_new(&sopts);
             return path;
         }
-        path = pi_ca_session_find_path(runtime->cwd, runtime->agent_dir, options->session_dir, arg, error);
-        if (path == NULL) return NULL;
+        char *local_dir = options->session_dir != NULL && options->session_dir[0] != '\0'
+            ? pi_strdup(options->session_dir)
+            : pi_ca_default_session_dir(runtime->cwd, runtime->agent_dir);
+        char *local_error = NULL;
+        path = pi_ca_session_find_path(runtime->cwd, runtime->agent_dir, local_dir, arg, &local_error);
+        free(local_error);
+        free(local_dir);
+        if (path == NULL) {
+            char *global_path = pi_ca_session_find_path(runtime->cwd, runtime->agent_dir, options->session_dir, arg, error);
+            if (global_path == NULL) return NULL;
+            bool custom_dir = options->session_dir != NULL && options->session_dir[0] != '\0';
+            if (!custom_dir) {
+                pi_ca_session_t *original = pi_ca_session_load(global_path, NULL);
+                const char *original_cwd = original != NULL ? pi_ca_session_cwd(original) : "";
+                printf("Session found in different project: %s\n", original_cwd);
+                fflush(stdout);
+                printf("Fork this session into current directory? [y/N] ");
+                fflush(stdout);
+                char answer[128];
+                if (fgets(answer, sizeof(answer), stdin) == NULL) answer[0] = '\0';
+                char *trimmed_answer = pi_str_trim(answer);
+                bool yes = strcasecmp(trimmed_answer, "y") == 0 || strcasecmp(trimmed_answer, "yes") == 0;
+                if (!yes) {
+                    printf("Aborted.\n");
+                    fflush(stdout);
+                    pi_ca_session_free(original);
+                    free(global_path);
+                    runtime->session_aborted = true;
+                    if (error != NULL) *error = pi_strdup("Aborted.");
+                    return NULL;
+                }
+                if (original == NULL) {
+                    if (error != NULL) *error = pi_asprintf("Invalid session file: %s", global_path);
+                    free(global_path);
+                    return NULL;
+                }
+                pi_ca_session_t *forked = pi_ca_session_fork(original, runtime->cwd, runtime->session_dir,
+                                                             runtime->agent_dir, NULL, options->name, error);
+                pi_ca_session_free(original);
+                free(global_path);
+                if (forked == NULL) return NULL;
+                runtime->session = forked;
+                return pi_strdup(pi_ca_session_path(forked));
+            }
+            path = global_path;
+        }
         runtime->session = pi_ca_session_load(path, options->cwd);
         if (runtime->session == NULL) {
             if (error != NULL) *error = pi_asprintf("Invalid session file: %s", path);
@@ -2523,9 +2591,12 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 pi_json_object_set_cstr(entry, "source", "prompt");
                 pi_json *info = pi_json_new_object();
                 pi_json_object_set_cstr(info, "path", tpl->file_path);
-                pi_json_object_set_cstr(info, "source", "local");
-                pi_json_object_set_cstr(info, "scope", "project");
+                pi_json_object_set_cstr(info, "source", tpl->source != NULL ? tpl->source : "local");
+                pi_json_object_set_cstr(info, "scope", tpl->scope != NULL ? tpl->scope : "temporary");
                 pi_json_object_set_cstr(info, "origin", "top-level");
+                if (tpl->source_base_dir != NULL && tpl->source_base_dir[0] != '\0') {
+                    pi_json_object_set_cstr(info, "baseDir", tpl->source_base_dir);
+                }
                 pi_json_object_set(entry, "sourceInfo", info);
                 pi_json_array_push(commands, entry);
             }
@@ -2539,9 +2610,12 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                 pi_json_object_set_cstr(entry, "source", "skill");
                 pi_json *info = pi_json_new_object();
                 pi_json_object_set_cstr(info, "path", skill->file_path);
-                pi_json_object_set_cstr(info, "source", "local");
-                pi_json_object_set_cstr(info, "scope", "project");
+                pi_json_object_set_cstr(info, "source", skill->source != NULL ? skill->source : "local");
+                pi_json_object_set_cstr(info, "scope", skill->scope != NULL ? skill->scope : "temporary");
                 pi_json_object_set_cstr(info, "origin", "top-level");
+                if (skill->source_base_dir != NULL && skill->source_base_dir[0] != '\0') {
+                    pi_json_object_set_cstr(info, "baseDir", skill->source_base_dir);
+                }
                 pi_json_object_set(entry, "sourceInfo", info);
                 pi_json_array_push(commands, entry);
             }

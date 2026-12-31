@@ -974,7 +974,7 @@ char *pi_ca_session_find_path(const char *cwd, const char *agent_dir, const char
             return candidate;
         }
         free(candidate);
-        if (error != NULL) *error = pi_asprintf("Session not found: %s", id);
+        if (error != NULL) *error = pi_asprintf("No session found matching '%s'", id);
     }
     free(default_dir);
     return found;

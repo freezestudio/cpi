@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#include <math.h>
 
 const char *pi_key_name(pi_key_type_t type) {
     switch (type) {
@@ -516,22 +517,59 @@ int pi_screen_flush(pi_screen_t *screen) {
     return 0;
 }
 
+static int rgb_to_256(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    if (r == g && g == b) {
+        if (r < 8) return 16;
+        if (r > 248) return 231;
+        return 232 + (int)((r - 8) / 10);
+    }
+    int ri = (int)(r * 5 / 255);
+    int gi = (int)(g * 5 / 255);
+    int bi = (int)(b * 5 / 255);
+    return 16 + 36 * ri + 6 * gi + bi;
+}
+
 static int parse_color_value(const char *text, int fallback) {
     if (text == NULL || text[0] == '\0') return fallback;
     if (text[0] == '#') {
-        unsigned rgb = (unsigned)strtoul(text + 1, NULL, 16);
-        unsigned r = (rgb >> 16) & 0xFF;
-        unsigned g = (rgb >> 8) & 0xFF;
-        unsigned b = rgb & 0xFF;
-        if (r == g && g == b) {
-            if (r < 8) return 16;
-            if (r > 248) return 231;
-            return 232 + (int)((r - 8) / 10);
+        size_t len = strlen(text + 1);
+        if (len == 3) {
+            char expanded[7] = {text[1], text[1], text[2], text[2], text[3], text[3], '\0'};
+            unsigned rgb = (unsigned)strtoul(expanded, NULL, 16);
+            return rgb_to_256((int)((rgb >> 16) & 0xFF), (int)((rgb >> 8) & 0xFF), (int)(rgb & 0xFF));
         }
-        int ri = (int)(r * 5 / 255);
-        int gi = (int)(g * 5 / 255);
-        int bi = (int)(b * 5 / 255);
-        return 16 + 36 * ri + 6 * gi + bi;
+        unsigned rgb = (unsigned)strtoul(text + 1, NULL, 16);
+        return rgb_to_256((int)((rgb >> 16) & 0xFF), (int)((rgb >> 8) & 0xFF), (int)(rgb & 0xFF));
+    }
+    double h = 0, s = 0, l = 0;
+    if (pi_str_startswith(text, "okhsl(") || pi_str_startswith(text, "oklch(") || pi_str_startswith(text, "hsl(")) {
+        /* Normalize the common functional forms to HSL degrees and percentages. */
+        const char *p = strchr(text, '(');
+        char tmp[128];
+        snprintf(tmp, sizeof(tmp), "%s", p + 1);
+        for (char *q = tmp; *q != '\0'; ++q) if (*q == '%' || *q == ',' || *q == ')') *q = ' ';
+        h = s = l = 0;
+        sscanf(tmp, "%lf %lf %lf", &h, &s, &l);
+        if (s > 1.0) s /= 100.0;
+        if (l > 1.0) l /= 100.0;
+        double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
+        double hp = fmod(h < 0 ? h + 360.0 : h, 360.0) / 60.0;
+        double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+        double r1 = 0, g1 = 0, b1 = 0;
+        if (hp < 1) { r1 = c; g1 = x; }
+        else if (hp < 2) { r1 = x; g1 = c; }
+        else if (hp < 3) { g1 = c; b1 = x; }
+        else if (hp < 4) { g1 = x; b1 = c; }
+        else if (hp < 5) { r1 = x; b1 = c; }
+        else { r1 = c; b1 = x; }
+        double m = l - c / 2.0;
+        return rgb_to_256((int)((r1 + m) * 255.0), (int)((g1 + m) * 255.0), (int)((b1 + m) * 255.0));
     }
     if (strcmp(text, "black") == 0) return 0;
     if (strcmp(text, "red") == 0) return 1;
@@ -542,7 +580,22 @@ static int parse_color_value(const char *text, int fallback) {
     if (strcmp(text, "cyan") == 0) return 6;
     if (strcmp(text, "white") == 0) return 7;
     if (strcmp(text, "gray") == 0 || strcmp(text, "grey") == 0) return 244;
-    return atoi(text);
+    if (strcmp(text, "orange") == 0) return 208;
+    if (strcmp(text, "purple") == 0) return 141;
+    char *endp = NULL;
+    long value = strtol(text, &endp, 10);
+    if (endp != NULL && *endp == '\0' && endp != text) return (int)value;
+    return fallback;
+}
+
+static int resolve_theme_color(const char *text, const pi_json *vars, int fallback, int depth) {
+    if (text == NULL || text[0] == '\0') return fallback;
+    if (vars != NULL && vars->type == PI_JSON_OBJECT && depth < 8 && !pi_str_startswith(text, "#") &&
+        !pi_str_startswith(text, "okhsl(") && !pi_str_startswith(text, "oklch(") && !pi_str_startswith(text, "hsl(")) {
+        const char *value = pi_json_value_string(vars, text, NULL);
+        if (value != NULL) return resolve_theme_color(value, vars, fallback, depth + 1);
+    }
+    return parse_color_value(text, fallback);
 }
 
 void pi_theme_default(pi_theme_t *theme, bool dark) {
@@ -563,6 +616,25 @@ void pi_theme_default(pi_theme_t *theme, bool dark) {
         theme->code_bg = 236;
         theme->user_fg = 117;
         theme->assistant_fg = 252;
+        theme->md_heading = 222;
+        theme->md_link = 75;
+        theme->md_link_url = 245;
+        theme->md_code = 141;
+        theme->md_code_block = 114;
+        theme->md_code_block_border = 245;
+        theme->md_quote = 245;
+        theme->md_quote_border = 245;
+        theme->md_hr = 245;
+        theme->md_list_bullet = 141;
+        theme->syntax_comment = 245;
+        theme->syntax_keyword = 75;
+        theme->syntax_function = 222;
+        theme->syntax_variable = 74;
+        theme->syntax_string = 185;
+        theme->syntax_number = 114;
+        theme->syntax_type = 141;
+        theme->syntax_operator = 245;
+        theme->syntax_punctuation = 245;
     } else {
         theme->accent_fg = 166;
         theme->accent_bg = 254;
@@ -577,6 +649,25 @@ void pi_theme_default(pi_theme_t *theme, bool dark) {
         theme->code_bg = 254;
         theme->user_fg = 25;
         theme->assistant_fg = 235;
+        theme->md_heading = 136;
+        theme->md_link = 25;
+        theme->md_link_url = 244;
+        theme->md_code = 91;
+        theme->md_code_block = 28;
+        theme->md_code_block_border = 250;
+        theme->md_quote = 244;
+        theme->md_quote_border = 250;
+        theme->md_hr = 250;
+        theme->md_list_bullet = 91;
+        theme->syntax_comment = 244;
+        theme->syntax_keyword = 25;
+        theme->syntax_function = 136;
+        theme->syntax_variable = 31;
+        theme->syntax_string = 130;
+        theme->syntax_number = 28;
+        theme->syntax_type = 91;
+        theme->syntax_operator = 244;
+        theme->syntax_punctuation = 244;
     }
 }
 
@@ -589,8 +680,12 @@ int pi_theme_load(pi_theme_t *theme, const char *path) {
     if (json == NULL) return -1;
     const char *name = pi_json_value_string(json, "name", theme->name);
     snprintf(theme->name, sizeof(theme->name), "%s", name);
+    const char *appearance = pi_json_value_string(json, "appearance", NULL);
+    if (appearance != NULL && strcmp(appearance, "light") == 0) pi_theme_default(theme, false);
+    snprintf(theme->name, sizeof(theme->name), "%s", name);
+    pi_json *vars = pi_json_object_get(json, "vars");
     pi_json *colors = pi_json_object_get(json, "colors");
-    if (colors == NULL) colors = pi_json_object_get(json, "vars");
+    if (colors == NULL) colors = vars;
     if (colors != NULL && colors->type == PI_JSON_OBJECT) {
         struct { const char *key; int *target; } map[] = {
             {"accent", &theme->accent_fg},
@@ -601,17 +696,44 @@ int pi_theme_load(pi_theme_t *theme, const char *path) {
             {"success", &theme->success_fg},
             {"warning", &theme->warning_fg},
             {"border", &theme->border_fg},
+            {"borderMuted", &theme->border_fg},
             {"background", &theme->background},
             {"code", &theme->code_fg},
+            {"mdCode", &theme->code_fg},
             {"userMessage", &theme->user_fg},
+            {"userMessageText", &theme->user_fg},
+            {"userMessageBg", &theme->accent_bg},
             {"assistantMessage", &theme->assistant_fg},
+            {"mdHeading", &theme->md_heading},
+            {"mdLink", &theme->md_link},
+            {"mdLinkUrl", &theme->md_link_url},
+            {"mdCodeBlock", &theme->md_code_block},
+            {"mdCodeBlockBorder", &theme->md_code_block_border},
+            {"mdQuote", &theme->md_quote},
+            {"mdQuoteBorder", &theme->md_quote_border},
+            {"mdHr", &theme->md_hr},
+            {"mdListBullet", &theme->md_list_bullet},
+            {"syntaxComment", &theme->syntax_comment},
+            {"syntaxKeyword", &theme->syntax_keyword},
+            {"syntaxFunction", &theme->syntax_function},
+            {"syntaxVariable", &theme->syntax_variable},
+            {"syntaxString", &theme->syntax_string},
+            {"syntaxNumber", &theme->syntax_number},
+            {"syntaxType", &theme->syntax_type},
+            {"syntaxOperator", &theme->syntax_operator},
+            {"syntaxPunctuation", &theme->syntax_punctuation},
             {NULL, NULL}
         };
         for (size_t i = 0; map[i].key != NULL; ++i) {
             pi_json *value = pi_json_object_get(colors, map[i].key);
             if (value == NULL) continue;
-            if (value->type == PI_JSON_STRING) *map[i].target = parse_color_value(value->u.string.ptr, *map[i].target);
+            if (value->type == PI_JSON_STRING) *map[i].target = resolve_theme_color(value->u.string.ptr, vars, *map[i].target, 0);
             else if (value->type == PI_JSON_INT || value->type == PI_JSON_UINT) *map[i].target = (int)pi_json_value_int(colors, map[i].key, *map[i].target);
+        }
+        pi_json *md_code = pi_json_object_get(colors, "mdCode");
+        if (md_code != NULL) {
+            if (md_code->type == PI_JSON_STRING) theme->md_code = resolve_theme_color(md_code->u.string.ptr, vars, theme->md_code, 0);
+            else if (md_code->type == PI_JSON_INT || md_code->type == PI_JSON_UINT) theme->md_code = (int)pi_json_value_int(colors, "mdCode", theme->md_code);
         }
     }
     pi_json_free(json);
@@ -627,6 +749,7 @@ char *pi_style_wrap(const char *text, const pi_theme_t *theme, int fg, int bg, i
     if (attrs & 1) { pi_buf_append(&buf, "1"); first = false; }
     if (attrs & 2) { if (!first) pi_buf_append_char(&buf, ';'); pi_buf_append(&buf, "3"); first = false; }
     if (attrs & 4) { if (!first) pi_buf_append_char(&buf, ';'); pi_buf_append(&buf, "4"); first = false; }
+    if (attrs & 8) { if (!first) pi_buf_append_char(&buf, ';'); pi_buf_append(&buf, "9"); first = false; }
     if (fg >= 0) {
         if (!first) pi_buf_append_char(&buf, ';');
         pi_buf_appendf(&buf, "38;5;%d", fg);
@@ -644,64 +767,602 @@ char *pi_style_wrap(const char *text, const pi_theme_t *theme, int fg, int bg, i
     return pi_buf_steal(&buf);
 }
 
-static void markdown_inline(pi_buf_t *out, const char *text, const pi_theme_t *theme) {
-    size_t len = strlen(text);
+static void append_styled_range(pi_buf_t *out, const char *text, size_t len,
+                               const pi_theme_t *theme, int fg, int attrs) {
+    if (len == 0) return;
+    if (fg < 0 && attrs == 0) {
+        pi_buf_append_n(out, text, len);
+        return;
+    }
+    char *tmp = pi_strndup(text, len);
+    char *styled = pi_style_wrap(tmp, theme, fg, -1, attrs);
+    pi_buf_append(out, styled);
+    free(styled);
+    free(tmp);
+}
+
+static bool markdown_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static long find_sequence(const char *text, size_t len, size_t start, const char *seq) {
+    size_t sl = strlen(seq);
+    if (sl == 0 || start + sl > len) return -1;
+    for (size_t i = start; i + sl <= len; ++i) {
+        if (memcmp(text + i, seq, sl) == 0) return (long)i;
+    }
+    return -1;
+}
+
+static void inline_render_len(pi_buf_t *out, const char *text, size_t len,
+                              const pi_theme_t *theme, int base_fg, int base_attrs) {
     size_t i = 0;
     while (i < len) {
-        if (text[i] == '`') {
-            size_t j = i + 1;
-            while (j < len && text[j] != '`') j++;
-            if (j < len) {
-                char *code = pi_strndup(text + i + 1, j - i - 1);
-                char *styled = pi_style_wrap(code, theme, theme->code_fg, -1, 0);
-                pi_buf_append(out, styled);
-                free(styled);
-                free(code);
-                i = j + 1;
+        char c = text[i];
+        if (c == '\\' && i + 1 < len && !markdown_is_space(text[i + 1])) {
+            append_styled_range(out, text + i + 1, 1, theme, base_fg, base_attrs);
+            i += 2;
+            continue;
+        }
+        if (c == '`') {
+            size_t run = 1;
+            while (i + run < len && text[i + run] == '`') run++;
+            char delim[16];
+            if (run > sizeof(delim) - 1) run = sizeof(delim) - 1;
+            memset(delim, '`', run);
+            delim[run] = '\0';
+            long close = find_sequence(text, len, i + run, delim);
+            if (close >= 0) {
+                size_t start = i + run;
+                size_t end = (size_t)close;
+                append_styled_range(out, text + start, end - start, theme, theme->md_code, 0);
+                i = end + run;
                 continue;
             }
         }
-        if (text[i] == '*' && i + 1 < len && text[i + 1] == '*') {
-            size_t j = i + 2;
-            while (j + 1 < len && !(text[j] == '*' && text[j + 1] == '*')) j++;
-            if (j + 1 < len) {
-                char *bold = pi_strndup(text + i + 2, j - i - 2);
-                char *styled = pi_style_wrap(bold, theme, theme->text_fg, -1, 1);
-                pi_buf_append(out, styled);
-                free(styled);
-                free(bold);
-                i = j + 2;
-                continue;
-            }
-        }
-        if (text[i] == '[') {
-            const char *close = strchr(text + i, ']');
-            if (close != NULL && close[1] == '(') {
-                const char *end = strchr(close + 2, ')');
-                if (end != NULL) {
-                    char *label = pi_strndup(text + i + 1, (size_t)(close - text - i - 1));
-                    pi_buf_append(out, label);
-                    free(label);
-                    i = (size_t)(end - text) + 1;
+        if (c == '!' && i + 1 < len && text[i + 1] == '[') {
+            long close = find_sequence(text, len, i + 2, "]");
+            if (close >= 0 && (size_t)close + 1 < len && text[(size_t)close + 1] == '(') {
+                long endpar = find_sequence(text, len, (size_t)close + 2, ")");
+                if (endpar >= 0) {
+                    inline_render_len(out, text + i + 2, (size_t)close - (i + 2), theme, base_fg, base_attrs);
+                    i = (size_t)endpar + 1;
                     continue;
                 }
             }
         }
-        if (text[i] == '_' && i + 1 < len) {
-            size_t j = i + 1;
-            while (j < len && text[j] != '_') j++;
-            if (j < len && j > i + 1) {
-                char *ital = pi_strndup(text + i + 1, j - i - 1);
-                char *styled = pi_style_wrap(ital, theme, theme->text_fg, -1, 2);
-                pi_buf_append(out, styled);
-                free(styled);
-                free(ital);
-                i = j + 1;
+        if (c == '[') {
+            long close = find_sequence(text, len, i + 1, "]");
+            if (close >= 0 && (size_t)close + 1 < len && text[(size_t)close + 1] == '(') {
+                long endpar = find_sequence(text, len, (size_t)close + 2, ")");
+                if (endpar >= 0) {
+                    const char *label = text + i + 1;
+                    size_t label_len = (size_t)close - (i + 1);
+                    const char *url = text + (size_t)close + 2;
+                    size_t url_len = (size_t)endpar - ((size_t)close + 2);
+                    while (url_len > 0 && (url[0] == ' ' || url[0] == '\t')) { url++; url_len--; }
+                    inline_render_len(out, label, label_len, theme, theme->md_link, base_attrs | 4);
+                    bool same = url_len == label_len && memcmp(url, label, url_len) == 0;
+                    if (url_len > 0 && !same) {
+                        pi_buf_append_char(out, ' ');
+                        char *url_copy = pi_strndup(url, url_len);
+                        char *target2 = pi_asprintf("(%s)", url_copy);
+                        append_styled_range(out, target2, strlen(target2), theme, theme->md_link_url, 0);
+                        free(target2);
+                        free(url_copy);
+                    }
+                    i = (size_t)endpar + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == '<') {
+            long close = find_sequence(text, len, i + 1, ">");
+            if (close > (long)(i + 1)) {
+                const char *inner = text + i + 1;
+                size_t inner_len = (size_t)close - (i + 1);
+                bool looks_url = (inner_len >= 7 && strncmp(inner, "http://", 7) == 0) ||
+                                 (inner_len >= 8 && strncmp(inner, "https://", 8) == 0) ||
+                                 (inner_len >= 7 && strncmp(inner, "mailto:", 7) == 0);
+                if (looks_url) {
+                    append_styled_range(out, inner, inner_len, theme, theme->md_link, base_attrs | 4);
+                    i = (size_t)close + 1;
+                    continue;
+                }
+            }
+            if (len > i + 3 && strncmp(text + i, "<!--", 4) == 0) {
+                long comment_close = find_sequence(text, len, i + 4, "-->");
+                if (comment_close >= 0) { i = (size_t)comment_close + 3; continue; }
+            }
+        }
+        if ((c == '*' || c == '_' || c == '~') && i + 1 < len) {
+            bool double_mark = text[i + 1] == c;
+            if (double_mark) {
+                char delim[3] = {c, c, '\0'};
+                long close = find_sequence(text, len, i + 2, delim);
+                if (close > (long)(i + 2)) {
+                    if (c == '~') {
+                        inline_render_len(out, text + i + 2, (size_t)close - (i + 2), theme, base_fg, base_attrs | 8);
+                    } else {
+                        inline_render_len(out, text + i + 2, (size_t)close - (i + 2), theme, base_fg, base_attrs | 1);
+                    }
+                    i = (size_t)close + 2;
+                    continue;
+                }
+            } else if (c != '~') {
+                if (c == '_' && i > 0 && !markdown_is_space(text[i - 1]) && text[i - 1] != '(') {
+                    append_styled_range(out, text + i, 1, theme, base_fg, base_attrs);
+                    i++;
+                    continue;
+                }
+                char delim[2] = {c, '\0'};
+                long close = find_sequence(text, len, i + 1, delim);
+                if (close > (long)(i + 1)) {
+                    inline_render_len(out, text + i + 1, (size_t)close - (i + 1), theme, base_fg, base_attrs | 2);
+                    i = (size_t)close + 1;
+                    continue;
+                }
+            }
+        }
+        size_t start = i;
+        while (i < len) {
+            char ch = text[i];
+            if (ch == '\\' || ch == '`' || ch == '[' || ch == '!' || ch == '<' || ch == '*' || ch == '_' || ch == '~') break;
+            i++;
+        }
+        if (i == start) {
+            append_styled_range(out, text + i, 1, theme, base_fg, base_attrs);
+            i++;
+        } else if (base_fg >= 0 || base_attrs != 0) {
+            append_styled_range(out, text + start, i - start, theme, base_fg, base_attrs);
+        } else {
+            pi_buf_append_n(out, text + start, i - start);
+        }
+    }
+}
+
+static int visible_ansi_width(const char *text) {
+    int width = 0;
+    for (size_t i = 0; text != NULL && text[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == 0x1b) {
+            if (text[i + 1] == '[') {
+                size_t j = i + 2;
+                while (text[j] != '\0' && !(text[j] >= '@' && text[j] <= '~')) j++;
+                i = text[j] != '\0' ? j : j - 1;
+                continue;
+            }
+            if (text[i + 1] == ']') {
+                size_t j = i + 2;
+                while (text[j] != '\0' && text[j] != '\a' && !(text[j] == 0x1b && text[j + 1] == '\\')) j++;
+                if (text[j] == 0x1b && text[j + 1] == '\\') j++;
+                i = j;
                 continue;
             }
         }
-        pi_buf_append_char(out, text[i++]);
+        if ((c & 0xC0) != 0x80) width++;
     }
+    return width;
+}
+
+static void append_padding(pi_buf_t *out, int count) {
+    for (int i = 0; i < count; ++i) pi_buf_append_char(out, ' ');
+}
+
+static const char *SYNTAX_KEYWORDS =
+    "if else for while do switch case default break continue return yield try catch finally throw throws new delete "
+    "class struct enum union interface trait impl type typedef typename namespace using package import from export "
+    "public private protected static final const let var mut function func fn def lambda async await yield goto "
+    "this self super extends implements where as in of is not and or with assert pass raise except global nonlocal "
+    "volatile extern inline register sizeof alignof nullptr null nil none true false True False None NULL auto void "
+    "fn let match mod pub use crate unsafe trait dyn ref move loop select chan defer go range map make var const "
+    "fun val object override open internal sealed data companion init constructor destructor operator virtual friend "
+    "template concept requires noexcept decltype constexpr consteval mutable explicit friend export module include "
+    "define undef ifdef ifndef endif pragma error warning line";
+static const char *SYNTAX_TYPES =
+    "int char short long float double void bool boolean byte signed unsigned size_t ssize_t uint8_t uint16_t uint32_t "
+    "uint64_t int8_t int16_t int32_t int64_t string str list dict tuple set frozenset bytes bytearray number integer "
+    "any unknown never object Array Map Set Promise Record Partial Readonly Date Error RegExp Symbol BigInt usize "
+    "isize i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 real complex bool_ string_ vector pair unique_ptr shared_ptr "
+    "String Integer Boolean Float Double Object Character Numeric Exception RuntimeException List ArrayList HashMap";
+
+static bool syntax_word_in(const char *list, const char *start, size_t len) {
+    const char *p = list;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ') p++;
+        size_t wl = (size_t)(p - word);
+        if (wl == len && memcmp(word, start, len) == 0) return true;
+    }
+    return false;
+}
+
+static const char *syntax_lang_alias(const char *lang) {
+    if (lang == NULL) return NULL;
+    while (*lang == ' ') lang++;
+    if (*lang == '\0') return NULL;
+    if (pi_str_startswith(lang, "js") || pi_str_startswith(lang, "javascript")) return "javascript";
+    if (pi_str_startswith(lang, "ts") || pi_str_startswith(lang, "typescript")) return "typescript";
+    if (pi_str_startswith(lang, "py") || pi_str_startswith(lang, "python")) return "python";
+    if (pi_str_startswith(lang, "sh") || pi_str_startswith(lang, "bash") || pi_str_startswith(lang, "zsh") || pi_str_startswith(lang, "shell")) return "bash";
+    if (pi_str_startswith(lang, "c++") || pi_str_startswith(lang, "cpp") || pi_str_startswith(lang, "cc") || pi_str_startswith(lang, "cxx")) return "cpp";
+    if (pi_str_startswith(lang, "c#") || pi_str_startswith(lang, "csharp")) return "csharp";
+    if (strcmp(lang, "c") == 0 || pi_str_startswith(lang, "c ") || strcmp(lang, "h") == 0) return "c";
+    if (pi_str_startswith(lang, "json")) return "json";
+    if (pi_str_startswith(lang, "rust") || strcmp(lang, "rs") == 0) return "rust";
+    if (pi_str_startswith(lang, "go")) return "go";
+    if (pi_str_startswith(lang, "java")) return "java";
+    if (pi_str_startswith(lang, "kotlin") || strcmp(lang, "kt") == 0) return "kotlin";
+    if (pi_str_startswith(lang, "swift")) return "swift";
+    if (pi_str_startswith(lang, "ruby") || strcmp(lang, "rb") == 0) return "ruby";
+    if (pi_str_startswith(lang, "php")) return "php";
+    if (pi_str_startswith(lang, "perl")) return "perl";
+    if (pi_str_startswith(lang, "lua")) return "lua";
+    if (pi_str_startswith(lang, "scala")) return "scala";
+    if (pi_str_startswith(lang, "dart")) return "dart";
+    if (pi_str_startswith(lang, "groovy")) return "groovy";
+    if (pi_str_startswith(lang, "nix")) return "nix";
+    if (pi_str_startswith(lang, "sql")) return "sql";
+    if (pi_str_startswith(lang, "html") || pi_str_startswith(lang, "xml")) return "html";
+    if (pi_str_startswith(lang, "css")) return "css";
+    if (pi_str_startswith(lang, "yaml") || pi_str_startswith(lang, "yml")) return "yaml";
+    if (pi_str_startswith(lang, "toml")) return "toml";
+    if (pi_str_startswith(lang, "markdown") || strcmp(lang, "md") == 0) return "markdown";
+    if (pi_str_startswith(lang, "dockerfile")) return "dockerfile";
+    if (pi_str_startswith(lang, "makefile")) return "makefile";
+    if (pi_str_startswith(lang, "cmake")) return "cmake";
+    if (pi_str_startswith(lang, "powershell") || strcmp(lang, "ps1") == 0) return "powershell";
+    if (pi_str_startswith(lang, "haskell")) return "haskell";
+    if (pi_str_startswith(lang, "r")) return "r";
+    if (pi_str_startswith(lang, "clojure")) return "clojure";
+    if (pi_str_startswith(lang, "elixir")) return "elixir";
+    if (pi_str_startswith(lang, "erlang")) return "erlang";
+    if (pi_str_startswith(lang, "ocaml")) return "ocaml";
+    if (pi_str_startswith(lang, "graphql")) return "graphql";
+    if (pi_str_startswith(lang, "protobuf") || strcmp(lang, "proto") == 0) return "protobuf";
+    if (pi_str_startswith(lang, "hcl") || strcmp(lang, "tf") == 0) return "hcl";
+    if (pi_str_startswith(lang, "vim")) return "vim";
+    return NULL;
+}
+
+static bool syntax_hash_comment_lang(const char *lang) {
+    const char *langs[] = {"python","bash","ruby","perl","yaml","toml","nix","powershell","r","elixir","dockerfile","makefile","cmake","graphql","hcl",NULL};
+    for (size_t i = 0; langs[i] != NULL; ++i) if (strcmp(lang, langs[i]) == 0) return true;
+    return false;
+}
+
+static bool syntax_slash_comment_lang(const char *lang) {
+    const char *langs[] = {"javascript","typescript","c","cpp","csharp","json","rust","go","java","kotlin","swift","php","scala","dart","groovy","proto","protobuf",NULL};
+    const char *l = strcmp(lang, "protobuf") == 0 ? "proto" : lang;
+    for (size_t i = 0; langs[i] != NULL; ++i) if (strcmp(l, langs[i]) == 0) return true;
+    return false;
+}
+
+char *pi_syntax_highlight(const char *code, const char *lang, const pi_theme_t *theme) {
+    pi_theme_t local;
+    if (theme == NULL) {
+        pi_theme_default(&local, true);
+        theme = &local;
+    }
+    if (code == NULL) return pi_strdup("");
+    const char *alias = syntax_lang_alias(lang);
+    if (alias == NULL) {
+        return pi_style_wrap(code, theme, theme->md_code_block, -1, 0);
+    }
+    bool hash_comment = syntax_hash_comment_lang(alias);
+    bool slash_comment = syntax_slash_comment_lang(alias);
+    pi_buf_t out;
+    pi_buf_init(&out);
+    size_t len = strlen(code);
+    size_t i = 0;
+    while (i < len) {
+        char c = code[i];
+        if (c == '\n') { pi_buf_append_char(&out, c); i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r') { pi_buf_append_char(&out, c); i++; continue; }
+        if ((slash_comment && c == '/' && i + 1 < len && code[i + 1] == '/') ||
+            (hash_comment && c == '#')) {
+            size_t start = i;
+            while (i < len && code[i] != '\n') i++;
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_comment, 0);
+            continue;
+        }
+        if (slash_comment && c == '/' && i + 1 < len && code[i + 1] == '*') {
+            size_t start = i;
+            i += 2;
+            while (i + 1 < len && !(code[i] == '*' && code[i + 1] == '/')) i++;
+            if (i + 1 < len) i += 2; else i = len;
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_comment, 0);
+            continue;
+        }
+        if (c == '<' && i + 3 < len && strncmp(code + i, "<!--", 4) == 0) {
+            size_t start = i;
+            i += 4;
+            while (i + 2 < len && strncmp(code + i, "-->", 3) != 0) i++;
+            if (i + 2 < len) i += 3; else i = len;
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_comment, 0);
+            continue;
+        }
+        if ((alias[0] == 'l' && (strcmp(alias, "lua") == 0 || strcmp(alias, "sql") == 0 || strcmp(alias, "haskell") == 0)) &&
+            c == '-' && i + 1 < len && code[i + 1] == '-') {
+            size_t start = i;
+            while (i < len && code[i] != '\n') i++;
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_comment, 0);
+            continue;
+        }
+        if (c == '"' || c == '\'' || (c == '`' && (strcmp(alias, "javascript") == 0 || strcmp(alias, "typescript") == 0 || strcmp(alias, "go") == 0))) {
+            char quote = c;
+            size_t start = i++;
+            if (quote == '"' && i + 1 < len && code[i] == '"' && (strcmp(alias, "python") == 0 || strcmp(alias, "kotlin") == 0 || strcmp(alias, "scala") == 0)) {
+                i++;
+                while (i + 1 < len && !(code[i] == '"' && code[i + 1] == '"')) {
+                    if (code[i] == '\\' && i + 1 < len) i++;
+                    i++;
+                }
+                if (i + 1 < len) i += 2;
+            } else {
+                while (i < len && code[i] != quote) {
+                    if (code[i] == '\\' && i + 1 < len) i++;
+                    i++;
+                }
+                if (i < len) i++;
+            }
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_string, 0);
+            continue;
+        }
+        if ((c >= '0' && c <= '9') || (c == '.' && i + 1 < len && code[i + 1] >= '0' && code[i + 1] <= '9')) {
+            size_t start = i;
+            if (c == '0' && i + 1 < len && (code[i + 1] == 'x' || code[i + 1] == 'X' || code[i + 1] == 'b' || code[i + 1] == 'B' || code[i + 1] == 'o' || code[i + 1] == 'O')) {
+                i += 2;
+                while (i < len && ((code[i] >= '0' && code[i] <= '9') || (code[i] >= 'a' && code[i] <= 'f') || (code[i] >= 'A' && code[i] <= 'F') || code[i] == '_')) i++;
+            } else {
+                while (i < len && ((code[i] >= '0' && code[i] <= '9') || code[i] == '.' || code[i] == '_')) i++;
+                if (i < len && (code[i] == 'e' || code[i] == 'E')) {
+                    i++;
+                    if (i < len && (code[i] == '+' || code[i] == '-')) i++;
+                    while (i < len && code[i] >= '0' && code[i] <= '9') i++;
+                }
+                if (i < len && (code[i] == 'u' || code[i] == 'U' || code[i] == 'l' || code[i] == 'L' || code[i] == 'f' || code[i] == 'F')) i++;
+            }
+            append_styled_range(&out, code + start, i - start, theme, theme->syntax_number, 0);
+            continue;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+            size_t start = i;
+            while (i < len && ((code[i] >= 'a' && code[i] <= 'z') || (code[i] >= 'A' && code[i] <= 'Z') || (code[i] >= '0' && code[i] <= '9') || code[i] == '_' || code[i] == '$')) i++;
+            size_t wl = i - start;
+            int fg = theme->text_fg;
+            if (syntax_word_in(SYNTAX_KEYWORDS, code + start, wl)) fg = theme->syntax_keyword;
+            else if (syntax_word_in(SYNTAX_TYPES, code + start, wl)) fg = theme->syntax_type;
+            else {
+                size_t j = i;
+                while (j < len && (code[j] == ' ' || code[j] == '\t')) j++;
+                if (j < len && code[j] == '(') fg = theme->syntax_function;
+                else if (code[start] >= 'A' && code[start] <= 'Z') fg = theme->syntax_type;
+                else {
+                    if (start > 0 && code[start - 1] == '@') fg = theme->syntax_variable;
+                }
+            }
+            append_styled_range(&out, code + start, wl, theme, fg, 0);
+            continue;
+        }
+        if (strchr("+-*/%=<>!&|^~?:", c) != NULL) {
+            append_styled_range(&out, code + i, 1, theme, theme->syntax_operator, 0);
+            i++;
+            continue;
+        }
+        if (strchr("(){}[];,." , c) != NULL) {
+            append_styled_range(&out, code + i, 1, theme, theme->syntax_punctuation, 0);
+            i++;
+            continue;
+        }
+        append_styled_range(&out, code + i, 1, theme, theme->text_fg, 0);
+        i++;
+    }
+    return pi_buf_steal(&out);
+}
+
+static void markdown_append_blank(pi_buf_t *out, bool *last_blank) {
+    if (!*last_blank) {
+        pi_buf_append_char(out, '\n');
+        *last_blank = true;
+    }
+}
+
+static void markdown_append_line(pi_buf_t *out, bool *last_blank) {
+    pi_buf_append_char(out, '\n');
+    *last_blank = false;
+}
+
+static bool md_line_blank(const char *line) {
+    while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+    return *line == '\0';
+}
+
+static bool md_list_marker(const char *line, size_t *indent_out, const char **content_out, char *marker_out, size_t marker_cap) {
+    size_t indent = 0;
+    while (line[indent] == ' ') indent++;
+    const char *p = line + indent;
+    if ((p[0] == '-' || p[0] == '*' || p[0] == '+') && (p[1] == ' ' || p[1] == '\t')) {
+        if (indent_out) *indent_out = indent;
+        if (content_out) *content_out = p + 2;
+        snprintf(marker_out, marker_cap, "%s ", (char[]){p[0], '\0'});
+        return true;
+    }
+    if (p[0] >= '0' && p[0] <= '9') {
+        const char *q = p;
+        while (*q >= '0' && *q <= '9') q++;
+        if ((*q == '.' || *q == ')') && (q[1] == ' ' || q[1] == '\t')) {
+            if (indent_out) *indent_out = indent;
+            if (content_out) *content_out = q + 2;
+            snprintf(marker_out, marker_cap, "%.*s ", (int)(q - p + 1), p);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool md_table_delimiter(const char *line) {
+    bool has_pipe = strchr(line, '|') != NULL;
+    bool has_dash = false;
+    for (const char *p = line; *p != '\0'; ++p) {
+        if (*p == '-') has_dash = true;
+        else if (*p != '|' && *p != ':' && *p != ' ' && *p != '\t' && *p != '\r') return false;
+    }
+    return has_dash && (has_pipe || strchr(line, '|') != NULL);
+}
+
+static int md_split_table_row(const char *line, char ***cells_out) {
+    const char *start = line;
+    const char *end = line + strlen(line);
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (start < end && *start == '|') start++;
+    if (end > start && end[-1] == '|') end--;
+    char **cells = NULL;
+    int count = 0;
+    const char *p = start;
+    for (;;) {
+        const char *sep = p;
+        while (sep < end && *sep != '|') sep++;
+        const char *cs = p;
+        const char *ce = sep;
+        while (cs < ce && (*cs == ' ' || *cs == '\t')) cs++;
+        while (ce > cs && (ce[-1] == ' ' || ce[-1] == '\t')) ce--;
+        cells = pi_realloc(cells, (size_t)(count + 1) * sizeof(char *));
+        cells[count++] = pi_strndup(cs, (size_t)(ce - cs));
+        if (sep >= end) break;
+        p = sep + 1;
+    }
+    *cells_out = cells;
+    return count;
+}
+
+static char *md_render_inline_alloc(const char *text, const pi_theme_t *theme, int base_fg, int base_attrs) {
+    pi_buf_t buf;
+    pi_buf_init(&buf);
+    inline_render_len(&buf, text, strlen(text), theme, base_fg, base_attrs);
+    return pi_buf_steal(&buf);
+}
+
+static void md_render_table(pi_buf_t *out, bool *last_blank, char **lines, size_t line_count, size_t start,
+                            const pi_theme_t *theme, int width) {
+    char **header = NULL;
+    int cols = md_split_table_row(lines[start], &header);
+    size_t row_start = start + 2;
+    size_t row_end = row_start;
+    while (row_end < line_count && strchr(lines[row_end], '|') != NULL && !md_line_blank(lines[row_end]) && !md_table_delimiter(lines[row_end])) row_end++;
+    int rows = (int)(row_end - row_start);
+    char ***rendered = pi_malloc((size_t)(rows + 1) * sizeof(char **));
+    int *counts = pi_malloc((size_t)(rows + 1) * sizeof(int));
+    for (int r = 0; r < rows + 1; ++r) rendered[r] = pi_malloc((size_t)cols * sizeof(char *));
+    for (int r = 0; r < rows + 1; ++r) {
+        char **cells = r == 0 ? header : NULL;
+        int n = r == 0 ? cols : md_split_table_row(lines[row_start + (size_t)r - 1], &cells);
+        counts[r] = n;
+        for (int c = 0; c < cols; ++c) {
+            const char *cell = c < n ? cells[c] : "";
+            rendered[r][c] = md_render_inline_alloc(cell, theme, -1, 0);
+        }
+        if (r > 0) {
+            for (int c = 0; c < n; ++c) free(cells[c]);
+            free(cells);
+        }
+    }
+    int *widths = pi_malloc((size_t)cols * sizeof(int));
+    for (int c = 0; c < cols; ++c) widths[c] = 1;
+    for (int r = 0; r < rows + 1; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            int w = visible_ansi_width(rendered[r][c]);
+            if (w > widths[c]) widths[c] = w;
+        }
+    }
+    int border_overhead = 3 * cols + 1;
+    int total = border_overhead;
+    for (int c = 0; c < cols; ++c) total += widths[c];
+    while (total > width) {
+        int widest = 0;
+        for (int c = 1; c < cols; ++c) if (widths[c] > widths[widest]) widest = c;
+        if (widths[widest] <= 1) break;
+        widths[widest]--;
+        total--;
+    }
+    pi_buf_t line;
+    pi_buf_init(&line);
+    pi_buf_append(&line, "┌─");
+    for (int c = 0; c < cols; ++c) {
+        for (int k = 0; k < widths[c]; ++k) pi_buf_append(&line, "─");
+        pi_buf_append(&line, c + 1 < cols ? "─┬─" : "─┐");
+    }
+    pi_buf_append(out, pi_buf_cstr(&line));
+    markdown_append_line(out, last_blank);
+    pi_buf_reset(&line);
+    for (int r = 0; r < rows + 1; ++r) {
+        pi_buf_reset(&line);
+        pi_buf_append(&line, "│ ");
+        for (int c = 0; c < cols; ++c) {
+            int w = visible_ansi_width(rendered[r][c]);
+            if (w > widths[c]) {
+                /* Truncate visible cells for narrow tables: keep whole rendered string when possible. */
+                pi_buf_append(&line, rendered[r][c]);
+            } else {
+                if (r == 0) {
+                    pi_buf_t padded;
+                    pi_buf_init(&padded);
+                    pi_buf_append(&padded, rendered[r][c]);
+                    append_padding(&padded, widths[c] - w);
+                    char *bold = pi_style_wrap(pi_buf_cstr(&padded), theme, -1, -1, 1);
+                    pi_buf_append(&line, bold);
+                    free(bold);
+                    pi_buf_free(&padded);
+                } else {
+                    pi_buf_append(&line, rendered[r][c]);
+                    append_padding(&line, widths[c] - w);
+                }
+            }
+            pi_buf_append(&line, c + 1 < cols ? " │ " : " │");
+        }
+        pi_buf_append(out, pi_buf_cstr(&line));
+        markdown_append_line(out, last_blank);
+        if (r == 0) {
+            pi_buf_reset(&line);
+            pi_buf_append(&line, "├─");
+            for (int c = 0; c < cols; ++c) {
+                for (int k = 0; k < widths[c]; ++k) pi_buf_append(&line, "─");
+                pi_buf_append(&line, c + 1 < cols ? "─┼─" : "─┤");
+            }
+            pi_buf_append(out, pi_buf_cstr(&line));
+            markdown_append_line(out, last_blank);
+        } else if (r < rows) {
+            pi_buf_reset(&line);
+            pi_buf_append(&line, "├─");
+            for (int c = 0; c < cols; ++c) {
+                for (int k = 0; k < widths[c]; ++k) pi_buf_append(&line, "─");
+                pi_buf_append(&line, c + 1 < cols ? "─┼─" : "─┤");
+            }
+            pi_buf_append(out, pi_buf_cstr(&line));
+            markdown_append_line(out, last_blank);
+        }
+    }
+    pi_buf_reset(&line);
+    pi_buf_append(&line, "└─");
+    for (int c = 0; c < cols; ++c) {
+        for (int k = 0; k < widths[c]; ++k) pi_buf_append(&line, "─");
+        pi_buf_append(&line, c + 1 < cols ? "─┴─" : "─┘");
+    }
+    pi_buf_append(out, pi_buf_cstr(&line));
+    markdown_append_line(out, last_blank);
+    pi_buf_free(&line);
+    for (int r = 0; r < rows + 1; ++r) {
+        for (int c = 0; c < cols; ++c) free(rendered[r][c]);
+        free(rendered[r]);
+    }
+    free(rendered);
+    free(counts);
+    for (int c = 0; c < cols; ++c) free(header[c]);
+    free(header);
+    free(widths);
+    if (row_end < line_count && !md_line_blank(lines[row_end])) markdown_append_blank(out, last_blank);
 }
 
 char *pi_markdown_render(const char *markdown, int width, const pi_theme_t *theme) {
@@ -714,113 +1375,208 @@ char *pi_markdown_render(const char *markdown, int width, const pi_theme_t *them
     }
     pi_buf_t out;
     pi_buf_init(&out);
-    bool in_code = false;
-    char code_lang[32] = "";
-    pi_buf_t code_buf;
-    pi_buf_init(&code_buf);
     pi_strlist_t lines = pi_str_split(markdown, "\n");
-    for (size_t li = 0; li < lines.count; ++li) {
+    bool last_blank = true;
+    size_t li = 0;
+    while (li < lines.count) {
         const char *line = lines.items[li];
-        if (pi_str_startswith(line, "```")) {
-            if (!in_code) {
-                in_code = true;
-                snprintf(code_lang, sizeof(code_lang), "%s", line + 3);
-                char *t = pi_str_trim(code_lang);
-                memmove(code_lang, t, strlen(t) + 1);
-                pi_buf_reset(&code_buf);
-            } else {
-                in_code = false;
-                char *highlighted = pi_syntax_highlight(pi_buf_cstr(&code_buf), code_lang, theme);
-                pi_buf_append(&out, highlighted);
-                free(highlighted);
+        if (md_line_blank(line)) {
+            markdown_append_blank(&out, &last_blank);
+            li++;
+            continue;
+        }
+        const char *trimmed = line;
+        while (*trimmed == ' ' || *trimmed == '\t') trimmed++;
+        if (pi_str_startswith(trimmed, "```") || pi_str_startswith(trimmed, "~~~")) {
+            char fence = trimmed[0];
+            size_t flen = 0;
+            while (trimmed[flen] == fence) flen++;
+            char lang[64];
+            snprintf(lang, sizeof(lang), "%s", trimmed + flen);
+            char *tl = pi_str_trim(lang);
+            memmove(lang, tl, strlen(tl) + 1);
+            size_t code_start = ++li;
+            while (li < lines.count) {
+                const char *cl = lines.items[li];
+                while (*cl == ' ') cl++;
+                size_t run = 0;
+                while (cl[run] == fence) run++;
+                const char *rest = cl + run;
+                while (*rest == ' ' || *rest == '\t' || *rest == '\r') rest++;
+                if (run >= flen && *rest == '\0') break;
+                li++;
             }
+            size_t code_end = li;
+            if (li < lines.count) li++;
+            pi_buf_t fence_line;
+            pi_buf_init(&fence_line);
+            pi_buf_appendf(&fence_line, "%s%s", flen >= 3 ? "```" : "~~~", lang);
+            append_styled_range(&out, pi_buf_cstr(&fence_line), fence_line.len, theme, theme->md_code_block_border, 0);
+            markdown_append_line(&out, &last_blank);
+            bool any_line = false;
+            for (size_t c = code_start; c < code_end; ++c) {
+                any_line = true;
+                pi_buf_append(&out, "  ");
+                if (syntax_lang_alias(lang) == NULL) {
+                    append_styled_range(&out, lines.items[c], strlen(lines.items[c]), theme, theme->md_code_block, 0);
+                } else {
+                    char *hl = pi_syntax_highlight(lines.items[c], lang, theme);
+                    pi_buf_append(&out, hl);
+                    free(hl);
+                }
+                markdown_append_line(&out, &last_blank);
+            }
+            if (!any_line) {
+                pi_buf_append(&out, "  ");
+                markdown_append_line(&out, &last_blank);
+            }
+            append_styled_range(&out, flen >= 3 ? "```" : "~~~", flen >= 3 ? 3 : 3, theme, theme->md_code_block_border, 0);
+            markdown_append_line(&out, &last_blank);
+            if (li < lines.count && !md_line_blank(lines.items[li])) markdown_append_blank(&out, &last_blank);
+            pi_buf_free(&fence_line);
             continue;
         }
-        if (in_code) {
-            pi_buf_append(&code_buf, line);
-            pi_buf_append_char(&code_buf, '\n');
-            continue;
-        }
-        if (line[0] == '#') {
+        if (trimmed[0] == '#') {
             size_t level = 0;
-            while (line[level] == '#') level++;
-            const char *text = line + level;
-            while (*text == ' ') text++;
-            char *styled = pi_style_wrap(text, theme, theme->accent_fg, -1, 1 | 4);
-            pi_buf_append(&out, styled);
-            pi_buf_append_char(&out, '\n');
-            free(styled);
-        } else if (pi_str_startswith(line, "- ") || pi_str_startswith(line, "* ")) {
-            pi_buf_append(&out, "  • ");
-            markdown_inline(&out, line + 2, theme);
-            pi_buf_append_char(&out, '\n');
-        } else if (line[0] == '>') {
-            const char *text = line + 1;
-            while (*text == ' ') text++;
-            pi_buf_append(&out, "  ");
-            char *styled = pi_style_wrap(text, theme, theme->muted_fg, -1, 2);
-            pi_buf_append(&out, styled);
-            pi_buf_append_char(&out, '\n');
-            free(styled);
-        } else if (strncmp(line, "---", 3) == 0) {
-            for (int i = 0; i < width && i < 80; ++i) pi_buf_append_char(&out, '-');
-            pi_buf_append_char(&out, '\n');
-        } else {
-            markdown_inline(&out, line, theme);
-            pi_buf_append_char(&out, '\n');
-        }
-    }
-    if (in_code) {
-        char *highlighted = pi_syntax_highlight(pi_buf_cstr(&code_buf), code_lang, theme);
-        pi_buf_append(&out, highlighted);
-        free(highlighted);
-    }
-    pi_buf_free(&code_buf);
-    pi_strlist_free(&lines);
-    return pi_buf_steal(&out);
-}
-
-char *pi_syntax_highlight(const char *code, const char *lang, const pi_theme_t *theme) {
-    (void)lang;
-    pi_theme_t local;
-    if (theme == NULL) {
-        pi_theme_default(&local, true);
-        theme = &local;
-    }
-    pi_buf_t out;
-    pi_buf_init(&out);
-    if (code == NULL) return pi_strdup("");
-    size_t len = strlen(code);
-    size_t i = 0;
-    while (i < len) {
-        if (code[i] == '/' && i + 1 < len && code[i + 1] == '/') {
-            size_t j = i;
-            while (j < len && code[j] != '\n') j++;
-            char *comment = pi_strndup(code + i, j - i);
-            char *styled = pi_style_wrap(comment, theme, theme->muted_fg, -1, 2);
-            pi_buf_append(&out, styled);
-            free(styled);
-            free(comment);
-            i = j;
-        } else if (code[i] == '"' || code[i] == '\'') {
-            char quote = code[i];
-            size_t j = i + 1;
-            while (j < len && code[j] != quote) {
-                if (code[j] == '\\' && j + 1 < len) j++;
-                j++;
+            while (trimmed[level] == '#') level++;
+            if (level >= 1 && level <= 6 && (trimmed[level] == ' ' || trimmed[level] == '\t' || trimmed[level] == '\0')) {
+                const char *text = trimmed + level;
+                while (*text == ' ' || *text == '\t') text++;
+                char *copy = pi_strdup(text);
+                size_t clen = strlen(copy);
+                while (clen > 0 && (copy[clen - 1] == '#' || copy[clen - 1] == ' ')) copy[--clen] = '\0';
+                int attrs = 1 | (level == 1 ? 4 : 0);
+                pi_buf_t hbuf;
+                pi_buf_init(&hbuf);
+                if (level >= 3) {
+                    char prefix[8];
+                    snprintf(prefix, sizeof(prefix), "%s ", level == 3 ? "###" : level == 4 ? "####" : level == 5 ? "#####" : "######");
+                    append_styled_range(&hbuf, prefix, strlen(prefix), theme, theme->md_heading, attrs);
+                }
+                pi_buf_t content;
+                pi_buf_init(&content);
+                inline_render_len(&content, copy, clen, theme, theme->md_heading, attrs);
+                pi_buf_append(&hbuf, pi_buf_cstr(&content));
+                pi_buf_free(&content);
+                pi_buf_append(&out, pi_buf_cstr(&hbuf));
+                pi_buf_free(&hbuf);
+                markdown_append_line(&out, &last_blank);
+                li++;
+                if (li < lines.count && !md_line_blank(lines.items[li])) markdown_append_blank(&out, &last_blank);
+                free(copy);
+                continue;
             }
-            if (j < len) j++;
-            char *str = pi_strndup(code + i, j - i);
-            char *styled = pi_style_wrap(str, theme, theme->success_fg, -1, 0);
-            pi_buf_append(&out, styled);
-            free(styled);
-            free(str);
-            i = j;
-        } else {
-            pi_buf_append_char(&out, code[i++]);
+        }
+        {
+            bool hr = false;
+            if (strlen(trimmed) >= 3) {
+                char ch = trimmed[0];
+                if (ch == '-' || ch == '*' || ch == '_') {
+                    hr = true;
+                    int count = 0;
+                    for (const char *p = trimmed; *p != '\0'; ++p) {
+                        if (*p == ch) count++;
+                        else if (*p != ' ' && *p != '\t' && *p != '\r') { hr = false; break; }
+                    }
+                    if (count < 3) hr = false;
+                }
+            }
+            if (hr) {
+                int n = width < 80 ? width : 80;
+                char *rule = pi_malloc((size_t)n * 3 + 1);
+                rule[0] = '\0';
+                for (int k = 0; k < n; ++k) strcat(rule, "─");
+                append_styled_range(&out, rule, strlen(rule), theme, theme->md_hr, 0);
+                free(rule);
+                markdown_append_line(&out, &last_blank);
+                li++;
+                if (li < lines.count && !md_line_blank(lines.items[li])) markdown_append_blank(&out, &last_blank);
+                continue;
+            }
+        }
+        if (trimmed[0] == '>') {
+            const char *text = trimmed + 1;
+            if (*text == ' ') text++;
+            append_styled_range(&out, "│ ", strlen("│ "), theme, theme->md_quote_border, 0);
+            inline_render_len(&out, text, strlen(text), theme, theme->md_quote, 2);
+            markdown_append_line(&out, &last_blank);
+            li++;
+            if (li >= lines.count || md_line_blank(lines.items[li]) || lines.items[li][0] != '>') {
+                if (li < lines.count && !md_line_blank(lines.items[li])) markdown_append_blank(&out, &last_blank);
+            }
+            continue;
+        }
+        {
+            size_t indent = 0;
+            const char *content = NULL;
+            char marker[32];
+            if (md_list_marker(line, &indent, &content, marker, sizeof(marker))) {
+                while (li < lines.count) {
+                    const char *ll = lines.items[li];
+                    size_t li_indent = 0;
+                    const char *lcontent = NULL;
+                    char lmarker[32];
+                    if (!md_list_marker(ll, &li_indent, &lcontent, lmarker, sizeof(lmarker))) break;
+                    size_t depth = li_indent / 2;
+                    for (size_t d = 0; d < depth; ++d) pi_buf_append(&out, "    ");
+                    const char *after = lcontent;
+                    char task[8] = "";
+                    if (after[0] == '[' && (after[1] == ' ' || after[1] == 'x' || after[1] == 'X') && after[2] == ']' && (after[3] == ' ' || after[3] == '\t')) {
+                        snprintf(task, sizeof(task), "[%c] ", after[1] == ' ' ? ' ' : 'x');
+                        after += 4;
+                    }
+                    char full_marker[48];
+                    snprintf(full_marker, sizeof(full_marker), "%s%s", lmarker, task);
+                    append_styled_range(&out, full_marker, strlen(full_marker), theme, theme->md_list_bullet, 0);
+                    inline_render_len(&out, after, strlen(after), theme, -1, 0);
+                    markdown_append_line(&out, &last_blank);
+                    li++;
+                }
+                continue;
+            }
+        }
+        if (strchr(line, '|') != NULL && li + 1 < lines.count && md_table_delimiter(lines.items[li + 1])) {
+            md_render_table(&out, &last_blank, lines.items, lines.count, li, theme, width);
+            while (li < lines.count && strchr(lines.items[li], '|') != NULL && !md_line_blank(lines.items[li])) li++;
+            continue;
+        }
+        {
+            pi_buf_t para;
+            pi_buf_init(&para);
+            bool first = true;
+            size_t start_li = li;
+            while (li < lines.count && !md_line_blank(lines.items[li])) {
+                const char *pl = lines.items[li];
+                const char *trimmed_pl = pl;
+                while (*trimmed_pl == ' ' || *trimmed_pl == '\t') trimmed_pl++;
+                if (li > start_li) {
+                    if (pi_str_startswith(trimmed_pl, "```") || pi_str_startswith(trimmed_pl, "~~~") ||
+                        trimmed_pl[0] == '#' || trimmed_pl[0] == '>') break;
+                    size_t pi2 = 0; const char *pc = NULL; char pm[32];
+                    if (md_list_marker(pl, &pi2, &pc, pm, sizeof(pm))) break;
+                    if (strchr(pl, '|') != NULL && li + 1 < lines.count && md_table_delimiter(lines.items[li + 1])) break;
+                }
+                if (!first) pi_buf_append_char(&para, ' ');
+                size_t plen = strlen(trimmed_pl);
+                bool hard_break = plen >= 2 && trimmed_pl[plen - 1] == ' ' && trimmed_pl[plen - 2] == ' ';
+                while (plen > 0 && (trimmed_pl[plen - 1] == ' ' || trimmed_pl[plen - 1] == '\t' || trimmed_pl[plen - 1] == '\r')) plen--;
+                pi_buf_append_n(&para, trimmed_pl, plen);
+                first = false;
+                li++;
+                if (hard_break) { pi_buf_append_char(&para, '\n'); first = true; }
+            }
+            inline_render_len(&out, pi_buf_cstr(&para), para.len, theme, -1, 0);
+            pi_buf_free(&para);
+            markdown_append_line(&out, &last_blank);
+            if (li < lines.count && !md_line_blank(lines.items[li])) {
+                size_t ni = 0; const char *nc = NULL; char nm[32];
+                if (!md_list_marker(lines.items[li], &ni, &nc, nm, sizeof(nm))) {
+                    markdown_append_blank(&out, &last_blank);
+                }
+            }
         }
     }
-    if (out.data == NULL) return pi_strdup("");
+    pi_strlist_free(&lines);
     return pi_buf_steal(&out);
 }
 

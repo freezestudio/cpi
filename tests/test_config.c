@@ -42,6 +42,11 @@ int main(void) {
     char *skill_file = pi_path_join(skill_dir, "SKILL.md");
     const char *skill = "---\nname: demo-skill\ndescription: Demo skill\n---\nSkill body here.\n";
     CHECK(pi_write_file(skill_file, skill, strlen(skill)) == 0, "write skill");
+    char *block_dir = pi_path_join(pi_dir, "skills/block-skill");
+    pi_mkdir_p(block_dir);
+    char *block_file = pi_path_join(block_dir, "SKILL.md");
+    const char *block_skill = "---\nname: block-skill\ndescription: |\n  First line with \"quotes\" & stuff.\n  Second line.\n---\nBody.\n";
+    CHECK(pi_write_file(block_file, block_skill, strlen(block_skill)) == 0, "write block skill");
     char *prompt_dir = pi_path_join(pi_dir, "prompts");
     pi_mkdir_p(prompt_dir);
     char *tpl_file = pi_path_join(prompt_dir, "greet.md");
@@ -65,9 +70,16 @@ int main(void) {
     pi_ca_tool_selection_default(&selection);
     char *sys = pi_ca_build_system_prompt(&resources, project, NULL, "extra", "GPT-4o", "openai", "gpt-4o", &selection, NULL);
     CHECK(sys != NULL && strstr(sys, "coding assistant") && strstr(sys, "project instructions") && strstr(sys, "demo-skill") && strstr(sys, "extra"), "system prompt");
+    CHECK(strstr(sys, "Pi documentation") && strstr(sys, "collect") == NULL, "system prompt docs section");
     free(sys);
+    pi_json *sections = pi_ca_build_system_sections(&resources, project, NULL, NULL, "GPT-4o", "openai", "gpt-4o", &selection, NULL);
+    const char *docs = pi_json_value_string(sections, "docs", "");
+    const char *tools = pi_json_value_string(sections, "tools", "");
+    CHECK(strstr(docs, "<docs>") && strstr(tools, "- read: Read file contents") && strstr(tools, "- bash: Execute bash commands (ls, grep, find, etc.)"), "section alignment");
+    pi_json_free(sections);
     char *skills = pi_ca_format_skills(&resources);
-    CHECK(skills != NULL && strstr(skills, "demo-skill") != NULL, "format skills");
+    CHECK(skills != NULL && strstr(skills, "demo-skill") != NULL &&
+          strstr(skills, "First line with &quot;quotes&quot; &amp; stuff.\nSecond line.") != NULL, "format skills");
     free(skills);
     pi_ca_resources_free(&resources);
     pi_ca_settings_free(&settings);
@@ -86,6 +98,8 @@ int main(void) {
     free(models_path);
     free(prompt_dir);
     free(tpl_file);
+    free(block_file);
+    free(block_dir);
     free(skill_dir);
     free(skill_file);
     free(project_agents);

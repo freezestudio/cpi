@@ -83,6 +83,19 @@ int main(void) {
     char *md = pi_markdown_render("# Title\n\n**bold** and `code`\n\n```c\nint x; // hi\n```\n- item\n", 80, &theme);
     CHECK(md != NULL && strstr(md, "Title") != NULL && strstr(md, "item") != NULL, "markdown");
     free(md);
+    char *rich = pi_markdown_render(
+        "## Heading\n\n~~gone~~ [site](https://example.test)\n\n```python\ndef f(x):\n    return x\n```\n\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n> quoted\n\n---\n", 60, &theme);
+    CHECK(rich != NULL && strstr(rich, "Heading") && strstr(rich, "example.test") &&
+          strstr(rich, "```python") && strstr(rich, "┌─") && strstr(rich, "│ ") &&
+          strstr(rich, "quoted") && strstr(rich, "────"), "rich markdown");
+    free(rich);
+    char *hl = pi_syntax_highlight("int main(void) { return 1; } // ok", "c", &theme);
+    CHECK(hl != NULL && strstr(hl, "\x1b[") != NULL && strstr(hl, "main") && strstr(hl, "// ok"), "syntax highlight");
+    free(hl);
+    char *plain = pi_syntax_highlight("hello world", NULL, &theme);
+    CHECK(plain != NULL && strstr(plain, "hello world"), "plain highlight");
+    free(plain);
     char *loader = pi_loader_frame(0, "working");
     CHECK(strstr(loader, "working") != NULL, "loader");
     free(loader);

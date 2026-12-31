@@ -584,3 +584,48 @@ int pi_mcp_config_remove(pi_json *config, const char *name) {
 char *pi_mcp_tool_full_name(const char *server, const char *tool) {
     return pi_asprintf("mcp__%s__%s", server != NULL ? server : "", tool != NULL ? tool : "");
 }
+
+static bool mcp_property_name_valid(const char *name) {
+    if (name == NULL) return false;
+    size_t len = strlen(name);
+    if (len < 1 || len > 64) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '-')) return false;
+    }
+    return true;
+}
+
+bool pi_mcp_input_schema_declarable(const pi_json *schema) {
+    if (schema == NULL) return true;
+    if (schema->type == PI_JSON_ARRAY) {
+        for (size_t i = 0; i < schema->u.array.count; ++i) {
+            if (!pi_mcp_input_schema_declarable(schema->u.array.items[i])) return false;
+        }
+        return true;
+    }
+    if (schema->type != PI_JSON_OBJECT) return true;
+    for (size_t i = 0; i < schema->u.object.count; ++i) {
+        const pi_json_pair *pair = &schema->u.object.pairs[i];
+        if (strcmp(pair->key, "properties") == 0 && pair->value != NULL && pair->value->type == PI_JSON_OBJECT) {
+            for (size_t j = 0; j < pair->value->u.object.count; ++j) {
+                const pi_json_pair *prop = &pair->value->u.object.pairs[j];
+                if (!mcp_property_name_valid(prop->key)) return false;
+                if (!pi_mcp_input_schema_declarable(prop->value)) return false;
+            }
+        } else if (strcmp(pair->key, "const") == 0 || strcmp(pair->key, "enum") == 0 ||
+                   strcmp(pair->key, "default") == 0 || strcmp(pair->key, "examples") == 0) {
+            continue;
+        } else if (!pi_mcp_input_schema_declarable(pair->value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pi_json *pi_mcp_normalize_input_schema(const pi_json *schema) {
+    pi_json *result = schema != NULL && schema->type == PI_JSON_OBJECT ? pi_json_copy(schema) : pi_json_new_object();
+    if (!pi_json_has(result, "type")) pi_json_object_set_cstr(result, "type", "object");
+    if (!pi_json_has(result, "properties")) pi_json_object_set(result, "properties", pi_json_new_object());
+    return result;
+}
