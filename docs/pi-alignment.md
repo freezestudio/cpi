@@ -137,8 +137,15 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   selection/activation by click.
 - `<agent-dir>/keybindings.json` loads Pi action IDs as strings or arrays,
   supports disabling with empty arrays, gives custom bindings precedence over
-  defaults, and reloads with `/reload`. App, transcript, and session
-  new/tree/fork/resume actions are supported, including Kitty Super bindings.
+  defaults, and reloads with `/reload`. App, transcript, model/thinking save,
+  and session new/tree/fork/resume actions are supported, including Kitty
+  Super bindings.
+- `/thinking` saves the highlighted level to `defaultThinkingLevel` with
+  Ctrl+S (`app.thinking.save`), and `/settings` exposes a searchable per-model
+  thinking-level override catalog backed by `modelThinkingLevels`. Overrides
+  apply immediately to the active model and persist for future sessions.
+  Model switches pick the target model's override, then an explicit
+  `defaultThinkingLevel`, then the current session level, clamped to the model.
 - Custom pi theme JSON files are loaded through `pi_theme_load` and mapped
   onto the interactive TUI's semantic palette. Discovered custom names are
   included in the `/settings` Theme cycle, and `--use-theme` can select a
@@ -179,7 +186,7 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   completion inside an already-quoted path. Custom theme colors pass through
   the existing 256-color theme parser and are approximated in truecolor
   terminals.
-- The scoped-model selector does not yet model per-model thinking-level pins,
+- The scoped-model selector does not yet display per-model thinking-level pins,
   reorder entries, or show unavailable configured IDs. Model-scope and glob
   matching now supports a minimatch-style subset (`*`, `?`, `**`, character
   classes, brace lists, numeric/alpha ranges, escaping, and case-insensitive

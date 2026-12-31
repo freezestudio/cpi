@@ -123,6 +123,38 @@ with tempfile.TemporaryDirectory(prefix="pi-cli-") as temp:
           [scoped_state.get("state1"), scoped_state.get("state2"), scoped_state.get("state3")] ==
           ["gpt-4o", "gpt-4o-mini", "gpt-4o"], str(scoped_state))
 
+    thinking_agent = root / "thinking-agent"
+    thinking_agent.mkdir()
+    (thinking_agent / "settings.json").write_text(json.dumps({
+        "defaultThinkingLevel": "low",
+        "modelThinkingLevels": {"openai/gpt-6.1-sol": "high"},
+    }))
+    thinking_env = {**env, "PI_CODING_AGENT_DIR": str(thinking_agent),
+                    "OPENAI_API_KEY": "sk-test", "PI_OFFLINE": "1"}
+    thinking_commands = [
+        {"id": "state1", "type": "get_state"},
+        {"id": "model1", "type": "set_model", "provider": "openai", "modelId": "gpt-6.1-sol"},
+        {"id": "state2", "type": "get_state"},
+        {"id": "model2", "type": "set_model", "provider": "openai", "modelId": "gpt-6.2-sol"},
+        {"id": "state3", "type": "get_state"},
+    ]
+    result = run(["--mode", "rpc", "--no-session", "--offline"], thinking_env,
+                 input_text="\n".join(json.dumps(command) for command in thinking_commands) + "\n")
+    thinking_records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    thinking_states = {
+        record.get("id"): record.get("data", {})
+        for record in thinking_records if record.get("type") == "response"
+    }
+    check("rpc thinking default fallback",
+          thinking_states.get("state1", {}).get("thinkingLevel") == "low",
+          str(thinking_states.get("state1")))
+    check("rpc thinking per-model switch",
+          thinking_states.get("state2", {}).get("thinkingLevel") == "high",
+          str(thinking_states.get("state2")))
+    check("rpc thinking switch default",
+          thinking_states.get("state3", {}).get("thinkingLevel") == "low",
+          str(thinking_states.get("state3")))
+
     glob_agent = root / "glob-agent"
     glob_agent.mkdir()
     (glob_agent / "settings.json").write_text(json.dumps({

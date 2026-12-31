@@ -222,6 +222,8 @@ pi_json *pi_ca_settings_get(const pi_ca_settings_t *settings, const char *key);
 const char *pi_ca_settings_string(const pi_ca_settings_t *settings, const char *key, const char *def);
 bool pi_ca_settings_bool(const pi_ca_settings_t *settings, const char *key, bool def);
 long long pi_ca_settings_int(const pi_ca_settings_t *settings, const char *key, long long def);
+char *pi_ca_model_switch_thinking(const pi_ca_settings_t *settings, const char *provider,
+                                  const char *model_id, const char *current);
 int pi_ca_settings_write_agent(const char *agent_dir, pi_json *settings);
 char *pi_ca_resolve_setting_value(const char *value, const char *base_dir);
 

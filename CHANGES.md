@@ -15,6 +15,25 @@
   permissions, model availability after login, logout removal, and the empty
   logout state.
 
+### Thinking level persistence
+
+- `/thinking` now supports `Ctrl+S` through the configurable
+  `app.thinking.save` action, saving the highlighted level as
+  `defaultThinkingLevel`. The model picker save uses `app.models.save`.
+- `/settings` → "Default thinking level per model" opens a searchable model
+  catalog showing each model's current override. Enter cycles through the
+  model's supported levels and "default", persists `modelThinkingLevels`, and
+  applies the selected override immediately when that model is active.
+- Model switches now choose the target model's `modelThinkingLevels` entry,
+  then an explicit `defaultThinkingLevel`, then the current session level,
+  clamping the result to the target model. This applies to interactive model
+  selection/cycling and RPC `set_model`/`cycle_model`.
+- Fixed a startup use-after-free while reading `modelThinkingLevels` from
+  merged settings.
+- Added PTY coverage for default thinking save, custom and suppressed
+  keybindings, per-model override cycling and clearing, model-switch
+  precedence, persistence, and RPC switch state.
+
 ### Codemode
 
 - Added optional chaining (`?.` property/index/call) with short-circuiting so

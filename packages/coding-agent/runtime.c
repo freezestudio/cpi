@@ -1532,13 +1532,17 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     const char *thinking = options->thinking;
     if (thinking == NULL || thinking[0] == '\0') thinking = model_thinking;
     if ((thinking == NULL || thinking[0] == '\0') && recorded_thinking != NULL) thinking = recorded_thinking;
+    char *per_model_thinking = NULL;
     if ((thinking == NULL || thinking[0] == '\0') && runtime->model != NULL) {
         pi_json *per_model = pi_ca_settings_get(&runtime->settings, "modelThinkingLevels");
         if (per_model != NULL && per_model->type == PI_JSON_OBJECT) {
             char *key = pi_asprintf("%s/%s", runtime->model->provider != NULL ? runtime->model->provider : "",
                                     runtime->model->id != NULL ? runtime->model->id : "");
             const char *stored = pi_json_value_string(per_model, key, NULL);
-            if (stored != NULL && stored[0] != '\0') thinking = stored;
+            if (stored != NULL && stored[0] != '\0') {
+                per_model_thinking = pi_strdup(stored);
+                thinking = per_model_thinking;
+            }
             free(key);
         }
         pi_json_free(per_model);
@@ -1549,11 +1553,13 @@ int pi_ca_runtime_init(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t *opti
     if (runtime->model == NULL) thinking = "off";
     if (!valid_thinking_level(thinking)) {
         if (error != NULL) *error = pi_asprintf("Invalid thinking level: %s", thinking);
+        free(per_model_thinking);
         free(model_thinking);
         return -1;
     }
     thinking = clamp_thinking_level(runtime->model, thinking);
     runtime->thinking_level = pi_strdup(thinking);
+    free(per_model_thinking);
     free(model_thinking);
     if (runtime->model != NULL) {
         bool model_recorded = recorded_provider != NULL && recorded_model != NULL &&
@@ -2255,13 +2261,19 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                     key = NULL;
                     if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
                     else pi_agent_set_model(runtime->agent, runtime->model);
-                    if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
+                    char *preferred = pi_ca_model_switch_thinking(&runtime->settings,
+                                                                  runtime->model->provider,
+                                                                  runtime->model->id,
+                                                                  runtime->thinking_level);
+                    const char *effective = clamp_thinking_level(runtime->model, preferred);
+                    free(preferred);
+                    if (runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0) {
                         free(runtime->thinking_level);
-                        runtime->thinking_level = pi_strdup("off");
+                        runtime->thinking_level = pi_strdup(effective);
                         if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
-                        pi_ca_session_append_thinking_change(runtime->session, "off");
+                        pi_ca_session_append_thinking_change(runtime->session, runtime->thinking_level);
                         pi_json *ev = pi_json_new_object();
-                        pi_json_object_set_cstr(ev, "level", "off");
+                        pi_json_object_set_cstr(ev, "level", runtime->thinking_level);
                         pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
                     }
                     pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);
@@ -2303,13 +2315,19 @@ int pi_ca_runtime_rpc_loop(pi_ca_runtime_t *runtime) {
                                                           runtime->options->api_key);
                 if (runtime->agent == NULL) pi_ca_runtime_reload_agent(runtime);
                 else pi_agent_set_model(runtime->agent, runtime->model);
-                if (!runtime->model->reasoning && strcmp(runtime->thinking_level, "off") != 0) {
+                char *preferred = pi_ca_model_switch_thinking(&runtime->settings,
+                                                              runtime->model->provider,
+                                                              runtime->model->id,
+                                                              runtime->thinking_level);
+                const char *effective = clamp_thinking_level(runtime->model, preferred);
+                free(preferred);
+                if (runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0) {
                     free(runtime->thinking_level);
-                    runtime->thinking_level = pi_strdup("off");
+                    runtime->thinking_level = pi_strdup(effective);
                     if (runtime->agent != NULL) pi_agent_set_thinking_level(runtime->agent, runtime->thinking_level);
-                    pi_ca_session_append_thinking_change(runtime->session, "off");
+                    pi_ca_session_append_thinking_change(runtime->session, runtime->thinking_level);
                     pi_json *ev = pi_json_new_object();
-                    pi_json_object_set_cstr(ev, "level", "off");
+                    pi_json_object_set_cstr(ev, "level", runtime->thinking_level);
                     pi_ca_runtime_emit(runtime, "thinking_level_changed", ev);
                 }
                 pi_ca_session_append_model_change(runtime->session, runtime->model->provider, runtime->model->id);

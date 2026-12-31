@@ -246,7 +246,9 @@ typedef enum tui_action {
     TUI_ACTION_MODEL_SELECT,
     TUI_ACTION_MODEL_CYCLE_FORWARD,
     TUI_ACTION_MODEL_CYCLE_BACKWARD,
+    TUI_ACTION_MODELS_SAVE,
     TUI_ACTION_THINKING_CYCLE,
+    TUI_ACTION_THINKING_SAVE,
     TUI_ACTION_THINKING_TOGGLE,
     TUI_ACTION_TOOLS_EXPAND,
     TUI_ACTION_MESSAGE_FOLLOW_UP,
@@ -281,7 +283,9 @@ static const tui_action_def_t TUI_ACTIONS[] = {
     {"app.model.select", "ctrl+l"},
     {"app.model.cycleForward", "ctrl+p"},
     {"app.model.cycleBackward", "shift+ctrl+p,alt+p"},
+    {"app.models.save", "ctrl+s"},
     {"app.thinking.cycle", "shift+tab"},
+    {"app.thinking.save", "ctrl+s"},
     {"app.thinking.toggle", "ctrl+t"},
     {"app.tools.expand", "ctrl+o"},
     {"app.message.followUp", "alt+enter,ctrl+q"},
@@ -918,6 +922,7 @@ typedef enum tui_overlay_kind {
     TUI_OVERLAY_MODEL,
     TUI_OVERLAY_SCOPED_MODELS,
     TUI_OVERLAY_THINKING,
+    TUI_OVERLAY_MODEL_THINKING,
     TUI_OVERLAY_SETTINGS,
     TUI_OVERLAY_SESSIONS,
     TUI_OVERLAY_FORK,
@@ -1092,6 +1097,7 @@ static void tui_search_update(tui_ui_t *ui, bool reset_selection);
 static void tui_apply_runtime_settings(tui_ui_t *ui);
 static void tui_keybindings_clear(tui_ui_t *ui);
 static void tui_keybindings_load(tui_ui_t *ui);
+static bool tui_action_matches(tui_ui_t *ui, int action, const pi_key_event_t *key);
 static void tui_refresh_stats(tui_ui_t *ui);
 static void tui_load_messages(tui_ui_t *ui);
 static void tui_ac_refresh(tui_ui_t *ui);
@@ -1432,7 +1438,10 @@ static void tui_set_model_object(tui_ui_t *ui, const pi_ai_model_t *model) {
         runtime->api_key = pi_ca_catalog_api_key(&runtime->catalog, model->provider, NULL);
     }
     free(old_provider);
-    const char *effective = tui_clamp_thinking(runtime->model, runtime->thinking_level);
+    char *preferred = pi_ca_model_switch_thinking(&runtime->settings, runtime->model->provider,
+                                                  runtime->model->id, runtime->thinking_level);
+    const char *effective = tui_clamp_thinking(runtime->model, preferred);
+    free(preferred);
     bool thinking_changed = runtime->thinking_level == NULL || strcmp(runtime->thinking_level, effective) != 0;
     if (thinking_changed) {
         free(runtime->thinking_level);
@@ -3699,6 +3708,141 @@ static void tui_save_default_model(tui_ui_t *ui) {
     free(provider);
 }
 
+static char *tui_model_thinking_get(tui_ui_t *ui, const char *full_id) {
+    pi_json *per_model = pi_ca_settings_get(&ui->runtime->settings, "modelThinkingLevels");
+    const char *level = per_model != NULL && per_model->type == PI_JSON_OBJECT
+        ? pi_json_value_string(per_model, full_id, NULL) : NULL;
+    char *result = level != NULL && level[0] != '\0' ? pi_strdup(level) : NULL;
+    pi_json_free(per_model);
+    return result;
+}
+
+static void tui_model_thinking_set(tui_ui_t *ui, const char *full_id, const char *level) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    char *path = pi_path_join(runtime->agent_dir, "settings.json");
+    pi_json *disk = tui_load_json_object(path);
+    pi_json *levels = pi_json_object_get(disk, "modelThinkingLevels");
+    if (level != NULL) {
+        if (levels == NULL || levels->type != PI_JSON_OBJECT) {
+            levels = pi_json_new_object();
+            pi_json_object_set(disk, "modelThinkingLevels", levels);
+        }
+        pi_json_object_set_cstr(levels, full_id, level);
+    } else if (levels != NULL && levels->type == PI_JSON_OBJECT) {
+        pi_json_object_remove(levels, full_id);
+        if (levels->u.object.count == 0) pi_json_object_remove(disk, "modelThinkingLevels");
+    }
+    pi_write_json_file(path, disk);
+    pi_json_free(disk);
+    free(path);
+    pi_json *merged = runtime->settings.merged;
+    if (merged != NULL && merged->type == PI_JSON_OBJECT) {
+        pi_json *merged_levels = pi_json_object_get(merged, "modelThinkingLevels");
+        if (level != NULL) {
+            if (merged_levels == NULL || merged_levels->type != PI_JSON_OBJECT) {
+                merged_levels = pi_json_new_object();
+                pi_json_object_set(merged, "modelThinkingLevels", merged_levels);
+            }
+            pi_json_object_set_cstr(merged_levels, full_id, level);
+        } else if (merged_levels != NULL && merged_levels->type == PI_JSON_OBJECT) {
+            pi_json_object_remove(merged_levels, full_id);
+            if (merged_levels->u.object.count == 0) pi_json_object_remove(merged, "modelThinkingLevels");
+        }
+    }
+}
+
+static void tui_model_thinking_update_secondary(tui_ui_t *ui, tui_item_t *item) {
+    if (item == NULL || item->value == NULL) return;
+    char *override = tui_model_thinking_get(ui, item->value);
+    char *secondary = pi_strdup(override != NULL ? override : "default");
+    free(item->secondary);
+    item->secondary = secondary;
+    free(override);
+}
+
+static void tui_open_model_thinking_selector(tui_ui_t *ui) {
+    tui_overlay_clear(ui);
+    ui->overlay.kind = TUI_OVERLAY_MODEL_THINKING;
+    ui->overlay.max_visible = 10;
+    pi_ca_runtime_t *runtime = ui->runtime;
+    for (size_t i = 0; i < runtime->catalog.models.count; ++i) {
+        const pi_ai_model_t *model = &runtime->catalog.models.items[i];
+        char *value = pi_asprintf("%s/%s", model->provider, model->id);
+        char *override = tui_model_thinking_get(ui, value);
+        char *secondary = pi_strdup(override != NULL ? override : "default");
+        char *detail = pi_asprintf("Model Name: %s", model->name != NULL ? model->name : model->id);
+        tui_overlay_add_item(ui, value, secondary, detail, value, false);
+        free(detail);
+        free(secondary);
+        free(override);
+        free(value);
+    }
+    tui_overlay_refilter(ui, true);
+    if (runtime->model != NULL) {
+        char *current = pi_asprintf("%s/%s", runtime->model->provider, runtime->model->id);
+        for (size_t i = 0; i < ui->overlay.filtered_count; ++i) {
+            tui_item_t *item = &ui->overlay.items[ui->overlay.filtered[i]];
+            if (item->value != NULL && strcmp(item->value, current) == 0) {
+                ui->overlay.selected = i;
+                break;
+            }
+        }
+        free(current);
+    }
+    ui->overlay.note = pi_strdup("Enter cycles thinking levels; default removes the per-model override.");
+}
+
+static void tui_model_thinking_cycle(tui_ui_t *ui) {
+    pi_ca_runtime_t *runtime = ui->runtime;
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL || item->value == NULL) return;
+    char *full = pi_strdup(item->value);
+    const char *slash = strchr(full, '/');
+    if (slash == NULL) { free(full); return; }
+    char *provider = pi_strndup(full, (size_t)(slash - full));
+    const char *id = slash + 1;
+    pi_ai_model_t *model = pi_ai_model_find_exact(&runtime->catalog.models, provider, id);
+    if (model == NULL) { free(provider); free(full); return; }
+    const char *levels[8];
+    size_t count = tui_available_thinking_levels(model, levels, 8);
+    char *current = tui_model_thinking_get(ui, full);
+    const char *next = count > 0 ? levels[0] : NULL;
+    for (size_t i = 0; current != NULL && i < count; ++i) {
+        if (strcmp(levels[i], current) == 0) {
+            next = i + 1 < count ? levels[i + 1] : NULL;
+            break;
+        }
+    }
+    tui_model_thinking_set(ui, full, next);
+    bool current_model = runtime->model != NULL && runtime->model->provider != NULL &&
+                         strcmp(provider, runtime->model->provider) == 0 &&
+                         strcmp(id, runtime->model->id) == 0;
+    if (current_model) {
+        if (next != NULL) tui_set_thinking_level(ui, next);
+        else {
+            const char *fallback = pi_ca_settings_string(&runtime->settings, "defaultThinkingLevel", "medium");
+            tui_set_thinking_level(ui, fallback);
+        }
+        tui_refresh_stats(ui);
+    }
+    tui_model_thinking_update_secondary(ui, item);
+    free(ui->overlay.note);
+    ui->overlay.note = pi_asprintf("Thinking level for %s: %s", full, next != NULL ? next : "default");
+    free(current);
+    free(provider);
+    free(full);
+}
+
+static void tui_save_default_thinking(tui_ui_t *ui) {
+    tui_item_t *item = tui_overlay_selected(ui);
+    if (item == NULL || item->value == NULL || item->value[0] == '\0') return;
+    pi_json *value = pi_json_new_cstr(item->value);
+    tui_save_setting_value(ui, "defaultThinkingLevel", value);
+    pi_json_free(value);
+    free(ui->overlay.note);
+    ui->overlay.note = pi_asprintf("Saved default thinking level: %s", item->value);
+}
+
 static void tui_overlay_confirm(tui_ui_t *ui) {
     tui_overlay_t *ov = &ui->overlay;
     tui_item_t *item = tui_overlay_selected(ui);
@@ -3726,6 +3870,10 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
             if (strcmp(TUI_SETTING_DEFS[i].key, item->value) == 0) { def = &TUI_SETTING_DEFS[i]; break; }
         }
         if (def == NULL) return;
+        if (strcmp(def->key, "modelThinkingLevels") == 0) {
+            tui_open_model_thinking_selector(ui);
+            return;
+        }
         size_t selected_before = ov->selected;
         tui_setting_apply(ui, def);
         char value[32];
@@ -3789,6 +3937,8 @@ static void tui_overlay_confirm(tui_ui_t *ui) {
             tui_append_notice(ui, "Could not switch branch.");
         }
         free(id);
+    } else if (ov->kind == TUI_OVERLAY_MODEL_THINKING) {
+        tui_model_thinking_cycle(ui);
     }
 }
 
@@ -3918,6 +4068,21 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
         }
         return;
     }
+    if (ov->kind == TUI_OVERLAY_MODEL &&
+        tui_action_matches(ui, TUI_ACTION_MODELS_SAVE, key)) {
+        tui_save_default_model(ui);
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_SCOPED_MODELS &&
+        tui_action_matches(ui, TUI_ACTION_MODELS_SAVE, key)) {
+        tui_save_scoped_models(ui);
+        return;
+    }
+    if (ov->kind == TUI_OVERLAY_THINKING &&
+        tui_action_matches(ui, TUI_ACTION_THINKING_SAVE, key)) {
+        tui_save_default_thinking(ui);
+        return;
+    }
     if (ov->kind == TUI_OVERLAY_SESSIONS) {
         if (key->type == PI_KEY_CTRL_S) { tui_sessions_cycle_sort(ui); return; }
         if (key->type == PI_KEY_CTRL_N) { tui_sessions_toggle_named(ui); return; }
@@ -3955,10 +4120,6 @@ static void tui_overlay_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool
             return;
         case PI_KEY_ENTER:
             tui_overlay_confirm(ui);
-            return;
-        case PI_KEY_CTRL_S:
-            if (ov->kind == TUI_OVERLAY_MODEL) tui_save_default_model(ui);
-            else if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) tui_save_scoped_models(ui);
             return;
         case PI_KEY_CTRL_A:
             if (ov->kind == TUI_OVERLAY_SCOPED_MODELS) tui_scoped_models_enable_all(ui);
@@ -4184,6 +4345,20 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         pi_buf_free(&subtitle);
         tui_add_blank_line(out, width, 0, NULL);
     }
+    if (ov->kind == TUI_OVERLAY_MODEL_THINKING) {
+        tui_add_blank_line(out, width, 0, NULL);
+        pi_buf_t title;
+        pi_buf_init(&title);
+        tui_append_styled(&title, "Default thinking level per model", &TC_ACCENT, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&title), width, 0, NULL);
+        pi_buf_free(&title);
+        pi_buf_t subtitle;
+        pi_buf_init(&subtitle);
+        tui_append_styled(&subtitle, "Override the default thinking level for specific models.", &TC_MUTED, NULL, 0);
+        tui_add_padded(out, pi_buf_cstr(&subtitle), width, 0, NULL);
+        pi_buf_free(&subtitle);
+        tui_add_blank_line(out, width, 0, NULL);
+    }
     if (ov->kind == TUI_OVERLAY_SESSIONS) {
         tui_add_blank_line(out, width, 0, NULL);
         pi_buf_t title;
@@ -4312,6 +4487,7 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     else if (ov->kind == TUI_OVERLAY_CONFIRM_DELETE) hint = "Enter confirm · Escape/Ctrl+C cancel";
     else if (ov->kind == TUI_OVERLAY_FORK) hint = "Enter to fork · Escape/Ctrl+C to cancel";
     else if (ov->kind == TUI_OVERLAY_TREE) hint = "Enter to switch branch · Escape/Ctrl+C to cancel";
+    else if (ov->kind == TUI_OVERLAY_MODEL_THINKING) hint = "Enter cycles thinking level · type to search · Escape/Ctrl+C cancel";
     tui_add_blank_line(out, width, 0, NULL);
     pi_buf_t hb; pi_buf_init(&hb);
     tui_append_styled(&hb, hint, &TC_DIM, NULL, 0);
@@ -5533,14 +5709,23 @@ static void tui_keybindings_load(tui_ui_t *ui) {
 
 static int tui_action_for_key(tui_ui_t *ui, const pi_key_event_t *key) {
     for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        if (i == TUI_ACTION_MODELS_SAVE || i == TUI_ACTION_THINKING_SAVE) continue;
         tui_action_override_t *override = &ui->keybindings[i];
         if (override->overridden && tui_key_spec_list_matches(&override->keys, key)) return (int)i;
     }
     for (size_t i = 0; i < TUI_ACTION_COUNT; ++i) {
+        if (i == TUI_ACTION_MODELS_SAVE || i == TUI_ACTION_THINKING_SAVE) continue;
         tui_action_override_t *override = &ui->keybindings[i];
         if (!override->overridden && tui_key_defaults_match(TUI_ACTIONS[i].defaults, key)) return (int)i;
     }
     return -1;
+}
+
+static bool tui_action_matches(tui_ui_t *ui, int action, const pi_key_event_t *key) {
+    if (ui == NULL || key == NULL || action < 0 || action >= TUI_ACTION_COUNT) return false;
+    tui_action_override_t *override = &ui->keybindings[action];
+    if (override->overridden) return tui_key_spec_list_matches(&override->keys, key);
+    return tui_key_defaults_match(TUI_ACTIONS[action].defaults, key);
 }
 
 static bool tui_execute_action(tui_ui_t *ui, int action, const pi_key_event_t *key, bool *running) {

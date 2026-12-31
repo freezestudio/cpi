@@ -188,6 +188,29 @@ long long pi_ca_settings_int(const pi_ca_settings_t *settings, const char *key, 
     return def;
 }
 
+char *pi_ca_model_switch_thinking(const pi_ca_settings_t *settings, const char *provider,
+                                  const char *model_id, const char *current) {
+    if (settings != NULL && provider != NULL && model_id != NULL) {
+        pi_json *per_model = pi_ca_settings_get(settings, "modelThinkingLevels");
+        if (per_model != NULL && per_model->type == PI_JSON_OBJECT) {
+            char *key = pi_asprintf("%s/%s", provider, model_id);
+            const char *stored = pi_json_value_string(per_model, key, NULL);
+            if (stored != NULL && stored[0] != '\0') {
+                char *result = pi_strdup(stored);
+                free(key);
+                pi_json_free(per_model);
+                return result;
+            }
+            free(key);
+        }
+        pi_json_free(per_model);
+        const char *configured = pi_ca_settings_string(settings, "defaultThinkingLevel", NULL);
+        if (configured != NULL && configured[0] != '\0') return pi_strdup(configured);
+    }
+    if (current != NULL && current[0] != '\0') return pi_strdup(current);
+    return pi_strdup("medium");
+}
+
 int pi_ca_settings_write_agent(const char *agent_dir, pi_json *settings) {
     if (agent_dir == NULL || settings == NULL) return -1;
     pi_mkdir_p(agent_dir);

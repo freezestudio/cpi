@@ -467,6 +467,78 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     check('auth logout empty notice',
           'No stored credentials. Use /login first.' in text, text[-5000:])
 
+    text = run('thinking-save-default',
+               [(0.8, '/thinking\r'), (1.3, '\x1b[B'), (1.7, '\x13')],
+               duration=2.5)
+    check('thinking save notice', 'Saved default thinking level: high' in text, text[-3000:])
+    saved = json.loads((root / 'agent-thinking-save-default' / 'settings.json').read_text())
+    check('thinking save persists default', saved.get('defaultThinkingLevel') == 'high', str(saved))
+
+    kb_agent = root / 'agent-thinking-keybinding'
+    kb_agent.mkdir()
+    (kb_agent / 'keybindings.json').write_text(json.dumps({'app.thinking.save': 'ctrl+y'}))
+    text = run('thinking-save-keybinding',
+               [(0.8, '/thinking\r'), (1.3, '\x1b[B'), (1.7, '\x19')],
+               duration=2.5, agent=kb_agent)
+    saved = json.loads((kb_agent / 'settings.json').read_text())
+    check('thinking save custom keybinding', saved.get('defaultThinkingLevel') == 'high', str(saved))
+
+    suppressed_agent = root / 'agent-thinking-save-suppressed'
+    suppressed_agent.mkdir()
+    (suppressed_agent / 'keybindings.json').write_text(json.dumps({'app.thinking.save': 'ctrl+y'}))
+    text = run('thinking-save-suppressed',
+               [(0.8, '/thinking\r'), (1.3, '\x1b[B'), (1.7, '\x13')],
+               duration=2.4, agent=suppressed_agent, settings={'defaultThinkingLevel': 'medium'})
+    saved = json.loads((suppressed_agent / 'settings.json').read_text())
+    check('thinking save overridden default suppressed',
+          saved.get('defaultThinkingLevel') == 'medium', str(saved))
+
+    override_agent = root / 'agent-thinking-override'
+    override_agent.mkdir()
+    (override_agent / 'settings.json').write_text(json.dumps({
+        'modelThinkingLevels': {'openai/gpt-6.2-sol': 'high'},
+    }))
+    text = run('thinking-override-startup', [(0.8, '/thinking\r')], duration=2.2,
+               agent=override_agent)
+    check('thinking override applies at startup', '✓ high' in text, text[-3000:])
+
+    text = run('model-thinking-settings',
+               [(0.8, '/settings\r'), (1.3, 'per model'), (1.8, '\r'),
+                (2.3, '\r')],
+               duration=3.0)
+    check('model thinking overlay title',
+          'Default thinking level per model' in text and
+          'Thinking level for openai/gpt-6.2-sol: low' in text, text[-4000:])
+    check('model thinking applies to active model', 'gpt-6.2-sol • low' in text, text[-4000:])
+    saved = json.loads((root / 'agent-model-thinking-settings' / 'settings.json').read_text())
+    check('model thinking setting persists',
+          saved.get('modelThinkingLevels', {}).get('openai/gpt-6.2-sol') == 'low', str(saved))
+
+    clear_agent = root / 'agent-model-thinking-clear'
+    clear_agent.mkdir()
+    (clear_agent / 'settings.json').write_text(json.dumps({
+        'modelThinkingLevels': {'openai/gpt-6.2-sol': 'high'},
+    }))
+    text = run('model-thinking-clear',
+               [(0.8, '/settings\r'), (1.3, 'per model'), (1.8, '\r'),
+                (2.4, '\r'), (2.8, '\r'), (3.2, '\r')],
+               duration=3.9, agent=clear_agent)
+    saved = json.loads((clear_agent / 'settings.json').read_text())
+    check('model thinking override clears',
+          'openai/gpt-6.2-sol' not in saved.get('modelThinkingLevels', {}), str(saved))
+
+    switch_agent = root / 'agent-thinking-switch'
+    switch_agent.mkdir()
+    (switch_agent / 'settings.json').write_text(json.dumps({
+        'defaultThinkingLevel': 'low',
+        'modelThinkingLevels': {'openai/gpt-6.1-sol': 'high'},
+    }))
+    text = run('thinking-model-switch',
+               [(0.8, '/model openai/gpt-6.1-sol\r'), (1.6, '/model openai/gpt-6.2-sol\r')],
+               duration=2.6, agent=switch_agent)
+    check('thinking per-model switch', 'gpt-6.1-sol • high' in text, text[-4000:])
+    check('thinking default switch', 'gpt-6.2-sol • low' in text, text[-4000:])
+
     text = run('terminal-protocols', [(0.8, '/quit\r')], duration=1.5, strip=False)
     check('kitty keyboard enables', '\x1b[>7u' in text, text[:2000])
     check('mouse tracking enables', '\x1b[?1000h' in text and '\x1b[?1006h' in text, text[:2000])

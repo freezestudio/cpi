@@ -185,6 +185,17 @@ enables all available models. The same scope can be configured through the
 `enabledModels` setting (or explicitly with `--models`), with saved
 provider/model IDs matched exactly.
 
+`/thinking` highlights the current level; `Ctrl+S` saves the highlighted level
+as `defaultThinkingLevel`. `/settings` → "Default thinking level per model"
+opens a searchable model catalog showing each model's override. Enter cycles
+through the model's supported levels and "default" (removes the override),
+persisting `modelThinkingLevels` and applying the choice immediately when that
+model is active. When switching models, the target model's
+`modelThinkingLevels` entry takes priority, then an explicit
+`defaultThinkingLevel`, then the current session level; the result is clamped
+to the target model. The same precedence applies to interactive selection and
+RPC model cycling.
+
 `/login [provider]` opens a searchable provider list, or prompts directly for
 the given provider, and saves the API key to `<agent-dir>/auth.json` with mode
 0600. Browser OAuth account sign-in is not available in this build. `/logout`
@@ -216,8 +227,9 @@ entry maps a Pi action ID to a key string or an array of key strings; an empty
 array disables that action. A custom binding replaces the action's default
 keys. The supported IDs are `app.interrupt`, `app.clear`, `app.exit`,
 `app.suspend`, `app.editor.external`, `app.model.select`,
-`app.model.cycleForward`, `app.model.cycleBackward`, `app.thinking.cycle`,
-`app.thinking.toggle`, `app.tools.expand`, `app.message.followUp`,
+`app.model.cycleForward`, `app.model.cycleBackward`, `app.models.save`,
+`app.thinking.cycle`, `app.thinking.save`, `app.thinking.toggle`,
+`app.tools.expand`, `app.message.followUp`,
 `app.message.dequeue`, `app.message.copy`, `tui.altScreen.pageUp`,
 `tui.altScreen.pageDown`, `tui.altScreen.search`, `app.session.new`,
 `app.session.tree`, `app.session.fork`, and `app.session.resume`.
