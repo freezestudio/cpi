@@ -635,6 +635,10 @@ typedef struct tui_overlay {
     size_t filter_cap;
     char *note;
     int max_visible;
+    int hit_first_line;
+    int hit_top_y;
+    size_t hit_start;
+    size_t hit_count;
 } tui_overlay_t;
 
 typedef struct tui_stats {
@@ -3104,6 +3108,10 @@ static void tui_overlay_render_line(tui_ui_t *ui, tui_lines_t *out, int width, c
 
 static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
     tui_overlay_t *ov = &ui->overlay;
+    ov->hit_first_line = 0;
+    ov->hit_top_y = 0;
+    ov->hit_start = 0;
+    ov->hit_count = 0;
     if (ov->kind == TUI_OVERLAY_SEARCH) {
         tui_add_rule(out, width, &TC_BORDER);
         tui_add_blank_line(out, width, 0, NULL);
@@ -3219,6 +3227,9 @@ static void tui_overlay_render(tui_ui_t *ui, tui_lines_t *out, int width) {
         size_t end = start + (size_t)max_visible;
         if (end > ov->filtered_count) end = ov->filtered_count;
         if (end - start < (size_t)max_visible) start = end >= (size_t)max_visible ? end - (size_t)max_visible : 0;
+        ov->hit_first_line = (int)out->count;
+        ov->hit_start = start;
+        ov->hit_count = end - start;
         for (size_t i = start; i < end; ++i) {
             const tui_item_t *item = &ov->items[ov->filtered[i]];
             tui_overlay_render_line(ui, out, width, item, i == ov->selected, label_width);
@@ -3622,6 +3633,12 @@ static void tui_render_frame(tui_ui_t *ui) {
     if (bottom_count > bottom_limit) bottom_count = bottom_limit;
     int bottom_top = bottom_limit - bottom_count;
     if (bottom_top < 0) bottom_top = 0;
+    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+        ui->overlay.hit_top_y = bottom_top + ui->overlay.hit_first_line;
+        int available = ui->overlay.hit_top_y < bottom_limit ? bottom_limit - ui->overlay.hit_top_y : 0;
+        if (available < 0) available = 0;
+        if (ui->overlay.hit_count > (size_t)available) ui->overlay.hit_count = (size_t)available;
+    }
     size_t top_total = header.count + warnings.count;
     size_t top_drop = top_total > (size_t)bottom_top ? top_total - (size_t)bottom_top : 0;
     size_t top_used = top_total > top_drop ? top_total - top_drop : 0;
@@ -4377,7 +4394,47 @@ static bool tui_ac_accept(tui_ui_t *ui) {
     return true;
 }
 
+static bool tui_handle_mouse(tui_ui_t *ui, const pi_key_event_t *key) {
+    if (key->type != PI_KEY_MOUSE) return false;
+    if (key->mouse_wheel) {
+        if (key->mouse_release || key->wheel_delta == 0) return true;
+        if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+            int step = key->alt ? 5 : 1;
+            tui_overlay_move(ui, key->wheel_delta > 0 ? -step : step);
+        } else {
+            size_t step = key->alt ? 15 : 3;
+            if (key->wheel_delta > 0) {
+                ui->chat_scroll += step;
+                if (ui->chat_scroll > ui->transcript.count) ui->chat_scroll = ui->transcript.count;
+            } else {
+                ui->chat_scroll = ui->chat_scroll > step ? ui->chat_scroll - step : 0;
+            }
+        }
+        return true;
+    }
+    if (key->mouse_motion) return true;
+    if (ui->overlay.kind != TUI_OVERLAY_NONE) {
+        if (key->mouse_button == 0) {
+            int first = ui->overlay.hit_top_y;
+            if (key->mouse_y >= first && (size_t)(key->mouse_y - first) < ui->overlay.hit_count) {
+                size_t index = ui->overlay.hit_start + (size_t)(key->mouse_y - first);
+                if (index < ui->overlay.filtered_count) {
+                    ui->overlay.selected = index;
+                    if (key->mouse_release) tui_overlay_confirm(ui);
+                }
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
 static void tui_handle_key(tui_ui_t *ui, const pi_key_event_t *key, bool *running) {
+    if (key->type == PI_KEY_MOUSE) {
+        tui_handle_mouse(ui, key);
+        return;
+    }
+    if (key->super) return;
     if (ui->overlay.kind != TUI_OVERLAY_NONE) {
         tui_overlay_handle_key(ui, key, running);
         return;

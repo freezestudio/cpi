@@ -120,6 +120,11 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   Fork / Cancel flow. Resuming a session from another project rebinds the
   runtime cwd and refreshes settings, resources, tools, MCP, session state,
   and UI-cached settings before applying the session.
+- Fullscreen mode enables Kitty keyboard protocol flags 7 and SGR mouse
+  tracking. The parser consumes key releases and protocol responses, handles
+  alternate/Unicode/modified keys (including Shift+Tab, Shift+Enter, Super and
+  modified navigation keys), and supports wheel scrolling plus overlay
+  selection/activation by click.
 
 ## Known differences
 
@@ -139,8 +144,8 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   flags and resource discovery are tracked, while custom extensions are
   recorded rather than executed as JavaScript modules.
 - Inline image rendering is not implemented in the TUI. Extension
-  widgets/dialogs, mouse interaction, and `--tui-mode regular` (fullscreen
-  alternate screen is always used) remain limited. Some
+  widgets/dialogs and `--tui-mode regular` (fullscreen alternate screen is
+  always used) remain limited. Some
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
 - Transcript search is line-based and previews the active line; it does not
@@ -157,7 +162,8 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
   surfaces remain compact.
-- TUI key handling enables bracketed paste and decodes common modified CSI/CSI-u
-  keys, but does not enable the Kitty keyboard protocol; `super` bindings are
-  therefore unavailable and `Ctrl+Shift+P` depends on the terminal's legacy
-  modified-key reporting (Alt+P is accepted as the backward cycle shortcut).
+- TUI key handling enables bracketed paste, Kitty keyboard flags 7, and SGR
+  mouse tracking. Configurable keybindings and Super-key actions are not
+  implemented, and mouse drag text selection/copy is not implemented (wheel
+  scrolling and overlay clicks are). Shift+Enter/Shift+Tab and Ctrl+Shift+P
+  still work through legacy sequences where Kitty reporting is unavailable.

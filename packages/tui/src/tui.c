@@ -34,6 +34,7 @@ const char *pi_key_name(pi_key_type_t type) {
         case PI_KEY_PAGE_DOWN: return "pageDown";
         case PI_KEY_SHIFT_ENTER: return "shift+enter";
         case PI_KEY_ALT_ENTER: return "alt+enter";
+        case PI_KEY_MOUSE: return "mouse";
         case PI_KEY_CTRL_A: return "ctrl+a";
         case PI_KEY_CTRL_C: return "ctrl+c";
         case PI_KEY_CTRL_D: return "ctrl+d";
@@ -88,15 +89,107 @@ static pi_key_type_t ctrl_letter_type(int code) {
     }
 }
 
-static void apply_csi_modifiers(pi_key_event_t *event, const char *param) {
-    const char *semi = strchr(param, ';');
-    if (semi == NULL) return;
-    int mod = atoi(semi + 1);
+static void apply_modifier_value(pi_key_event_t *event, int mod) {
     if (mod <= 1) return;
     int bits = mod - 1;
     event->shift = (bits & 1) != 0;
     event->alt = (bits & 2) != 0;
     event->ctrl = (bits & 4) != 0;
+    event->super = (bits & 8) != 0;
+}
+
+static int apply_csi_modifiers(pi_key_event_t *event, const char *param) {
+    const char *semi = strchr(param, ';');
+    if (semi == NULL) return 1;
+    const char *field = semi + 1;
+    const char *colon = strchr(field, ':');
+    int mod = atoi(field);
+    int event_type = colon != NULL ? atoi(colon + 1) : 1;
+    apply_modifier_value(event, mod);
+    return event_type;
+}
+
+static size_t encode_utf8_codepoint(unsigned int codepoint, char *out) {
+    if (codepoint <= 0x7f) {
+        out[0] = (char)codepoint;
+        return 1;
+    }
+    if (codepoint <= 0x7ff) {
+        out[0] = (char)(0xc0 | (codepoint >> 6));
+        out[1] = (char)(0x80 | (codepoint & 0x3f));
+        return 2;
+    }
+    if (codepoint <= 0xffff) {
+        out[0] = (char)(0xe0 | (codepoint >> 12));
+        out[1] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+        out[2] = (char)(0x80 | (codepoint & 0x3f));
+        return 3;
+    }
+    out[0] = (char)(0xf0 | (codepoint >> 18));
+    out[1] = (char)(0x80 | ((codepoint >> 12) & 0x3f));
+    out[2] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+    out[3] = (char)(0x80 | (codepoint & 0x3f));
+    return 4;
+}
+
+static void apply_kitty_key(pi_key_event_t *event, int codepoint, int shifted, int modifier) {
+    apply_modifier_value(event, modifier);
+    if (event->shift && shifted > 0) codepoint = shifted;
+    else if (event->shift && codepoint >= 'a' && codepoint <= 'z') codepoint -= 32;
+    if (codepoint == 13) {
+        event->type = event->shift ? PI_KEY_SHIFT_ENTER : (event->alt ? PI_KEY_ALT_ENTER : PI_KEY_ENTER);
+        return;
+    }
+    if (codepoint == 9) {
+        event->type = PI_KEY_TAB;
+        return;
+    }
+    if (codepoint == 27) {
+        event->type = PI_KEY_ESCAPE;
+        return;
+    }
+    if (codepoint == 127 || codepoint == 8) {
+        event->type = PI_KEY_BACKSPACE;
+        return;
+    }
+    if (codepoint < 32 || codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+        event->type = PI_KEY_UNKNOWN;
+        return;
+    }
+    if (event->ctrl && !event->alt && codepoint < 128) {
+        pi_key_type_t ctrl_type = ctrl_letter_type(codepoint);
+        if (ctrl_type != PI_KEY_UNKNOWN) {
+            event->type = ctrl_type;
+            return;
+        }
+    }
+    event->type = PI_KEY_CHAR;
+    event->text_len = encode_utf8_codepoint((unsigned int)codepoint, event->text);
+    event->text[event->text_len] = '\0';
+}
+
+static bool parse_sgr_mouse_event(const char *param, bool release, pi_key_event_t *event) {
+    if (param[0] != '<') return false;
+    int button = 0;
+    int x = 0;
+    int y = 0;
+    if (sscanf(param + 1, "%d;%d;%d", &button, &x, &y) != 3) return false;
+    if (x < 1 || y < 1) return false;
+    event->type = PI_KEY_MOUSE;
+    event->mouse_button = button & 3;
+    event->mouse_release = release || ((button & 3) == 3);
+    event->mouse_motion = (button & 32) != 0;
+    event->mouse_wheel = (button & 64) != 0;
+    if (event->mouse_wheel) {
+        if ((button & 3) == 0) event->wheel_delta = 1;
+        else if ((button & 3) == 1) event->wheel_delta = -1;
+    }
+    event->shift = (button & 4) != 0;
+    event->alt = (button & 8) != 0;
+    event->ctrl = (button & 16) != 0;
+    event->mouse_x = x - 1;
+    event->mouse_y = y - 1;
+    return true;
 }
 
 size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t max_events, size_t *consumed) {
@@ -127,10 +220,18 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                 if (j >= len) break;
                 char final = data[j];
                 size_t param_len = j - (i + 2);
-                char param[32];
+                char param[128];
                 size_t copy = param_len < sizeof(param) - 1 ? param_len : sizeof(param) - 1;
                 memcpy(param, data + i + 2, copy);
                 param[copy] = '\0';
+                bool discard = false;
+                if (final == 'M' || final == 'm') {
+                    if (parse_sgr_mouse_event(param, final == 'm', &event)) {
+                        i = j + 1;
+                        events[count++] = event;
+                        continue;
+                    }
+                }
                 if (final == 'A') event.type = PI_KEY_UP;
                 else if (final == 'B') event.type = PI_KEY_DOWN;
                 else if (final == 'C') event.type = PI_KEY_RIGHT;
@@ -165,40 +266,40 @@ size_t pi_key_parse(const char *data, size_t len, pi_key_event_t *events, size_t
                         i = end + 6;
                         continue;
                     } else event.type = PI_KEY_UNKNOWN;
+                    int event_type = apply_csi_modifiers(&event, param);
+                    if (event_type == 3) discard = true;
                 } else if (final == 'u') {
-                    int code = atoi(param);
-                    if (code == 13) {
-                        int mod = 0;
-                        const char *semi = strchr(param, ';');
-                        if (semi != NULL) mod = atoi(semi + 1);
-                        if (mod == 2) event.type = PI_KEY_SHIFT_ENTER;
-                        else event.type = PI_KEY_ENTER;
-                    } else if (code == 27) event.type = PI_KEY_ESCAPE;
-                    else if (code == 127) event.type = PI_KEY_BACKSPACE;
-                    else if (code >= 32 && code <= 126) {
-                        event.type = PI_KEY_CHAR;
-                        event.text[0] = (char)code;
-                        event.text_len = 1;
-                        const char *semi = strchr(param, ';');
-                        if (semi != NULL) {
-                            int mod = atoi(semi + 1);
-                            if (mod > 1) {
-                                int bits = mod - 1;
-                                event.shift = (bits & 1) != 0;
-                                event.alt = (bits & 2) != 0;
-                                event.ctrl = (bits & 4) != 0;
+                    if (param[0] == '?') {
+                        discard = true;
+                    } else {
+                        char copy_param[128];
+                        snprintf(copy_param, sizeof(copy_param), "%s", param);
+                        char *mod_field = strchr(copy_param, ';');
+                        if (mod_field != NULL) *mod_field++ = '\0';
+                        int shifted = 0;
+                        char *key_colon = strchr(copy_param, ':');
+                        if (key_colon != NULL) shifted = atoi(key_colon + 1);
+                        int codepoint = atoi(copy_param);
+                        int modifier = 1;
+                        int event_type = 1;
+                        if (mod_field != NULL) {
+                            char *event_colon = strchr(mod_field, ':');
+                            if (event_colon != NULL) {
+                                event_type = atoi(event_colon + 1);
+                                *event_colon = '\0';
                             }
+                            modifier = atoi(mod_field);
                         }
-                        if (event.ctrl && !event.alt && code < 128) {
-                            pi_key_type_t ctrl_type = ctrl_letter_type(code);
-                            if (ctrl_type != PI_KEY_UNKNOWN) event.type = ctrl_type;
-                        }
-                    } else event.type = PI_KEY_UNKNOWN;
+                        if (event_type == 3) discard = true;
+                        else apply_kitty_key(&event, codepoint, shifted, modifier);
+                    }
                 } else event.type = PI_KEY_UNKNOWN;
                 if (final == 'A' || final == 'B' || final == 'C' || final == 'D' ||
-                    final == 'H' || final == 'F') {
-                    apply_csi_modifiers(&event, param);
+                    final == 'H' || final == 'F' || final == 'Z') {
+                    int event_type = apply_csi_modifiers(&event, param);
+                    if (event_type == 3) discard = true;
                 }
+                if (discard) { i = j + 1; continue; }
                 i = j + 1;
                 events[count++] = event;
                 continue;
@@ -319,14 +420,19 @@ int pi_terminal_open(pi_terminal_t *terminal, bool fullscreen) {
         free(saved);
     }
     terminal->active = true;
-    if (fullscreen) pi_terminal_write(terminal, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    if (fullscreen) {
+        pi_terminal_write(terminal, "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J\x1b[H");
+    }
     pi_terminal_write(terminal, "\x1b[?2004h");
+    pi_terminal_write(terminal, "\x1b[>7u");
     pi_terminal_update_size(terminal);
     return 0;
 }
 
 void pi_terminal_close(pi_terminal_t *terminal) {
     if (terminal == NULL || !terminal->active) return;
+    pi_terminal_write(terminal, "\x1b[<u");
+    if (terminal->fullscreen) pi_terminal_write(terminal, "\x1b[?1006l\x1b[?1000l");
     pi_terminal_write(terminal, "\x1b[?2004l");
     if (terminal->fullscreen) pi_terminal_write(terminal, "\x1b[?25h\x1b[?1049l");
     if (terminal->raw_enabled && terminal->saved_termios != NULL) {
@@ -1871,7 +1977,7 @@ bool pi_editor_handle_key(pi_editor_t *editor, const pi_key_event_t *key) {
             return true;
         }
         case PI_KEY_ENTER:
-            if (key->shift) return pi_editor_handle_key(editor, &(pi_key_event_t){PI_KEY_SHIFT_ENTER, "", 0, false, false, false});
+            if (key->shift) return pi_editor_handle_key(editor, &(pi_key_event_t){.type = PI_KEY_SHIFT_ENTER});
             editor->submitted = true;
             return true;
         case PI_KEY_ALT_ENTER:

@@ -269,6 +269,13 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
                strip=False, agent=cross_agent)
     check('cross-project settings apply', light_border in text, text[-4000:])
 
+    text = run('cross-project-mouse-wheel',
+               [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\x1b[<65;10;10M'),
+                (2.1, '\r'), (2.8, '/session\r')],
+               duration=3.5, agent=cross_agent)
+    check('mouse wheel moves picker selection', f'Directory: {other_project}' in text,
+          text[-4000:])
+
     text = run('missing-cwd-continue',
                [(0.8, '/resume\r'), (1.3, '\t'), (1.7, '\r'),
                 (2.7, '\r'), (3.4, '/session\r')],
@@ -297,6 +304,12 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     check('missing cwd fork creates project session', any(
         '"parentSession"' in first and f'"cwd":"{work}"' in first for first in fork_headers),
         str(fork_headers))
+
+    text = run('terminal-protocols', [(0.8, '/quit\r')], duration=1.5, strip=False)
+    check('kitty keyboard enables', '\x1b[>7u' in text, text[:2000])
+    check('mouse tracking enables', '\x1b[?1000h' in text and '\x1b[?1006h' in text, text[:2000])
+    check('terminal protocols restore', '\x1b[<u' in text and '\x1b[?1006l' in text and
+          '\x1b[?1000l' in text, text[-2000:])
 
 if failures:
     sys.exit(1)

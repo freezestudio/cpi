@@ -241,3 +241,18 @@
   choices. Forked sessions get a new session ID and retain the original.
 - Added PTY coverage for All-scope listing, cross-project cwd switching,
   project settings/theme application, missing-cwd continuation, and forking.
+
+### Terminal keyboard and mouse protocols
+
+- Fullscreen interactive mode now enables Kitty keyboard protocol flags 7
+  (disambiguate, event types, alternate keys) and SGR mouse tracking, and
+  restores both on exit/suspend/edit.
+- The key parser handles CSI-u shifted keys, repeat/release events, Unicode
+  codepoints, Super, modified Tab/Enter, Page/Home/End/Delete modifiers,
+  Kitty flag responses, and SGR mouse press/release/wheel/motion events.
+  Key releases are ignored and protocol responses are consumed silently.
+- Mouse wheel scrolls the transcript or moves overlay selection; clicking an
+  overlay item selects it and activates it on release. Alt+wheel uses the
+  larger Pi-style step.
+- Added parser and PTY coverage for Kitty sequences, SGR mouse events,
+  terminal protocol enable/restore, and wheel-driven picker navigation.

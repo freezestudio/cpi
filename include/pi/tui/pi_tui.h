@@ -52,6 +52,7 @@ typedef enum {
     PI_KEY_INSERT,
     PI_KEY_SHIFT_ENTER,
     PI_KEY_ALT_ENTER,
+    PI_KEY_MOUSE,
     PI_KEY_UNKNOWN
 } pi_key_type_t;
 
@@ -62,6 +63,14 @@ typedef struct pi_key_event {
     bool ctrl;
     bool alt;
     bool shift;
+    bool super;
+    bool mouse_release;
+    bool mouse_wheel;
+    bool mouse_motion;
+    int mouse_button;
+    int mouse_x;
+    int mouse_y;
+    int wheel_delta;
 } pi_key_event_t;
 
 typedef struct pi_terminal {

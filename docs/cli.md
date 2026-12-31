@@ -189,6 +189,13 @@ project. If the stored cwd no longer exists, the picker offers Continue in
 the current directory (asks again next time), Fork into the current directory
 with a new session ID, or Cancel.
 
+Fullscreen mode enables Kitty keyboard reporting when supported and SGR mouse
+tracking. Modified keys such as Shift+Enter/Shift+Tab and Ctrl+Shift+P report
+distinctly. The mouse wheel scrolls the transcript or moves overlay
+selection; clicking an overlay item selects it and activates it on release.
+Alt+wheel scrolls faster. Hold Shift while dragging to use native terminal
+text selection.
+
 **JSON mode** emits one compact JSON object per line. The first record is the
 session header. Subsequent records include `agent_start`, `turn_start`,
 `message_start`, `message_update`, `message_end`, `tool_execution_start`,

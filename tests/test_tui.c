@@ -15,6 +15,32 @@ int main(void) {
     CHECK(n == 3 && ev[0].type == PI_KEY_CHAR && ev[1].type == PI_KEY_BACKSPACE && ev[2].type == PI_KEY_ENTER, "chars");
     n = pi_key_parse("\x1b[13;2u", 7, ev, 8, &consumed);
     CHECK(n == 1 && ev[0].type == PI_KEY_SHIFT_ENTER, "shift enter kitty");
+    n = pi_key_parse("\x1b[9;2u", sizeof("\x1b[9;2u") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_TAB && ev[0].shift, "shift tab kitty");
+    n = pi_key_parse("\x1b[5;2~", sizeof("\x1b[5;2~") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_PAGE_UP && ev[0].shift, "modified page up");
+    n = pi_key_parse("\x1b[97:65;2u", sizeof("\x1b[97:65;2u") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_CHAR && strcmp(ev[0].text, "A") == 0, "kitty shifted key");
+    n = pi_key_parse("\x1b[97;1:2u", sizeof("\x1b[97;1:2u") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_CHAR && strcmp(ev[0].text, "a") == 0, "kitty repeat key");
+    n = pi_key_parse("\x1b[97;1:3u", sizeof("\x1b[97;1:3u") - 1, ev, 8, &consumed);
+    CHECK(n == 0 && consumed == sizeof("\x1b[97;1:3u") - 1, "kitty release ignored");
+    n = pi_key_parse("\x1b[5;2:3~", sizeof("\x1b[5;2:3~") - 1, ev, 8, &consumed);
+    CHECK(n == 0 && consumed == sizeof("\x1b[5;2:3~") - 1, "functional release ignored");
+    n = pi_key_parse("\x1b[?7u", sizeof("\x1b[?7u") - 1, ev, 8, &consumed);
+    CHECK(n == 0 && consumed == sizeof("\x1b[?7u") - 1, "kitty flag response ignored");
+    n = pi_key_parse("\x1b[97;9u", sizeof("\x1b[97;9u") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_CHAR && ev[0].super, "kitty super modifier");
+    n = pi_key_parse("\x1b[233u", sizeof("\x1b[233u") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_CHAR && ev[0].text_len == 2 &&
+          (unsigned char)ev[0].text[0] == 0xc3 && (unsigned char)ev[0].text[1] == 0xa9,
+          "kitty unicode key");
+    n = pi_key_parse("\x1b[<64;10;5M", sizeof("\x1b[<64;10;5M") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_MOUSE && ev[0].mouse_wheel &&
+          ev[0].wheel_delta == 1 && ev[0].mouse_x == 9 && ev[0].mouse_y == 4,
+          "sgr wheel up");
+    n = pi_key_parse("\x1b[<0;10;5m", sizeof("\x1b[<0;10;5m") - 1, ev, 8, &consumed);
+    CHECK(n == 1 && ev[0].type == PI_KEY_MOUSE && ev[0].mouse_release, "sgr mouse release");
     n = pi_key_parse("\x1b[Z", 3, ev, 8, &consumed);
     CHECK(n == 1 && ev[0].type == PI_KEY_TAB && ev[0].shift, "shift tab");
     n = pi_key_parse("\n", 1, ev, 8, &consumed);
@@ -30,28 +56,28 @@ int main(void) {
     pi_input_t input;
     pi_input_init(&input);
     pi_input_set_text(&input, "abc");
-    pi_key_event_t left = {PI_KEY_LEFT, "", 0, false, false, false};
+    pi_key_event_t left = {.type = PI_KEY_LEFT};
     pi_input_handle_key(&input, &left);
-    pi_key_event_t x = {PI_KEY_CHAR, "X", 1, false, false, false};
+    pi_key_event_t x = {.type = PI_KEY_CHAR, .text = "X", .text_len = 1};
     pi_input_handle_key(&input, &x);
     CHECK(strcmp(input.text, "abXc") == 0, "input insert");
     pi_input_free(&input);
     pi_editor_t editor;
     pi_editor_init(&editor);
     pi_editor_set_text(&editor, "line1\nline2");
-    pi_key_event_t back = {PI_KEY_BACKSPACE, "", 0, false, false, false};
+    pi_key_event_t back = {.type = PI_KEY_BACKSPACE};
     pi_editor_handle_key(&editor, &back);
     char *text = pi_editor_get_text(&editor);
     CHECK(strcmp(text, "line1\nline") == 0, "editor edit");
     free(text);
     pi_editor_set_text(&editor, "hello");
-    pi_key_event_t ctrl_j = {PI_KEY_CTRL_J, "", 0, false, false, false};
+    pi_key_event_t ctrl_j = {.type = PI_KEY_CTRL_J};
     pi_editor_handle_key(&editor, &ctrl_j);
     text = pi_editor_get_text(&editor);
     CHECK(strcmp(text, "hello\n") == 0, "editor ctrl+j newline");
     free(text);
     pi_editor_set_text(&editor, "hello");
-    pi_key_event_t ctrl_o = {PI_KEY_CTRL_O, "", 0, true, false, false};
+    pi_key_event_t ctrl_o = {.type = PI_KEY_CTRL_O, .ctrl = true};
     pi_editor_handle_key(&editor, &ctrl_o);
     text = pi_editor_get_text(&editor);
     CHECK(strcmp(text, "hello") == 0, "editor ctrl+o does not insert newline");
@@ -63,7 +89,7 @@ int main(void) {
     CHECK(strcmp(text, "aX\xc3\xa9") == 0, "editor utf8 cursor");
     free(text);
     pi_editor_set_text(&editor, "one two");
-    pi_key_event_t ctrl_w = {PI_KEY_CTRL_W, "", 0, true, false, false};
+    pi_key_event_t ctrl_w = {.type = PI_KEY_CTRL_W, .ctrl = true};
     pi_editor_handle_key(&editor, &ctrl_w);
     text = pi_editor_get_text(&editor);
     CHECK(strcmp(text, "one ") == 0, "editor delete word");
@@ -85,7 +111,7 @@ int main(void) {
     pi_select_list_add(&list, "alpha", "first", "a");
     pi_select_list_add(&list, "beta", "second", "b");
     pi_select_list_apply_filter(&list);
-    pi_select_list_handle_key(&list, &(pi_key_event_t){PI_KEY_DOWN, "", 0, false, false, false});
+    pi_select_list_handle_key(&list, &(pi_key_event_t){.type = PI_KEY_DOWN});
     CHECK(strcmp(pi_select_list_selected(&list)->value, "b") == 0, "select");
     free(pi_select_list_render(&list, NULL));
     pi_select_list_free(&list);
