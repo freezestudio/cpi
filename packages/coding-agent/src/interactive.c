@@ -93,22 +93,148 @@ static bool tui_terminal_is_light(void) {
     return index >= 7;
 }
 
-static bool tui_theme_is_light(const char *name) {
-    if (name == NULL || name[0] == '\0' || strcmp(name, "system") == 0) return tui_terminal_is_light();
-    const char *slash = strchr(name, '/');
-    if (slash != NULL) {
-        const char *chosen = tui_terminal_is_light() ? name : slash + 1;
-        size_t len = tui_terminal_is_light() ? (size_t)(slash - name) : strlen(chosen);
-        char *theme = pi_strndup(chosen, len);
-        bool light = strcmp(theme, "light") == 0;
-        free(theme);
-        return light;
-    }
-    return strcmp(name, "light") == 0;
-}
-
 static void tui_apply_theme(bool light) {
     TUI_PALETTE = light ? TUI_LIGHT_PALETTE : TUI_DARK_PALETTE;
+}
+
+static void tui_color_from_xterm(int index, tui_color_t *color) {
+    static const int base[16][3] = {
+        {0, 0, 0}, {128, 0, 0}, {0, 128, 0}, {128, 128, 0},
+        {0, 0, 128}, {128, 0, 128}, {0, 128, 128}, {192, 192, 192},
+        {128, 128, 128}, {255, 0, 0}, {0, 255, 0}, {255, 255, 0},
+        {0, 0, 255}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255}
+    };
+    static const int levels[6] = {0, 95, 135, 175, 215, 255};
+    if (index < 0) index = 0;
+    if (index > 255) index = 255;
+    color->c256 = index;
+    if (index < 16) {
+        color->r = base[index][0];
+        color->g = base[index][1];
+        color->b = base[index][2];
+        return;
+    }
+    if (index < 232) {
+        int value = index - 16;
+        color->r = levels[value / 36];
+        color->g = levels[(value / 6) % 6];
+        color->b = levels[value % 6];
+        return;
+    }
+    color->r = color->g = color->b = 8 + (index - 232) * 10;
+}
+
+static void tui_apply_pi_theme(const pi_theme_t *theme) {
+    tui_palette_t palette;
+    tui_color_from_xterm(theme->text_fg, &palette.text);
+    tui_color_from_xterm(theme->muted_fg, &palette.muted);
+    tui_color_from_xterm(theme->muted_fg, &palette.dim);
+    tui_color_from_xterm(theme->accent_fg, &palette.accent);
+    tui_color_from_xterm(theme->border_fg, &palette.border);
+    tui_color_from_xterm(theme->success_fg, &palette.success);
+    tui_color_from_xterm(theme->error_fg, &palette.error);
+    tui_color_from_xterm(theme->warning_fg, &palette.warning);
+    tui_color_from_xterm(theme->error_fg, &palette.coral);
+    tui_color_from_xterm(theme->md_heading, &palette.yellow);
+    tui_color_from_xterm(theme->md_link, &palette.blue);
+    tui_color_from_xterm(theme->md_code_block, &palette.green);
+    tui_color_from_xterm(theme->md_code, &palette.violet);
+    tui_color_from_xterm(theme->accent_bg, &palette.user_bg);
+    TUI_PALETTE = palette;
+}
+
+static bool tui_find_custom_theme(const pi_ca_resources_t *resources, const char *name, pi_theme_t *out) {
+    if (name == NULL || name[0] == '\0') return false;
+    if (pi_path_is_file(name)) return pi_theme_load(out, name) == 0;
+    if (resources == NULL) return false;
+    for (size_t i = 0; i < resources->themes.count; ++i) {
+        const char *path = resources->themes.items[i];
+        if (pi_path_is_dir(path)) {
+            char *direct = pi_path_join(path, name);
+            if (pi_path_is_file(direct) && pi_theme_load(out, direct) == 0) {
+                free(direct);
+                return true;
+            }
+            free(direct);
+            char *json = pi_asprintf("%s/%s.json", path, name);
+            if (pi_path_is_file(json) && pi_theme_load(out, json) == 0) {
+                free(json);
+                return true;
+            }
+            free(json);
+            continue;
+        }
+        pi_theme_t candidate;
+        if (pi_theme_load(&candidate, path) == 0 && strcmp(candidate.name, name) == 0) {
+            *out = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tui_apply_theme_name(const pi_ca_resources_t *resources, const char *name) {
+    if (name == NULL || name[0] == '\0' || strcmp(name, "system") == 0) {
+        tui_apply_theme(tui_terminal_is_light());
+        return true;
+    }
+    if (strcmp(name, "light") == 0) {
+        tui_apply_theme(true);
+        return true;
+    }
+    if (strcmp(name, "dark") == 0) {
+        tui_apply_theme(false);
+        return true;
+    }
+    pi_theme_t custom;
+    if (tui_find_custom_theme(resources, name, &custom)) {
+        tui_apply_pi_theme(&custom);
+        return true;
+    }
+    tui_apply_theme(tui_terminal_is_light());
+    return false;
+}
+
+static char *tui_theme_setting_name(const char *setting) {
+    if (setting == NULL || setting[0] == '\0') return pi_strdup("system");
+    const char *slash = strchr(setting, '/');
+    if (slash != NULL) {
+        const char *chosen = tui_terminal_is_light() ? setting : slash + 1;
+        size_t len = tui_terminal_is_light() ? (size_t)(slash - setting) : strlen(chosen);
+        return pi_strndup(chosen, len);
+    }
+    return pi_strdup(setting);
+}
+
+static char *tui_theme_cycle_name(const pi_ca_resources_t *resources, const char *current) {
+    pi_strlist_t names;
+    pi_strlist_init(&names);
+    pi_strlist_push(&names, "system");
+    pi_strlist_push(&names, "light");
+    pi_strlist_push(&names, "dark");
+    pi_strlist_push(&names, "light/dark");
+    if (resources != NULL) {
+        for (size_t i = 0; i < resources->themes.count; ++i) {
+            const char *path = resources->themes.items[i];
+            if (pi_path_is_dir(path)) continue;
+            pi_theme_t theme;
+            if (pi_theme_load(&theme, path) != 0) continue;
+            if (theme.name[0] == '\0' || strcmp(theme.name, "system") == 0 ||
+                strcmp(theme.name, "light") == 0 || strcmp(theme.name, "dark") == 0 ||
+                strcmp(theme.name, "light/dark") == 0) continue;
+            if (!pi_strlist_contains(&names, theme.name)) pi_strlist_push(&names, theme.name);
+        }
+    }
+    size_t next = 0;
+    for (size_t i = 0; current != NULL && i < names.count; ++i) {
+        if (strcmp(names.items[i], current) == 0) {
+            next = (i + 1) % names.count;
+            break;
+        }
+    }
+    char *result = pi_strdup(names.items[next]);
+    pi_strlist_free(&names);
+    return result;
 }
 
 #define TUI_ATTR_BOLD 1
@@ -2476,6 +2602,18 @@ static void tui_setting_format(tui_ui_t *ui, const tui_setting_def_t *def, char 
 
 static void tui_setting_apply(tui_ui_t *ui, const tui_setting_def_t *def) {
     pi_json *json_value = NULL;
+    if (def->field == TUI_SET_THEME) {
+        char current[128];
+        tui_setting_current_string(ui, def, current, sizeof(current));
+        char *next = tui_theme_cycle_name(&ui->runtime->resources, current);
+        tui_apply_theme_name(&ui->runtime->resources, next);
+        pi_json *saved = pi_json_new_cstr(next);
+        tui_save_setting_value(ui, def->key, saved);
+        pi_json_free(saved);
+        free(next);
+        tui_rebuild_transcript(ui);
+        return;
+    }
     if (def->type == TUI_SETTING_ENUM) {
         char current[128];
         tui_setting_current_string(ui, def, current, sizeof(current));
@@ -2502,10 +2640,6 @@ static void tui_setting_apply(tui_ui_t *ui, const tui_setting_def_t *def) {
             case TUI_SET_DOUBLE_ESCAPE:
                 free(ui->double_escape_action);
                 ui->double_escape_action = pi_strdup(next_value);
-                break;
-            case TUI_SET_THEME:
-                tui_apply_theme(tui_theme_is_light(next_value));
-                tui_rebuild_transcript(ui);
                 break;
             default: break;
         }
@@ -4693,7 +4827,9 @@ static void tui_apply_runtime_settings(tui_ui_t *ui) {
     const char *theme = runtime->options->use_theme != NULL && runtime->options->use_theme[0] != '\0'
         ? runtime->options->use_theme
         : pi_ca_settings_string(settings, "theme", "system");
-    tui_apply_theme(tui_theme_is_light(theme));
+    char *theme_name = tui_theme_setting_name(theme);
+    tui_apply_theme_name(&runtime->resources, theme_name);
+    free(theme_name);
 }
 
 static void tui_init_state(tui_ui_t *ui, pi_ca_runtime_t *runtime) {

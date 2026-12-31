@@ -218,6 +218,7 @@ Headers: `pi/tui/pi_tui.h`, `pi/tui/pi_fuzzy.h`.
   Kitty CSI-u modifiers/alternate keys/release events, and SGR mouse events
 - Differential screen buffer with resize and fullscreen redraw
 - Themes (markdown and syntax color tokens, variable/OKHSL/OKLCH resolution), ANSI styling, markdown rendering (headings, lists, tables, blockquotes, links, emphasis, fenced code), and multi-language syntax highlighting
+- Interactive TUI mapping of parsed pi theme JSON onto its semantic palette
 - Single-line input, multiline editor with history, fuzzy select list, scroll
   view, loader frames, UTF-8 width and truncation, and constrained editor range
   replacement for completion insertion

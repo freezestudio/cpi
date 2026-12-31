@@ -208,6 +208,40 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-') as temp:
     saved = json.loads((root / 'agent-theme-switch' / 'settings.json').read_text())
     check('theme switch persists', saved.get('theme') == 'light', str(saved))
 
+    custom_agent = root / 'agent-custom-theme'
+    (custom_agent / 'themes').mkdir(parents=True)
+    custom_theme = {
+        'name': 'custom',
+        'appearance': 'light',
+        'colors': {
+            'text': '#112233',
+            'muted': '#445566',
+            'accent': '#ff00ff',
+            'border': '#ff0000',
+            'success': '#00ff00',
+            'error': '#ff0000',
+            'warning': '#ffff00',
+            'userMessageBg': '#0000ff',
+            'mdHeading': '#ffff00',
+            'mdLink': '#0000ff',
+            'mdCode': '#ff00ff',
+            'mdCodeBlock': '#00ff00',
+        },
+    }
+    (custom_agent / 'themes' / 'custom.json').write_text(json.dumps(custom_theme))
+    custom_border = '38;2;255;0;0'
+    text = run('custom-theme', [], duration=1.5, strip=False, agent=custom_agent,
+               settings={'theme': 'custom'})
+    check('custom theme setting loads', custom_border in text, text[:2000])
+
+    text = run('custom-theme-cycle',
+               [(0.8, '/settings\r'), (1.3, 'Theme'), (1.8, '\x1b[B'), (2.1, '\r')],
+               duration=2.8, strip=False, agent=custom_agent,
+               settings={'theme': 'light/dark'})
+    check('custom theme enters settings cycle', custom_border in text, text[-4000:])
+    saved = json.loads((custom_agent / 'settings.json').read_text())
+    check('custom theme cycle persists', saved.get('theme') == 'custom', str(saved))
+
     scoped_settings = {'enabledModels': ['openai/gpt-4o', 'openai/gpt-4o-mini']}
     text = run('scoped-models-menu', [(0.8, '/scoped-models\r')], duration=2.0,
                settings=scoped_settings)

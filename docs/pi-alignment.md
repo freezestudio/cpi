@@ -125,6 +125,10 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   alternate/Unicode/modified keys (including Shift+Tab, Shift+Enter, Super and
   modified navigation keys), and supports wheel scrolling plus overlay
   selection/activation by click.
+- Custom pi theme JSON files are loaded through `pi_theme_load` and mapped
+  onto the interactive TUI's semantic palette. Discovered custom names are
+  included in the `/settings` Theme cycle, and `--use-theme` can select a
+  custom theme or a paired light/dark theme.
 
 ## Known differences
 
@@ -149,10 +153,12 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
 - Transcript search is line-based and previews the active line; it does not
-  yet highlight every visible occurrence inline. Custom theme files and live
-  terminal color queries are not implemented; `system` uses `COLORFGBG` and
-  falls back to dark. `@file` completion inserts quoted paths with spaces, but
-  does not continue completion inside an already-quoted path.
+  yet highlight every visible occurrence inline. Live terminal color queries
+  are not implemented; `system` uses `COLORFGBG` and falls back to dark.
+  `@file` completion inserts quoted paths with spaces, but does not continue
+  completion inside an already-quoted path. Custom theme colors pass through
+  the existing 256-color theme parser and are approximated in truecolor
+  terminals.
 - The scoped-model selector does not yet model per-model thinking-level pins,
   reorder entries, or show unavailable configured IDs; `--models`/glob
   matching remains cpi's simple matcher rather than Pi's minimatch resolver.

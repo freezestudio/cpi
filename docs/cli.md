@@ -166,7 +166,10 @@ navigate results and `Esc` closes the panel.
 The Theme setting supports `system`, `light`, `dark`, and `light/dark` pairs.
 The terminal appearance is taken from `COLORFGBG` when available, and
 `--use-theme` overrides the initial theme without changing saved settings.
-Changing Theme in `/settings` applies immediately and is persisted.
+Changing Theme in `/settings` applies immediately and is persisted. Custom
+pi theme JSON files discovered from `<agent-dir>/themes`, trusted project
+themes, `--theme <path>`, or the `themes` setting appear in the Theme cycle
+and can be selected by name with `--use-theme`.
 
 Slash commands include `/settings` (35 Pi-aligned settings), `/model`,
 `/thinking`, `/scoped-models`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`,

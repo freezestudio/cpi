@@ -256,3 +256,14 @@
   larger Pi-style step.
 - Added parser and PTY coverage for Kitty sequences, SGR mouse events,
   terminal protocol enable/restore, and wheel-driven picker navigation.
+
+### Custom theme files
+
+- `--theme`, discovered `<agent-dir>/themes` and project theme files, and
+  `--use-theme` now load pi theme JSON through `pi_theme_load` and map the
+  parsed palette onto the interactive TUI's semantic colors.
+- `/settings` Theme cycling includes discovered custom theme names, persists
+  the selected name, and `--use-theme` can select a custom theme or a
+  light/dark pair. Custom colors use the existing 256-color theme parser.
+- Added PTY coverage for loading a custom theme from settings and for cycling
+  to and persisting a custom theme through `/settings`.
