@@ -126,6 +126,9 @@
 
 ### Glob matching
 
+- Added whole-pattern leading `!` negation (including repeated `!!` prefixes)
+  to `pi_glob_match` and `pi_glob_has_magic`, while `!(...)` remains an
+  extglob group.
 - Added extglob groups (`@(a|b)`, `?(a|b)`, `+(a|b)`, `*(a|b)`, `!(a|b)`) with
   `|` alternatives, nested groups, and pathname-segment scoping to the shared
   glob matcher and `pi_glob_has_magic`, covering model scopes, tool patterns,

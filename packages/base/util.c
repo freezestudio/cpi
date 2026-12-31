@@ -228,7 +228,8 @@ bool pi_glob_has_magic(const char *pattern) {
             continue;
         }
         if (*p == '*' || *p == '?' || *p == '[' || *p == '{') return true;
-        if ((*p == '@' || *p == '+' || *p == '!') && p[1] == '(') return true;
+        if (*p == '!') return true;
+        if ((*p == '@' || *p == '+') && p[1] == '(') return true;
     }
     return false;
 }
@@ -677,12 +678,18 @@ static bool glob_match_expanded(const char *pattern, const char *text, glob_expa
 
 bool pi_glob_match(const char *pattern, const char *text, unsigned flags) {
     if (pattern == NULL || text == NULL) return false;
+    bool negate = false;
+    while (pattern[0] == '!' && pattern[1] != '(') {
+        negate = !negate;
+        pattern++;
+    }
     glob_expand_context_t ctx;
     ctx.budget = 2048;
     ctx.depth = 0;
     ctx.steps = 200000;
     ctx.flags = flags;
-    return glob_match_expanded(pattern, text, &ctx);
+    bool matched = glob_match_expanded(pattern, text, &ctx);
+    return negate ? !matched : matched;
 }
 
 void pi_glob_split_patterns(const char *text, pi_strlist_t *out) {

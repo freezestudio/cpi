@@ -100,6 +100,14 @@ int main(void) {
     CHECK(pi_glob_match("@(GPT-4o|gpt-4.1)", "gpt-4o", PI_GLOB_CASE_INSENSITIVE), "glob extglob nocase");
     CHECK(pi_glob_has_magic("@(a|b)") && pi_glob_has_magic("+(a)") && pi_glob_has_magic("!(a)"),
           "glob extglob magic detection");
+    CHECK(pi_glob_match("!*.md", "note.txt", 0), "glob leading negation matches");
+    CHECK(!pi_glob_match("!*.md", "note.md", 0), "glob leading negation rejects");
+    CHECK(pi_glob_match("!!*.md", "note.md", 0), "glob double negation matches");
+    CHECK(!pi_glob_match("!!*.md", "note.txt", 0), "glob double negation rejects");
+    CHECK(pi_glob_match("!openai/gpt-4o", "anthropic/claude", 0), "glob negated exact pattern");
+    CHECK(!pi_glob_match("!openai/gpt-4o", "openai/gpt-4o", 0), "glob negated exact pattern reject");
+    CHECK(pi_glob_match("\\!literal", "!literal", 0), "glob escaped bang literal");
+    CHECK(pi_glob_has_magic("!*.md") && !pi_glob_has_magic("\\!literal"), "glob negation magic detection");
     CHECK(pi_glob_has_magic("{a,b}") && pi_glob_has_magic("[ab]") && !pi_glob_has_magic("literal"), "glob magic detection");
     pi_strlist_t patterns;
     pi_strlist_init(&patterns);

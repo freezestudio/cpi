@@ -203,8 +203,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   matching supports a minimatch-style subset (`*`, `?`, `**`, character
   classes, brace lists, numeric/alpha ranges, escaping, case-insensitive
   matching, and nested extglob forms `@(...)`, `?(...)`, `+(...)`, `*(...)`,
-  and `!(...)`). Leading `!` negation of a whole pattern is not implemented;
-  `!(...)` is always treated as an extglob group.
+  and `!(...)`). Leading `!` prefixes negate the whole pattern (with `!!`
+  toggling back), while `!(...)` at the start is always treated as an extglob
+  group.
 - TUI markdown rendering covers headings, lists, tables, blockquotes, code
   fences, links, emphasis/strikethrough and common language syntax coloring,
   but it is not full `marked`/highlight.js grammar parity; chord HTTP/plugin
