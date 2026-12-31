@@ -14,6 +14,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <bcrypt.h>
+#endif
 
 void *pi_malloc(size_t size) {
     void *ptr = malloc(size == 0 ? 1 : size);
@@ -292,22 +295,60 @@ void pi_strlist_sort(pi_strlist_t *list) {
 }
 
 char *pi_home_dir(void) {
+#ifdef _WIN32
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') return pi_strdup(home);
+    const char *profile = getenv("USERPROFILE");
+    if (profile != NULL && profile[0] != '\0') return pi_strdup(profile);
+    const char *drive = getenv("HOMEDRIVE");
+    const char *path = getenv("HOMEPATH");
+    if (drive != NULL && path != NULL) return pi_asprintf("%s%s", drive, path);
+    return pi_strdup(".");
+#else
     const char *home = getenv("HOME");
     if (home != NULL && home[0] != '\0') return pi_strdup(home);
     const char *user = getenv("USER");
     if (user != NULL) return pi_asprintf("/home/%s", user);
     return pi_strdup("/tmp");
+#endif
+}
+
+static void pi_path_slashes(char *text) {
+#ifdef _WIN32
+    for (; text != NULL && *text != '\0'; ++text) {
+        if (*text == '\\') *text = '/';
+    }
+#else
+    (void)text;
+#endif
 }
 
 char *pi_temp_dir(void) {
     const char *tmp = getenv("TMPDIR");
     if (tmp != NULL && tmp[0] != '\0') return pi_strdup(tmp);
+#ifdef _WIN32
+    const char *temp = getenv("TEMP");
+    if (temp != NULL && temp[0] != '\0') {
+        char *slashed = pi_strdup(temp);
+        pi_path_slashes(slashed);
+        return slashed;
+    }
+    const char *tmp2 = getenv("TMP");
+    if (tmp2 != NULL && tmp2[0] != '\0') {
+        char *slashed = pi_strdup(tmp2);
+        pi_path_slashes(slashed);
+        return slashed;
+    }
+    return pi_strdup(".");
+#else
     return pi_strdup("/tmp");
+#endif
 }
 
 char *pi_cwd(void) {
     char buffer[4096];
     if (getcwd(buffer, sizeof(buffer)) == NULL) return pi_strdup(".");
+    pi_path_slashes(buffer);
     return pi_strdup(buffer);
 }
 
@@ -323,7 +364,15 @@ char *pi_path_expand_home(const char *path) {
 }
 
 bool pi_path_is_absolute(const char *path) {
-    return path != NULL && path[0] == '/';
+    if (path == NULL) return false;
+#ifdef _WIN32
+    if (path[0] == '/' || path[0] == '\\') return true;
+    if (isalpha((unsigned char)path[0]) && path[1] == ':' &&
+        (path[2] == '/' || path[2] == '\\')) return true;
+    return false;
+#else
+    return path[0] == '/';
+#endif
 }
 
 char *pi_path_join(const char *left, const char *right) {
@@ -331,12 +380,15 @@ char *pi_path_join(const char *left, const char *right) {
     if (right == NULL || right[0] == '\0') return pi_strdup(left);
     if (pi_path_is_absolute(right)) return pi_strdup(right);
     size_t llen = strlen(left);
+#ifdef _WIN32
+    bool slash = left[llen - 1] == '/' || left[llen - 1] == '\\';
+#else
     bool slash = left[llen - 1] == '/';
+#endif
     return pi_asprintf("%s%s%s", left, slash ? "" : "/", right);
 }
 
-char *pi_path_dirname(const char *path) {
-    if (path == NULL || path[0] == '\0') return pi_strdup(".");
+static char *path_dirname_slashed(const char *path) {
     size_t len = strlen(path);
     while (len > 1 && path[len - 1] == '/') len--;
     size_t end = len;
@@ -346,8 +398,7 @@ char *pi_path_dirname(const char *path) {
     return pi_strndup(path, end == 0 ? 1 : end);
 }
 
-char *pi_path_basename(const char *path) {
-    if (path == NULL || path[0] == '\0') return pi_strdup("");
+static char *path_basename_slashed(const char *path) {
     size_t len = strlen(path);
     while (len > 1 && path[len - 1] == '/') len--;
     size_t start = len;
@@ -355,8 +406,82 @@ char *pi_path_basename(const char *path) {
     return pi_strndup(path + start, len - start);
 }
 
+char *pi_path_dirname(const char *path) {
+    if (path == NULL || path[0] == '\0') return pi_strdup(".");
+#ifdef _WIN32
+    char *copy = pi_strdup(path);
+    pi_path_slashes(copy);
+    char *result = path_dirname_slashed(copy);
+    free(copy);
+    return result;
+#else
+    return path_dirname_slashed(path);
+#endif
+}
+
+char *pi_path_basename(const char *path) {
+    if (path == NULL || path[0] == '\0') return pi_strdup("");
+#ifdef _WIN32
+    char *copy = pi_strdup(path);
+    pi_path_slashes(copy);
+    char *result = path_basename_slashed(copy);
+    free(copy);
+    return result;
+#else
+    return path_basename_slashed(path);
+#endif
+}
+
 char *pi_path_normalize(const char *path) {
     if (path == NULL) return NULL;
+#ifdef _WIN32
+    char *copy = pi_strdup(path);
+    pi_path_slashes(copy);
+    char drive[3] = {0, 0, 0};
+    const char *p = copy;
+    if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+        drive[0] = p[0];
+        drive[1] = ':';
+        p += 2;
+    }
+    bool absolute = p[0] == '/';
+    pi_strlist_t parts;
+    pi_strlist_init(&parts);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1 && start[0] == '.') continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (parts.count > 0 && strcmp(parts.items[parts.count - 1], "..") != 0) {
+                free(parts.items[--parts.count]);
+            } else if (!absolute && drive[0] == '\0') {
+                pi_strlist_push(&parts, "..");
+            }
+            continue;
+        }
+        char *part = pi_strndup(start, len);
+        pi_strlist_push_owned(&parts, part);
+    }
+    pi_buf_t buf;
+    pi_buf_init(&buf);
+    if (drive[0] != '\0') {
+        pi_buf_append_n(&buf, drive, 2);
+        pi_buf_append_char(&buf, '/');
+    } else if (absolute) {
+        pi_buf_append_char(&buf, '/');
+    }
+    for (size_t i = 0; i < parts.count; ++i) {
+        if (i > 0) pi_buf_append_char(&buf, '/');
+        pi_buf_append(&buf, parts.items[i]);
+    }
+    if (buf.len == 0) pi_buf_append_char(&buf, '.');
+    pi_strlist_free(&parts);
+    free(copy);
+    return pi_buf_steal(&buf);
+#else
     bool absolute = path[0] == '/';
     pi_strlist_t parts;
     pi_strlist_init(&parts);
@@ -389,6 +514,7 @@ char *pi_path_normalize(const char *path) {
     if (buf.len == 0) pi_buf_append_char(&buf, '.');
     pi_strlist_free(&parts);
     return pi_buf_steal(&buf);
+#endif
 }
 
 char *pi_path_absolute_at(const char *path, const char *base) {
@@ -598,16 +724,24 @@ void pi_format_iso_now(char *out, size_t out_size) {
 
 void pi_random_hex(char *out, size_t bytes) {
     static const char *hex = "0123456789abcdef";
-    FILE *fp = fopen("/dev/urandom", "rb");
     unsigned char buffer[64];
     if (bytes > sizeof(buffer)) bytes = sizeof(buffer);
     size_t got = 0;
+#ifdef _WIN32
+    if (BCryptGenRandom(NULL, buffer, (ULONG)bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        got = bytes;
+    }
+#else
+    FILE *fp = fopen("/dev/urandom", "rb");
     if (fp != NULL) {
         got = fread(buffer, 1, bytes, fp);
         fclose(fp);
     }
+#endif
     if (got < bytes) {
-        uint64_t seed = pi_now_ms() ^ (uint64_t)getpid();
+        /* Last-resort fallback: mix time, pid and the address of a stack value
+         * so consecutive calls do not repeat within the same millisecond. */
+        uint64_t seed = pi_now_ms() ^ ((uint64_t)getpid() << 16) ^ (uint64_t)(uintptr_t)&seed;
         for (size_t i = got; i < bytes; ++i) {
             seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
             buffer[i] = (unsigned char)(seed >> 33);

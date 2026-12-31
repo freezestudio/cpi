@@ -1102,6 +1102,12 @@ static int run_prompt_modes(pi_ca_runtime_t *runtime, const pi_ca_cli_options_t 
 }
 
 int pi_cli_main(int argc, char **argv) {
+#ifdef _WIN32
+    /* Keep protocol streams (JSON/RPC/MCP/stdio) byte-exact: no CRLF translation. */
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     pi_ca_cli_options_t options;
     pi_ca_cli_options_init(&options);
     int exit_code = 0;

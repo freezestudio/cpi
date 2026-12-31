@@ -282,29 +282,47 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
     proc.stdin.write(json.dumps({"id": "s", "type": "get_state"}).encode() + b"\n")
     proc.stdin.write(json.dumps({"id": "t", "type": "steer", "message": "steer-async"}).encode() + b"\n")
     proc.stdin.flush()
-    buffer = b""
+    pending = [b""]
     async_records = []
+    async_lock = threading.Lock()
+    reader_done = threading.Event()
+
+    def read_rpc_async():
+        # A reader thread works on POSIX pipes and Windows anonymous pipes
+        # alike (select.select() is not supported for pipes on Windows).
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                with async_lock:
+                    pending[0] += chunk
+                    while b"\n" in pending[0]:
+                        raw_line, pending[0] = pending[0].split(b"\n", 1)
+                        if not raw_line.strip():
+                            continue
+                        try:
+                            record = json.loads(raw_line)
+                        except Exception:
+                            continue
+                        async_records.append(record)
+        except OSError:
+            pass
+        finally:
+            reader_done.set()
+
+    reader = threading.Thread(target=read_rpc_async, daemon=True)
+    reader.start()
     deadline = time.time() + 10
     settled = False
     while time.time() < deadline and not settled:
-        ready, _, _ = select.select([proc.stdout], [], [], 0.2)
-        if not ready:
-            continue
-        chunk = os.read(proc.stdout.fileno(), 65536)
-        if not chunk:
-            break
-        buffer += chunk
-        while b"\n" in buffer:
-            raw_line, buffer = buffer.split(b"\n", 1)
-            if not raw_line.strip():
-                continue
-            try:
-                record = json.loads(raw_line)
-            except Exception:
-                continue
-            async_records.append(record)
-            if record.get("type") == "agent_settled":
-                settled = True
+        with async_lock:
+            settled = any(r.get("type") == "agent_settled" for r in async_records)
+        if not settled:
+            if reader_done.is_set():
+                break
+            time.sleep(0.02)
+    reader.join(timeout=2)
     async_responses = {r.get("id"): r for r in async_records if r.get("type") == "response"}
     check("rpc async state streaming", async_responses.get("s", {}).get("success") is True and
           async_responses.get("s", {}).get("data", {}).get("isStreaming") is True,
@@ -334,7 +352,7 @@ with tempfile.TemporaryDirectory(prefix="pi-e2e-") as temp:
         proc.stdout.close()
 
     # MCP tool exposure: default codemode exposure is reachable from codemode scripts.
-    mcp_config = {"mcpServers": {"demo": {"command": "python3", "args": [str(Path(__file__).with_name("mcp_mock_server.py"))]}}}
+    mcp_config = {"mcpServers": {"demo": {"command": sys.executable, "args": [str(Path(__file__).with_name("mcp_mock_server.py"))]}}}
     (agent / "mcp.json").write_text(json.dumps(mcp_config))
     result = run(["--mode", "json", "--no-session", "--provider", "myapi", "--model", "mymodel", "tool:mcp-codemode"], sess_env)
     mcp_events = []

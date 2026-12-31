@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Platform
+
+- Added native Windows (MSVC) support. New files
+  `include/pi/base/pi_compat.h`, `include/compat/win32/*` and
+  `packages/base/src/pi_win32.c` provide the POSIX interfaces used by the
+  sources: `CreateProcess`-based spawn/wait/pipes with timeout termination,
+  SRW-lock-backed pthread primitives, CRT-backed `poll`/`dirent`/`termios`/
+  `ioctl`, a portable POSIX ERE implementation, and Windows CRT wrappers.
+- Windows path handling now understands drive-letter/UNC paths, normalizes to
+  forward slashes internally, and uses `%TEMP%`/`%USERPROFILE%` for temp/home.
+- UUID/random generation uses `BCryptGenRandom` on Windows (the `/dev/urandom`
+  fallback re-seeded per call produced duplicate span IDs in the same ms and
+  could exhaust telemetry render recursion, which is now depth-guarded).
+- `pi` and `pi-env` switch standard streams to binary mode on Windows so JSON,
+  RPC, MCP and `pi-env` sync lines are byte-exact (no CRLF translation).
+- CMake no longer links `m` on MSVC; build and tests pass on Windows with
+  Visual Studio 2026 / MSVC 19.52 / Ninja. See `BUILDING.md`.
+
 ## v1.12.0 — C monorepo reorganization and Pi alignment
 
 ### Architecture

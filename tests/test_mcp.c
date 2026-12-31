@@ -7,6 +7,10 @@
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); return 1; } } while (0)
 
+#ifndef MCP_PYTHON
+#define MCP_PYTHON "python3"
+#endif
+
 int main(void) {
     char temp[] = "/tmp/pi-mcp-XXXXXX";
     if (mkdtemp(temp) == NULL) { perror("mkdtemp"); return 1; }
@@ -15,7 +19,7 @@ int main(void) {
     pi_json *args = pi_json_new_array();
     pi_json_array_push_cstr(args, MCP_SERVER_SCRIPT);
     pi_json *env = pi_json_new_object();
-    CHECK(pi_mcp_config_add_stdio(config, "demo", "python3", args, env, NULL) == 0, "add server");
+    CHECK(pi_mcp_config_add_stdio(config, "demo", MCP_PYTHON, args, env, NULL) == 0, "add server");
     pi_json_free(args);
     pi_json_free(env);
     CHECK(pi_mcp_config_save(path, config) == 0, "save config");
@@ -28,7 +32,7 @@ int main(void) {
     free(path);
     args = pi_json_new_array();
     pi_json_array_push_cstr(args, MCP_SERVER_SCRIPT);
-    pi_mcp_client_t *client = pi_mcp_client_new_stdio("demo", "python3", args, NULL, NULL);
+    pi_mcp_client_t *client = pi_mcp_client_new_stdio("demo", MCP_PYTHON, args, NULL, NULL);
     pi_json_free(args);
     char *error = NULL;
     CHECK(pi_mcp_client_initialize(client, &error) == 0, "initialize");

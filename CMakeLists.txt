@@ -20,6 +20,12 @@ include(CTest)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 
+if(MSVC)
+  set(PI_MATH_LIB "")
+else()
+  set(PI_MATH_LIB m)
+endif()
+
 option(PI_BUILD_TESTS "Build tests" "${BUILD_TESTING}")
 option(PI_ENABLE_SANITIZERS "Enable sanitizers in Debug builds" OFF)
 option(PI_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
@@ -38,7 +44,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_link_options(-fsanitize=address,undefined)
   endif()
 elseif(MSVC)
-  add_compile_options(/W4 /wd4996)
+  add_compile_options(/W4 /wd4996 /utf-8)
+  # The code base targets POSIX; on MSVC a compatibility header supplies the
+  # missing interfaces (see include/pi/base/pi_compat.h and include/compat).
+  add_compile_options("/FI${CMAKE_CURRENT_SOURCE_DIR}/include/pi/base/pi_compat.h")
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS=1)
   if(PI_WARNINGS_AS_ERRORS)
     add_compile_options(/WX)
   endif()
@@ -54,19 +64,28 @@ target_include_directories(pi_base PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
+if(MSVC)
+  # Shim headers (<unistd.h>, <pthread.h>, <poll.h>, <dirent.h>, ...) and the
+  # Win32 implementations they rely on.
+  target_include_directories(pi_base PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/compat/win32>
+  )
+  target_sources(pi_base PRIVATE packages/base/src/pi_win32.c)
+  target_link_libraries(pi_base PUBLIC bcrypt)
+endif()
 
 add_library(pi_schema STATIC packages/schema/src/schema.c)
-target_link_libraries(pi_schema PUBLIC pi_base m)
+target_link_libraries(pi_schema PUBLIC pi_base ${PI_MATH_LIB})
 
 add_library(pi_telemetry STATIC packages/telemetry/src/telemetry.c)
-target_link_libraries(pi_telemetry PUBLIC pi_base m)
+target_link_libraries(pi_telemetry PUBLIC pi_base ${PI_MATH_LIB})
 
 add_library(pi_ai STATIC
   packages/ai/src/models.c
   packages/ai/src/models_generated.c
   packages/ai/src/providers.c
 )
-target_link_libraries(pi_ai PUBLIC pi_base m)
+target_link_libraries(pi_ai PUBLIC pi_base ${PI_MATH_LIB})
 
 add_library(pi_agent STATIC packages/agent/src/agent.c)
 target_link_libraries(pi_agent PUBLIC pi_ai Threads::Threads)
@@ -78,10 +97,10 @@ add_library(pi_tui STATIC
   packages/tui/src/fuzzy.c
   packages/tui/src/tui.c
 )
-target_link_libraries(pi_tui PUBLIC pi_base m)
+target_link_libraries(pi_tui PUBLIC pi_base ${PI_MATH_LIB})
 
 add_library(pi_codemode STATIC packages/codemode/src/codemode.c)
-target_link_libraries(pi_codemode PUBLIC pi_base pi_tui m)
+target_link_libraries(pi_codemode PUBLIC pi_base pi_tui ${PI_MATH_LIB})
 
 add_library(pi_durable STATIC packages/durable/src/durable.c)
 target_link_libraries(pi_durable PUBLIC pi_base)
@@ -152,6 +171,9 @@ if(PI_BUILD_TESTS)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    # The MCP test spawns the mock server with the interpreter that runs the
+    # ctest suite ("python3" is not a valid command name on stock Windows).
+    target_compile_definitions(test_mcp PRIVATE MCP_PYTHON="${Python3_EXECUTABLE}")
     add_test(NAME cli
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py" "$<TARGET_FILE:pi>")
     set_tests_properties(cli PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")

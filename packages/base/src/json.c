@@ -823,7 +823,7 @@ static size_t valid_utf8_sequence(const unsigned char *text, size_t available) {
 
 static void dump_string(Buffer *buffer, const char *text, size_t len) {
     static const char hex[] = "0123456789abcdef";
-    static const char replacement[] = {(char)0xEF, (char)0xBF, (char)0xBD};
+    static const unsigned char replacement[] = {0xEF, 0xBF, 0xBD};
     const unsigned char *bytes = (const unsigned char *)text;
 
     buffer_append_byte(buffer, '"');
@@ -855,7 +855,7 @@ static void dump_string(Buffer *buffer, const char *text, size_t len) {
                 buffer_append_bytes(buffer, (const char *)(bytes + i), sequence_len);
                 i += sequence_len;
             } else {
-                buffer_append_bytes(buffer, replacement, sizeof(replacement));
+                buffer_append_bytes(buffer, (const char *)replacement, sizeof(replacement));
                 ++i;
             }
         }

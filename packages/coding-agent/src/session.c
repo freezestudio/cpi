@@ -883,6 +883,8 @@ char *pi_ca_session_continue_path(const char *cwd, const char *agent_dir, const 
             if (stat(path, &st) == 0) {
 #if defined(__APPLE__)
                 long long mtime = (long long)st.st_mtime * 1000LL + (long long)st.st_mtimespec.tv_nsec / 1000000LL;
+#elif defined(_WIN32)
+                long long mtime = (long long)st.st_mtime * 1000LL;
 #else
                 long long mtime = (long long)st.st_mtime * 1000LL + (long long)st.st_mtim.tv_nsec / 1000000LL;
 #endif

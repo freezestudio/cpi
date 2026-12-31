@@ -281,6 +281,7 @@ pi_json *pi_telemetry_find_metrics(const pi_telemetry_t *telemetry, const char *
 }
 
 static void append_span_tree(pi_buf_t *buf, const pi_json *spans, const char *parent_id, int depth) {
+    if (depth > 128) return;
     for (size_t i = 0; i < spans->u.array.count; ++i) {
         const pi_json *span = spans->u.array.items[i];
         const char *pid = pi_json_value_string(span, "parentId", "");

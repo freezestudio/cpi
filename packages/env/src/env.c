@@ -229,6 +229,9 @@ static int wait_sync_line(pi_env_client_t *client, const char *token, int timeou
             return -1;
         }
         if (c == '\n') {
+            if (line.len > 0 && line.data[line.len - 1] == '\r') {
+                line.data[--line.len] = '\0';
+            }
             const char *text = pi_buf_cstr(&line);
             if (pi_str_startswith(text, "PI-ENV ")) {
                 const char *got = text + 7;

@@ -34,7 +34,11 @@ int main(void) {
     pi_env_listing_t listing;
     CHECK(pi_env_list_files(local, ".", 100, NULL, &listing, &error) == 0 && listing.count >= 2 && !listing.truncated, "local list");
     pi_env_listing_free(&listing);
+#ifdef _WIN32
+    const char *argv[] = {"cmd.exe", "/d", "/s", "/c", "echo env-exec", NULL};
+#else
     const char *argv[] = {"/bin/sh", "-c", "printf env-exec", NULL};
+#endif
     pi_env_exec_result_t exec;
     CHECK(pi_env_exec(local, argv, temp, 5000, NULL, 0, &exec, &error) == 0 && exec.exit_code == 0 && strstr(exec.stdout_data, "env-exec"), "local exec");
     pi_env_exec_result_free(&exec);
