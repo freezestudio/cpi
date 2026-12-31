@@ -132,22 +132,31 @@ static void tui_color_from_xterm(int index, tui_color_t *color) {
     color->r = color->g = color->b = 8 + (index - 232) * 10;
 }
 
+static void tui_palette_color(const pi_theme_t *theme, int slot, int xterm, tui_color_t *color) {
+    tui_color_from_xterm(xterm, color);
+    if (theme != NULL && slot >= 0 && slot < PI_THEME_RGB_COUNT && theme->rgb_valid[slot]) {
+        color->r = theme->rgb[slot][0];
+        color->g = theme->rgb[slot][1];
+        color->b = theme->rgb[slot][2];
+    }
+}
+
 static void tui_apply_pi_theme(const pi_theme_t *theme) {
     tui_palette_t palette;
-    tui_color_from_xterm(theme->text_fg, &palette.text);
-    tui_color_from_xterm(theme->muted_fg, &palette.muted);
-    tui_color_from_xterm(theme->muted_fg, &palette.dim);
-    tui_color_from_xterm(theme->accent_fg, &palette.accent);
-    tui_color_from_xterm(theme->border_fg, &palette.border);
-    tui_color_from_xterm(theme->success_fg, &palette.success);
-    tui_color_from_xterm(theme->error_fg, &palette.error);
-    tui_color_from_xterm(theme->warning_fg, &palette.warning);
-    tui_color_from_xterm(theme->error_fg, &palette.coral);
-    tui_color_from_xterm(theme->md_heading, &palette.yellow);
-    tui_color_from_xterm(theme->md_link, &palette.blue);
-    tui_color_from_xterm(theme->md_code_block, &palette.green);
-    tui_color_from_xterm(theme->md_code, &palette.violet);
-    tui_color_from_xterm(theme->accent_bg, &palette.user_bg);
+    tui_palette_color(theme, PI_THEME_RGB_TEXT_FG, theme->text_fg, &palette.text);
+    tui_palette_color(theme, PI_THEME_RGB_MUTED_FG, theme->muted_fg, &palette.muted);
+    tui_palette_color(theme, PI_THEME_RGB_MUTED_FG, theme->muted_fg, &palette.dim);
+    tui_palette_color(theme, PI_THEME_RGB_ACCENT_FG, theme->accent_fg, &palette.accent);
+    tui_palette_color(theme, PI_THEME_RGB_BORDER_FG, theme->border_fg, &palette.border);
+    tui_palette_color(theme, PI_THEME_RGB_SUCCESS_FG, theme->success_fg, &palette.success);
+    tui_palette_color(theme, PI_THEME_RGB_ERROR_FG, theme->error_fg, &palette.error);
+    tui_palette_color(theme, PI_THEME_RGB_WARNING_FG, theme->warning_fg, &palette.warning);
+    tui_palette_color(theme, PI_THEME_RGB_ERROR_FG, theme->error_fg, &palette.coral);
+    tui_palette_color(theme, PI_THEME_RGB_MD_HEADING, theme->md_heading, &palette.yellow);
+    tui_palette_color(theme, PI_THEME_RGB_MD_LINK, theme->md_link, &palette.blue);
+    tui_palette_color(theme, PI_THEME_RGB_MD_CODE_BLOCK, theme->md_code_block, &palette.green);
+    tui_palette_color(theme, PI_THEME_RGB_MD_CODE, theme->md_code, &palette.violet);
+    tui_palette_color(theme, PI_THEME_RGB_ACCENT_BG, theme->accent_bg, &palette.user_bg);
     TUI_PALETTE = palette;
 }
 

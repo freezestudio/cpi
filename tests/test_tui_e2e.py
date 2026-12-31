@@ -268,7 +268,7 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
             'text': '#112233',
             'muted': '#445566',
             'accent': '#ff00ff',
-            'border': '#ff0000',
+            'border': '#123456',
             'success': '#00ff00',
             'error': '#ff0000',
             'warning': '#ffff00',
@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory(prefix='pi-tui-e2e-', dir=temp_dir) as temp:
         },
     }
     (custom_agent / 'themes' / 'custom.json').write_text(json.dumps(custom_theme))
-    custom_border = '38;2;255;0;0'
+    custom_border = '38;2;18;52;86'
     text = run('custom-theme', [], duration=1.5, strip=False, agent=custom_agent,
                settings={'theme': 'custom'})
     check('custom theme setting loads', custom_border in text, text[:2000])

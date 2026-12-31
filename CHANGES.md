@@ -77,6 +77,13 @@
   filtering between keys, plus a PTY test that answers the startup query and
   verifies the light theme is applied.
 
+### Truecolor custom themes
+
+- Custom pi theme colors parsed from hex or HSL strings now keep their exact
+  RGB channels alongside the 256-color index; interactive rendering uses the
+  exact values when `COLORTERM` reports truecolor support.
+- Updated the custom-theme PTY test to assert an exact non-palette RGB value.
+
 ### Session picker keybindings
 
 - `/resume` picker actions now use configurable Pi action IDs:

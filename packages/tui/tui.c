@@ -825,6 +825,66 @@ static int parse_color_value(const char *text, int fallback) {
     return fallback;
 }
 
+static bool parse_color_rgb_value(const char *text, int *r, int *g, int *b) {
+    if (text == NULL || text[0] == '\0') return false;
+    if (text[0] == '#') {
+        size_t len = strlen(text + 1);
+        if (len == 3) {
+            char expanded[7] = {text[1], text[1], text[2], text[2], text[3], text[3], '\0'};
+            unsigned rgb = (unsigned)strtoul(expanded, NULL, 16);
+            *r = (int)((rgb >> 16) & 0xFF);
+            *g = (int)((rgb >> 8) & 0xFF);
+            *b = (int)(rgb & 0xFF);
+            return true;
+        }
+        if (len == 6) {
+            unsigned rgb = (unsigned)strtoul(text + 1, NULL, 16);
+            *r = (int)((rgb >> 16) & 0xFF);
+            *g = (int)((rgb >> 8) & 0xFF);
+            *b = (int)(rgb & 0xFF);
+            return true;
+        }
+        return false;
+    }
+    if (pi_str_startswith(text, "okhsl(") || pi_str_startswith(text, "oklch(") || pi_str_startswith(text, "hsl(")) {
+        const char *p = strchr(text, '(');
+        char tmp[128];
+        snprintf(tmp, sizeof(tmp), "%s", p + 1);
+        for (char *q = tmp; *q != '\0'; ++q) if (*q == '%' || *q == ',' || *q == ')') *q = ' ';
+        double h = 0, s = 0, l = 0;
+        sscanf(tmp, "%lf %lf %lf", &h, &s, &l);
+        if (s > 1.0) s /= 100.0;
+        if (l > 1.0) l /= 100.0;
+        double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
+        double hp = fmod(h < 0 ? h + 360.0 : h, 360.0) / 60.0;
+        double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+        double r1 = 0, g1 = 0, b1 = 0;
+        if (hp < 1) { r1 = c; g1 = x; }
+        else if (hp < 2) { r1 = x; g1 = c; }
+        else if (hp < 3) { g1 = c; b1 = x; }
+        else if (hp < 4) { g1 = x; b1 = c; }
+        else if (hp < 5) { r1 = x; b1 = c; }
+        else { r1 = c; b1 = x; }
+        double m = l - c / 2.0;
+        *r = (int)((r1 + m) * 255.0);
+        *g = (int)((g1 + m) * 255.0);
+        *b = (int)((b1 + m) * 255.0);
+        return true;
+    }
+    return false;
+}
+
+static bool resolve_theme_color_rgb(const char *text, const pi_json *vars,
+                                    int *r, int *g, int *b, int depth) {
+    if (text == NULL || text[0] == '\0') return false;
+    if (vars != NULL && vars->type == PI_JSON_OBJECT && depth < 8 && !pi_str_startswith(text, "#") &&
+        !pi_str_startswith(text, "okhsl(") && !pi_str_startswith(text, "oklch(") && !pi_str_startswith(text, "hsl(")) {
+        const char *value = pi_json_value_string(vars, text, NULL);
+        if (value != NULL) return resolve_theme_color_rgb(value, vars, r, g, b, depth + 1);
+    }
+    return parse_color_rgb_value(text, r, g, b);
+}
+
 static int resolve_theme_color(const char *text, const pi_json *vars, int fallback, int depth) {
     if (text == NULL || text[0] == '\0') return fallback;
     if (vars != NULL && vars->type == PI_JSON_OBJECT && depth < 8 && !pi_str_startswith(text, "#") &&
@@ -971,6 +1031,36 @@ int pi_theme_load(pi_theme_t *theme, const char *path) {
         if (md_code != NULL) {
             if (md_code->type == PI_JSON_STRING) theme->md_code = resolve_theme_color(md_code->u.string.ptr, vars, theme->md_code, 0);
             else if (md_code->type == PI_JSON_INT || md_code->type == PI_JSON_UINT) theme->md_code = (int)pi_json_value_int(colors, "mdCode", theme->md_code);
+        }
+        struct { const char *key; int slot; } rgb_map[] = {
+            {"accent", PI_THEME_RGB_ACCENT_FG},
+            {"text", PI_THEME_RGB_TEXT_FG},
+            {"muted", PI_THEME_RGB_MUTED_FG},
+            {"dim", PI_THEME_RGB_MUTED_FG},
+            {"error", PI_THEME_RGB_ERROR_FG},
+            {"success", PI_THEME_RGB_SUCCESS_FG},
+            {"warning", PI_THEME_RGB_WARNING_FG},
+            {"border", PI_THEME_RGB_BORDER_FG},
+            {"borderMuted", PI_THEME_RGB_BORDER_FG},
+            {"userMessageBg", PI_THEME_RGB_ACCENT_BG},
+            {"mdHeading", PI_THEME_RGB_MD_HEADING},
+            {"mdLink", PI_THEME_RGB_MD_LINK},
+            {"mdCode", PI_THEME_RGB_MD_CODE},
+            {"mdCodeBlock", PI_THEME_RGB_MD_CODE_BLOCK},
+            {NULL, -1}
+        };
+        for (size_t i = 0; rgb_map[i].key != NULL; ++i) {
+            pi_json *value = pi_json_object_get(colors, rgb_map[i].key);
+            if (value == NULL || value->type != PI_JSON_STRING) continue;
+            int cr = 0, cg = 0, cb = 0;
+            if (!resolve_theme_color_rgb(value->u.string.ptr, vars, &cr, &cg, &cb, 0)) continue;
+            int slot = rgb_map[i].slot;
+            if (slot < 0 || slot >= PI_THEME_RGB_COUNT) continue;
+            theme->rgb[slot][0] = cr;
+            theme->rgb[slot][1] = cg;
+            theme->rgb[slot][2] = cb;
+            theme->rgb_valid[slot] = true;
+            theme->truecolor = true;
         }
     }
     pi_json_free(json);

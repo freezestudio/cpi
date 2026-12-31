@@ -198,9 +198,9 @@ Reference: `earendil-works/pi` **1.12.0** (`packages/` only;
   metadata-only settings (transport and TUI/fullscreen layout options) are
   persisted but do not alter C behavior yet.
 - Transcript search is line-based and previews the active line; all visible
-  occurrences are highlighted inline. Custom theme colors pass through
-  the existing 256-color theme parser and are approximated in truecolor
-  terminals.
+  occurrences are highlighted inline. Custom theme hex/HSL colors retain
+  their exact RGB values in truecolor terminals while still carrying the
+  nearest 256-color index for other terminals.
 - Model-scope and glob
   matching supports a minimatch-style subset (`*`, `?`, `**`, character
   classes, brace lists, numeric/alpha ranges, escaping, case-insensitive

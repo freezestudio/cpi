@@ -122,6 +122,22 @@ void pi_screen_set_cursor(pi_screen_t *screen, int x, int y, bool visible);
 int pi_screen_flush(pi_screen_t *screen);
 void pi_screen_append_history(pi_screen_t *screen, const char *text);
 
+enum {
+    PI_THEME_RGB_ACCENT_FG = 0,
+    PI_THEME_RGB_ACCENT_BG,
+    PI_THEME_RGB_TEXT_FG,
+    PI_THEME_RGB_MUTED_FG,
+    PI_THEME_RGB_ERROR_FG,
+    PI_THEME_RGB_SUCCESS_FG,
+    PI_THEME_RGB_WARNING_FG,
+    PI_THEME_RGB_BORDER_FG,
+    PI_THEME_RGB_MD_HEADING,
+    PI_THEME_RGB_MD_LINK,
+    PI_THEME_RGB_MD_CODE,
+    PI_THEME_RGB_MD_CODE_BLOCK,
+    PI_THEME_RGB_COUNT
+};
+
 typedef struct pi_theme {
     char name[64];
     int accent_fg;
@@ -157,6 +173,8 @@ typedef struct pi_theme {
     int syntax_operator;
     int syntax_punctuation;
     bool truecolor;
+    bool rgb_valid[PI_THEME_RGB_COUNT];
+    int rgb[PI_THEME_RGB_COUNT][3];
 } pi_theme_t;
 
 void pi_theme_default(pi_theme_t *theme, bool dark);
